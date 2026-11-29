@@ -1,0 +1,1125 @@
+{
+  "dataset": "scannetpp",
+  "fold": 0,
+  "k_shot": 1,
+  "m_max": 30,
+  "default_M": 20,
+  "num_splits": 5,
+  "novel_ids": [
+    17,
+    13,
+    11,
+    56,
+    19,
+    45,
+    16,
+    81,
+    48,
+    7,
+    27,
+    61,
+    28,
+    18,
+    37,
+    24,
+    38,
+    76
+  ],
+  "novel_names": [
+    "monitor",
+    "whiteboard",
+    "office chair",
+    "bottle",
+    "doorframe",
+    "keyboard",
+    "window frame",
+    "mouse",
+    "paper",
+    "blinds",
+    "trash can",
+    "telephone",
+    "book",
+    "shelf",
+    "sink",
+    "windowsill",
+    "bag",
+    "smoke detector"
+  ],
+  "base_ids": [
+    0,
+    2,
+    4,
+    1,
+    3,
+    14,
+    15,
+    5,
+    70,
+    6,
+    9,
+    21
+  ],
+  "query_val_scenes": [
+    "09c1414f1b",
+    "0d2ee665be",
+    "13c3e046d7",
+    "1ada7a0617",
+    "21d970d8de",
+    "25f3b7a318",
+    "27dd4da69e",
+    "286b55a2bf",
+    "31a2c91c43",
+    "3864514494",
+    "38d58a7a31",
+    "3db0a1c8f3",
+    "3e8bba0176",
+    "3f15a9266d",
+    "40aec5fffa",
+    "45b0dac5e3",
+    "5748ce6f01",
+    "578511c8a9",
+    "5942004064",
+    "5eb31827b7",
+    "5ee7c22ba0",
+    "5f99900f09",
+    "6115eddb86",
+    "7831862f02",
+    "7b6477cb95",
+    "7bc286c1b6",
+    "825d228aec",
+    "9071e139d9",
+    "99fa5c25e1",
+    "a24f64f7fb",
+    "a8bf42d646",
+    "a980334473",
+    "ac48a9b736",
+    "acd95847c5",
+    "b0a08200c9",
+    "bcd2436daf",
+    "bde1e479ad",
+    "c49a8c6cff",
+    "c4c04e6d6c",
+    "c50d2d1d42",
+    "c5439f4607",
+    "cc5237fd77",
+    "d755b3d9d8",
+    "e398684d27",
+    "e7af285f7d",
+    "f2dc06b1d2",
+    "f3685d06a9",
+    "f3d64c30f8",
+    "f9f95681fd",
+    "fb5a96b1a2"
+  ],
+  "splits": [
+    {
+      "split_id": 0,
+      "seed": 2027,
+      "support": [
+        {
+          "novel_idx": 1,
+          "orig_class_id": 17,
+          "class_name": "monitor",
+          "scene_id": "a4e227f506",
+          "instance_id": 85,
+          "n_pts": 4773
+        },
+        {
+          "novel_idx": 2,
+          "orig_class_id": 13,
+          "class_name": "whiteboard",
+          "scene_id": "251443268c",
+          "instance_id": 63,
+          "n_pts": 14394
+        },
+        {
+          "novel_idx": 3,
+          "orig_class_id": 11,
+          "class_name": "office chair",
+          "scene_id": "56a0ec536c",
+          "instance_id": 22,
+          "n_pts": 18057
+        },
+        {
+          "novel_idx": 4,
+          "orig_class_id": 56,
+          "class_name": "bottle",
+          "scene_id": "1366d5ae89",
+          "instance_id": 64,
+          "n_pts": 4110
+        },
+        {
+          "novel_idx": 5,
+          "orig_class_id": 19,
+          "class_name": "doorframe",
+          "scene_id": "8133208cb6",
+          "instance_id": 13,
+          "n_pts": 15656
+        },
+        {
+          "novel_idx": 6,
+          "orig_class_id": 45,
+          "class_name": "keyboard",
+          "scene_id": "8b2c0938d6",
+          "instance_id": 96,
+          "n_pts": 3324
+        },
+        {
+          "novel_idx": 7,
+          "orig_class_id": 16,
+          "class_name": "window frame",
+          "scene_id": "7977624358",
+          "instance_id": 48,
+          "n_pts": 95084
+        },
+        {
+          "novel_idx": 8,
+          "orig_class_id": 81,
+          "class_name": "mouse",
+          "scene_id": "b20a261fdf",
+          "instance_id": 45,
+          "n_pts": 248
+        },
+        {
+          "novel_idx": 9,
+          "orig_class_id": 48,
+          "class_name": "paper",
+          "scene_id": "bc2fce1d81",
+          "instance_id": 62,
+          "n_pts": 843
+        },
+        {
+          "novel_idx": 10,
+          "orig_class_id": 7,
+          "class_name": "blinds",
+          "scene_id": "39f36da05b",
+          "instance_id": 31,
+          "n_pts": 27317
+        },
+        {
+          "novel_idx": 11,
+          "orig_class_id": 27,
+          "class_name": "trash can",
+          "scene_id": "1a8e0d78c0",
+          "instance_id": 98,
+          "n_pts": 3662
+        },
+        {
+          "novel_idx": 12,
+          "orig_class_id": 61,
+          "class_name": "telephone",
+          "scene_id": "9f139a318d",
+          "instance_id": 66,
+          "n_pts": 1619
+        },
+        {
+          "novel_idx": 13,
+          "orig_class_id": 28,
+          "class_name": "book",
+          "scene_id": "8b2c0938d6",
+          "instance_id": 1,
+          "n_pts": 626
+        },
+        {
+          "novel_idx": 14,
+          "orig_class_id": 18,
+          "class_name": "shelf",
+          "scene_id": "13285009a4",
+          "instance_id": 70,
+          "n_pts": 26806
+        },
+        {
+          "novel_idx": 15,
+          "orig_class_id": 37,
+          "class_name": "sink",
+          "scene_id": "036bce3393",
+          "instance_id": 27,
+          "n_pts": 5554
+        },
+        {
+          "novel_idx": 16,
+          "orig_class_id": 24,
+          "class_name": "windowsill",
+          "scene_id": "9f79564dbf",
+          "instance_id": 81,
+          "n_pts": 16399
+        },
+        {
+          "novel_idx": 17,
+          "orig_class_id": 38,
+          "class_name": "bag",
+          "scene_id": "4a1a3a7dc5",
+          "instance_id": 37,
+          "n_pts": 1198
+        },
+        {
+          "novel_idx": 18,
+          "orig_class_id": 76,
+          "class_name": "smoke detector",
+          "scene_id": "bf6e439e38",
+          "instance_id": 64,
+          "n_pts": 830
+        }
+      ],
+      "support_scenes": [
+        "036bce3393",
+        "13285009a4",
+        "1366d5ae89",
+        "1a8e0d78c0",
+        "251443268c",
+        "39f36da05b",
+        "4a1a3a7dc5",
+        "56a0ec536c",
+        "7977624358",
+        "8133208cb6",
+        "8b2c0938d6",
+        "9f139a318d",
+        "9f79564dbf",
+        "a4e227f506",
+        "b20a261fdf",
+        "bc2fce1d81",
+        "bf6e439e38"
+      ],
+      "unlabeled_scenes_nested": [
+        "52599ae063",
+        "ab11145646",
+        "0a76e06478",
+        "824d9cfa6e",
+        "8d563fc2cc",
+        "a05ee63164",
+        "290ef3f2c9",
+        "303745abc7",
+        "c0f5742640",
+        "59e3f1ea37",
+        "f8062cb7ce",
+        "dfac5b38df",
+        "25927bb04c",
+        "c5f701a8c7",
+        "c9abde4c4b",
+        "d2f44bf242",
+        "1a130d092a",
+        "ef25276c25",
+        "c06a983e63",
+        "ed2216380b",
+        "1204e08f17",
+        "dc263dfbf0",
+        "09bced689e",
+        "ef69d58016",
+        "fe1733741f",
+        "e7ac609391",
+        "ad2d07fd11",
+        "d7abfc4b17",
+        "4ba22fa7e4",
+        "d6cbe4b28b"
+      ],
+      "default_M": 20
+    },
+    {
+      "split_id": 1,
+      "seed": 2127,
+      "support": [
+        {
+          "novel_idx": 1,
+          "orig_class_id": 17,
+          "class_name": "monitor",
+          "scene_id": "8be0cd3817",
+          "instance_id": 47,
+          "n_pts": 13860
+        },
+        {
+          "novel_idx": 2,
+          "orig_class_id": 13,
+          "class_name": "whiteboard",
+          "scene_id": "fd361ab85f",
+          "instance_id": 32,
+          "n_pts": 17361
+        },
+        {
+          "novel_idx": 3,
+          "orig_class_id": 11,
+          "class_name": "office chair",
+          "scene_id": "e0abd740ba",
+          "instance_id": 16,
+          "n_pts": 15424
+        },
+        {
+          "novel_idx": 4,
+          "orig_class_id": 56,
+          "class_name": "bottle",
+          "scene_id": "824d9cfa6e",
+          "instance_id": 55,
+          "n_pts": 1779
+        },
+        {
+          "novel_idx": 5,
+          "orig_class_id": 19,
+          "class_name": "doorframe",
+          "scene_id": "c24f94007b",
+          "instance_id": 48,
+          "n_pts": 4192
+        },
+        {
+          "novel_idx": 6,
+          "orig_class_id": 45,
+          "class_name": "keyboard",
+          "scene_id": "824d9cfa6e",
+          "instance_id": 56,
+          "n_pts": 2063
+        },
+        {
+          "novel_idx": 7,
+          "orig_class_id": 16,
+          "class_name": "window frame",
+          "scene_id": "c0f5742640",
+          "instance_id": 58,
+          "n_pts": 7361
+        },
+        {
+          "novel_idx": 8,
+          "orig_class_id": 81,
+          "class_name": "mouse",
+          "scene_id": "28a9ee4557",
+          "instance_id": 23,
+          "n_pts": 380
+        },
+        {
+          "novel_idx": 9,
+          "orig_class_id": 48,
+          "class_name": "paper",
+          "scene_id": "4422722c49",
+          "instance_id": 42,
+          "n_pts": 545
+        },
+        {
+          "novel_idx": 10,
+          "orig_class_id": 7,
+          "class_name": "blinds",
+          "scene_id": "785e7504b9",
+          "instance_id": 152,
+          "n_pts": 15147
+        },
+        {
+          "novel_idx": 11,
+          "orig_class_id": 27,
+          "class_name": "trash can",
+          "scene_id": "7f4d173c9c",
+          "instance_id": 83,
+          "n_pts": 7806
+        },
+        {
+          "novel_idx": 12,
+          "orig_class_id": 61,
+          "class_name": "telephone",
+          "scene_id": "acd69a1746",
+          "instance_id": 36,
+          "n_pts": 1669
+        },
+        {
+          "novel_idx": 13,
+          "orig_class_id": 28,
+          "class_name": "book",
+          "scene_id": "4422722c49",
+          "instance_id": 86,
+          "n_pts": 326
+        },
+        {
+          "novel_idx": 14,
+          "orig_class_id": 18,
+          "class_name": "shelf",
+          "scene_id": "e050c15a8d",
+          "instance_id": 204,
+          "n_pts": 2916
+        },
+        {
+          "novel_idx": 15,
+          "orig_class_id": 37,
+          "class_name": "sink",
+          "scene_id": "280b83fcf3",
+          "instance_id": 116,
+          "n_pts": 10069
+        },
+        {
+          "novel_idx": 16,
+          "orig_class_id": 24,
+          "class_name": "windowsill",
+          "scene_id": "9460c8889d",
+          "instance_id": 32,
+          "n_pts": 11569
+        },
+        {
+          "novel_idx": 17,
+          "orig_class_id": 38,
+          "class_name": "bag",
+          "scene_id": "785e7504b9",
+          "instance_id": 102,
+          "n_pts": 3050
+        },
+        {
+          "novel_idx": 18,
+          "orig_class_id": 76,
+          "class_name": "smoke detector",
+          "scene_id": "290ef3f2c9",
+          "instance_id": 27,
+          "n_pts": 311
+        }
+      ],
+      "support_scenes": [
+        "280b83fcf3",
+        "28a9ee4557",
+        "290ef3f2c9",
+        "4422722c49",
+        "785e7504b9",
+        "7f4d173c9c",
+        "824d9cfa6e",
+        "8be0cd3817",
+        "9460c8889d",
+        "acd69a1746",
+        "c0f5742640",
+        "c24f94007b",
+        "e050c15a8d",
+        "e0abd740ba",
+        "fd361ab85f"
+      ],
+      "unlabeled_scenes_nested": [
+        "e9ac2fc517",
+        "8a20d62ac0",
+        "484ad681df",
+        "a05ee63164",
+        "f07340dfea",
+        "e1b1d9de55",
+        "52599ae063",
+        "ef25276c25",
+        "3928249b53",
+        "dc263dfbf0",
+        "e7ac609391",
+        "c856c41c99",
+        "0cf2e9402d",
+        "61adeff7d5",
+        "cf1ffd871d",
+        "5a269ba6fe",
+        "036bce3393",
+        "9f79564dbf",
+        "8a35ef3cfe",
+        "75d29d69b8",
+        "6f1848d1e3",
+        "1831b3823a",
+        "ab046f8faf",
+        "56a0ec536c",
+        "e9e16b6043",
+        "8f82c394d6",
+        "1366d5ae89",
+        "6b40d1a939",
+        "eb4bc76767",
+        "646af5e14b"
+      ],
+      "default_M": 20
+    },
+    {
+      "split_id": 2,
+      "seed": 2227,
+      "support": [
+        {
+          "novel_idx": 1,
+          "orig_class_id": 17,
+          "class_name": "monitor",
+          "scene_id": "aaa11940d3",
+          "instance_id": 38,
+          "n_pts": 17059
+        },
+        {
+          "novel_idx": 2,
+          "orig_class_id": 13,
+          "class_name": "whiteboard",
+          "scene_id": "ef25276c25",
+          "instance_id": 72,
+          "n_pts": 13146
+        },
+        {
+          "novel_idx": 3,
+          "orig_class_id": 11,
+          "class_name": "office chair",
+          "scene_id": "8be0cd3817",
+          "instance_id": 10,
+          "n_pts": 26327
+        },
+        {
+          "novel_idx": 4,
+          "orig_class_id": 56,
+          "class_name": "bottle",
+          "scene_id": "8e00ac7f59",
+          "instance_id": 20,
+          "n_pts": 750
+        },
+        {
+          "novel_idx": 5,
+          "orig_class_id": 19,
+          "class_name": "doorframe",
+          "scene_id": "25927bb04c",
+          "instance_id": 17,
+          "n_pts": 6887
+        },
+        {
+          "novel_idx": 6,
+          "orig_class_id": 45,
+          "class_name": "keyboard",
+          "scene_id": "4422722c49",
+          "instance_id": 5,
+          "n_pts": 8314
+        },
+        {
+          "novel_idx": 7,
+          "orig_class_id": 16,
+          "class_name": "window frame",
+          "scene_id": "4ba22fa7e4",
+          "instance_id": 1,
+          "n_pts": 50010
+        },
+        {
+          "novel_idx": 8,
+          "orig_class_id": 81,
+          "class_name": "mouse",
+          "scene_id": "036bce3393",
+          "instance_id": 64,
+          "n_pts": 216
+        },
+        {
+          "novel_idx": 9,
+          "orig_class_id": 48,
+          "class_name": "paper",
+          "scene_id": "c173f62b15",
+          "instance_id": 23,
+          "n_pts": 487
+        },
+        {
+          "novel_idx": 10,
+          "orig_class_id": 7,
+          "class_name": "blinds",
+          "scene_id": "fd361ab85f",
+          "instance_id": 63,
+          "n_pts": 85241
+        },
+        {
+          "novel_idx": 11,
+          "orig_class_id": 27,
+          "class_name": "trash can",
+          "scene_id": "6ee2fc1070",
+          "instance_id": 22,
+          "n_pts": 7720
+        },
+        {
+          "novel_idx": 12,
+          "orig_class_id": 61,
+          "class_name": "telephone",
+          "scene_id": "320c3af000",
+          "instance_id": 115,
+          "n_pts": 1780
+        },
+        {
+          "novel_idx": 13,
+          "orig_class_id": 28,
+          "class_name": "book",
+          "scene_id": "2e74812d00",
+          "instance_id": 32,
+          "n_pts": 798
+        },
+        {
+          "novel_idx": 14,
+          "orig_class_id": 18,
+          "class_name": "shelf",
+          "scene_id": "40b56bf310",
+          "instance_id": 21,
+          "n_pts": 53135
+        },
+        {
+          "novel_idx": 15,
+          "orig_class_id": 37,
+          "class_name": "sink",
+          "scene_id": "b1d75ecd55",
+          "instance_id": 26,
+          "n_pts": 12212
+        },
+        {
+          "novel_idx": 16,
+          "orig_class_id": 24,
+          "class_name": "windowsill",
+          "scene_id": "a05ee63164",
+          "instance_id": 92,
+          "n_pts": 6286
+        },
+        {
+          "novel_idx": 17,
+          "orig_class_id": 38,
+          "class_name": "bag",
+          "scene_id": "1366d5ae89",
+          "instance_id": 88,
+          "n_pts": 7268
+        },
+        {
+          "novel_idx": 18,
+          "orig_class_id": 76,
+          "class_name": "smoke detector",
+          "scene_id": "b08a908f0f",
+          "instance_id": 59,
+          "n_pts": 755
+        }
+      ],
+      "support_scenes": [
+        "036bce3393",
+        "1366d5ae89",
+        "25927bb04c",
+        "2e74812d00",
+        "320c3af000",
+        "40b56bf310",
+        "4422722c49",
+        "4ba22fa7e4",
+        "6ee2fc1070",
+        "8be0cd3817",
+        "8e00ac7f59",
+        "a05ee63164",
+        "aaa11940d3",
+        "b08a908f0f",
+        "b1d75ecd55",
+        "c173f62b15",
+        "ef25276c25",
+        "fd361ab85f"
+      ],
+      "unlabeled_scenes_nested": [
+        "daffc70503",
+        "7079b59642",
+        "1b9692f0c7",
+        "6855e1ac32",
+        "5654092cc2",
+        "e050c15a8d",
+        "8d563fc2cc",
+        "8133208cb6",
+        "d6cbe4b28b",
+        "5fb5d2dbf2",
+        "7cd2ac43b4",
+        "52599ae063",
+        "1a130d092a",
+        "709ab5bffe",
+        "39f36da05b",
+        "4ea827f5a1",
+        "a29cccc784",
+        "689fec23d7",
+        "ef69d58016",
+        "89214f3ca0",
+        "303745abc7",
+        "e8ea9b4da8",
+        "a003a6585e",
+        "f07340dfea",
+        "9f139a318d",
+        "c0c863b72d",
+        "324d07a5b3",
+        "c413b34238",
+        "80ffca8a48",
+        "61adeff7d5"
+      ],
+      "default_M": 20
+    },
+    {
+      "split_id": 3,
+      "seed": 2327,
+      "support": [
+        {
+          "novel_idx": 1,
+          "orig_class_id": 17,
+          "class_name": "monitor",
+          "scene_id": "ef69d58016",
+          "instance_id": 67,
+          "n_pts": 7075
+        },
+        {
+          "novel_idx": 2,
+          "orig_class_id": 13,
+          "class_name": "whiteboard",
+          "scene_id": "251443268c",
+          "instance_id": 63,
+          "n_pts": 14394
+        },
+        {
+          "novel_idx": 3,
+          "orig_class_id": 11,
+          "class_name": "office chair",
+          "scene_id": "f8062cb7ce",
+          "instance_id": 23,
+          "n_pts": 10930
+        },
+        {
+          "novel_idx": 4,
+          "orig_class_id": 56,
+          "class_name": "bottle",
+          "scene_id": "55b2bf8036",
+          "instance_id": 3,
+          "n_pts": 1329
+        },
+        {
+          "novel_idx": 5,
+          "orig_class_id": 19,
+          "class_name": "doorframe",
+          "scene_id": "712dc47104",
+          "instance_id": 6,
+          "n_pts": 3149
+        },
+        {
+          "novel_idx": 6,
+          "orig_class_id": 45,
+          "class_name": "keyboard",
+          "scene_id": "824d9cfa6e",
+          "instance_id": 44,
+          "n_pts": 2096
+        },
+        {
+          "novel_idx": 7,
+          "orig_class_id": 16,
+          "class_name": "window frame",
+          "scene_id": "f248c2bcdc",
+          "instance_id": 40,
+          "n_pts": 29742
+        },
+        {
+          "novel_idx": 8,
+          "orig_class_id": 81,
+          "class_name": "mouse",
+          "scene_id": "8d563fc2cc",
+          "instance_id": 43,
+          "n_pts": 201
+        },
+        {
+          "novel_idx": 9,
+          "orig_class_id": 48,
+          "class_name": "paper",
+          "scene_id": "260db9cf5a",
+          "instance_id": 10,
+          "n_pts": 1224
+        },
+        {
+          "novel_idx": 10,
+          "orig_class_id": 7,
+          "class_name": "blinds",
+          "scene_id": "712dc47104",
+          "instance_id": 44,
+          "n_pts": 42365
+        },
+        {
+          "novel_idx": 11,
+          "orig_class_id": 27,
+          "class_name": "trash can",
+          "scene_id": "c9abde4c4b",
+          "instance_id": 18,
+          "n_pts": 2608
+        },
+        {
+          "novel_idx": 12,
+          "orig_class_id": 61,
+          "class_name": "telephone",
+          "scene_id": "1d003b07bd",
+          "instance_id": 48,
+          "n_pts": 1924
+        },
+        {
+          "novel_idx": 13,
+          "orig_class_id": 28,
+          "class_name": "book",
+          "scene_id": "b26e64c4b0",
+          "instance_id": 60,
+          "n_pts": 652
+        },
+        {
+          "novel_idx": 14,
+          "orig_class_id": 18,
+          "class_name": "shelf",
+          "scene_id": "6f1848d1e3",
+          "instance_id": 50,
+          "n_pts": 15874
+        },
+        {
+          "novel_idx": 15,
+          "orig_class_id": 37,
+          "class_name": "sink",
+          "scene_id": "6ee2fc1070",
+          "instance_id": 7,
+          "n_pts": 3892
+        },
+        {
+          "novel_idx": 16,
+          "orig_class_id": 24,
+          "class_name": "windowsill",
+          "scene_id": "c0c863b72d",
+          "instance_id": 57,
+          "n_pts": 20987
+        },
+        {
+          "novel_idx": 17,
+          "orig_class_id": 38,
+          "class_name": "bag",
+          "scene_id": "bb87c292ad",
+          "instance_id": 92,
+          "n_pts": 9751
+        },
+        {
+          "novel_idx": 18,
+          "orig_class_id": 76,
+          "class_name": "smoke detector",
+          "scene_id": "a29cccc784",
+          "instance_id": 121,
+          "n_pts": 659
+        }
+      ],
+      "support_scenes": [
+        "1d003b07bd",
+        "251443268c",
+        "260db9cf5a",
+        "55b2bf8036",
+        "6ee2fc1070",
+        "6f1848d1e3",
+        "712dc47104",
+        "824d9cfa6e",
+        "8d563fc2cc",
+        "a29cccc784",
+        "b26e64c4b0",
+        "bb87c292ad",
+        "c0c863b72d",
+        "c9abde4c4b",
+        "ef69d58016",
+        "f248c2bcdc",
+        "f8062cb7ce"
+      ],
+      "unlabeled_scenes_nested": [
+        "281ba69af1",
+        "89214f3ca0",
+        "324d07a5b3",
+        "6d89a7320d",
+        "bc400d86e1",
+        "ef18cf0708",
+        "59e3f1ea37",
+        "104acbf7d2",
+        "0a184cf634",
+        "dfac5b38df",
+        "7e09430da7",
+        "9f79564dbf",
+        "1f7cbbdde1",
+        "be0ed6b33c",
+        "09bced689e",
+        "f8f12e4e6b",
+        "f25f5e6f63",
+        "f34d532901",
+        "ed2216380b",
+        "39f36da05b",
+        "61adeff7d5",
+        "fd361ab85f",
+        "a4e227f506",
+        "e0abd740ba",
+        "daffc70503",
+        "2970e95b65",
+        "079a326597",
+        "1b9692f0c7",
+        "410c470782",
+        "c24f94007b"
+      ],
+      "default_M": 20
+    },
+    {
+      "split_id": 4,
+      "seed": 2427,
+      "support": [
+        {
+          "novel_idx": 1,
+          "orig_class_id": 17,
+          "class_name": "monitor",
+          "scene_id": "108ec0b806",
+          "instance_id": 219,
+          "n_pts": 3038
+        },
+        {
+          "novel_idx": 2,
+          "orig_class_id": 13,
+          "class_name": "whiteboard",
+          "scene_id": "251443268c",
+          "instance_id": 63,
+          "n_pts": 14394
+        },
+        {
+          "novel_idx": 3,
+          "orig_class_id": 11,
+          "class_name": "office chair",
+          "scene_id": "8890d0a267",
+          "instance_id": 65,
+          "n_pts": 34547
+        },
+        {
+          "novel_idx": 4,
+          "orig_class_id": 56,
+          "class_name": "bottle",
+          "scene_id": "a29cccc784",
+          "instance_id": 110,
+          "n_pts": 216
+        },
+        {
+          "novel_idx": 5,
+          "orig_class_id": 19,
+          "class_name": "doorframe",
+          "scene_id": "a05ee63164",
+          "instance_id": 68,
+          "n_pts": 2915
+        },
+        {
+          "novel_idx": 6,
+          "orig_class_id": 45,
+          "class_name": "keyboard",
+          "scene_id": "aaa11940d3",
+          "instance_id": 22,
+          "n_pts": 1050
+        },
+        {
+          "novel_idx": 7,
+          "orig_class_id": 16,
+          "class_name": "window frame",
+          "scene_id": "1a130d092a",
+          "instance_id": 90,
+          "n_pts": 16347
+        },
+        {
+          "novel_idx": 8,
+          "orig_class_id": 81,
+          "class_name": "mouse",
+          "scene_id": "9f79564dbf",
+          "instance_id": 106,
+          "n_pts": 213
+        },
+        {
+          "novel_idx": 9,
+          "orig_class_id": 48,
+          "class_name": "paper",
+          "scene_id": "07ff1c45bb",
+          "instance_id": 174,
+          "n_pts": 541
+        },
+        {
+          "novel_idx": 10,
+          "orig_class_id": 7,
+          "class_name": "blinds",
+          "scene_id": "a05ee63164",
+          "instance_id": 91,
+          "n_pts": 257071
+        },
+        {
+          "novel_idx": 11,
+          "orig_class_id": 27,
+          "class_name": "trash can",
+          "scene_id": "f8062cb7ce",
+          "instance_id": 38,
+          "n_pts": 4927
+        },
+        {
+          "novel_idx": 12,
+          "orig_class_id": 61,
+          "class_name": "telephone",
+          "scene_id": "ad2d07fd11",
+          "instance_id": 3,
+          "n_pts": 3046
+        },
+        {
+          "novel_idx": 13,
+          "orig_class_id": 28,
+          "class_name": "book",
+          "scene_id": "cbd4b3055e",
+          "instance_id": 107,
+          "n_pts": 129
+        },
+        {
+          "novel_idx": 14,
+          "orig_class_id": 18,
+          "class_name": "shelf",
+          "scene_id": "7e09430da7",
+          "instance_id": 16,
+          "n_pts": 89771
+        },
+        {
+          "novel_idx": 15,
+          "orig_class_id": 37,
+          "class_name": "sink",
+          "scene_id": "b09431c547",
+          "instance_id": 28,
+          "n_pts": 9622
+        },
+        {
+          "novel_idx": 16,
+          "orig_class_id": 24,
+          "class_name": "windowsill",
+          "scene_id": "b08a908f0f",
+          "instance_id": 65,
+          "n_pts": 18321
+        },
+        {
+          "novel_idx": 17,
+          "orig_class_id": 38,
+          "class_name": "bag",
+          "scene_id": "5656608266",
+          "instance_id": 27,
+          "n_pts": 1909
+        },
+        {
+          "novel_idx": 18,
+          "orig_class_id": 76,
+          "class_name": "smoke detector",
+          "scene_id": "b5918e4637",
+          "instance_id": 45,
+          "n_pts": 629
+        }
+      ],
+      "support_scenes": [
+        "07ff1c45bb",
+        "108ec0b806",
+        "1a130d092a",
+        "251443268c",
+        "5656608266",
+        "7e09430da7",
+        "8890d0a267",
+        "9f79564dbf",
+        "a05ee63164",
+        "a29cccc784",
+        "aaa11940d3",
+        "ad2d07fd11",
+        "b08a908f0f",
+        "b09431c547",
+        "b5918e4637",
+        "cbd4b3055e",
+        "f8062cb7ce"
+      ],
+      "unlabeled_scenes_nested": [
+        "c413b34238",
+        "c06a983e63",
+        "8e00ac7f59",
+        "39f36da05b",
+        "9f139a318d",
+        "49a82360aa",
+        "07f5b601ee",
+        "08bbbdcc3d",
+        "210f741378",
+        "4ba22fa7e4",
+        "e8e81396b6",
+        "c0f5742640",
+        "c5f701a8c7",
+        "f8f12e4e6b",
+        "f07340dfea",
+        "8d563fc2cc",
+        "88627b561e",
+        "824d9cfa6e",
+        "260fa55d50",
+        "a5114ca13d",
+        "25927bb04c",
+        "9859de300f",
+        "6f1848d1e3",
+        "410c470782",
+        "fb05e13ad1",
+        "e9e16b6043",
+        "87f6d7d564",
+        "c24f94007b",
+        "355e5e32db",
+        "689fec23d7"
+      ],
+      "default_M": 20
+    }
+  ]
+}

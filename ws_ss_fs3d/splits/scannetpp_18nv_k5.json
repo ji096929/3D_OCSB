@@ -1,0 +1,4290 @@
+{
+  "dataset": "scannetpp",
+  "fold": 0,
+  "k_shot": 5,
+  "m_max": 30,
+  "default_M": 20,
+  "num_splits": 5,
+  "novel_ids": [
+    17,
+    13,
+    11,
+    56,
+    19,
+    45,
+    16,
+    81,
+    48,
+    7,
+    27,
+    61,
+    28,
+    18,
+    37,
+    24,
+    38,
+    76
+  ],
+  "novel_names": [
+    "monitor",
+    "whiteboard",
+    "office chair",
+    "bottle",
+    "doorframe",
+    "keyboard",
+    "window frame",
+    "mouse",
+    "paper",
+    "blinds",
+    "trash can",
+    "telephone",
+    "book",
+    "shelf",
+    "sink",
+    "windowsill",
+    "bag",
+    "smoke detector"
+  ],
+  "base_ids": [
+    0,
+    2,
+    4,
+    1,
+    3,
+    14,
+    15,
+    5,
+    70,
+    6,
+    9,
+    21
+  ],
+  "query_val_scenes": [
+    "09c1414f1b",
+    "0d2ee665be",
+    "13c3e046d7",
+    "1ada7a0617",
+    "21d970d8de",
+    "25f3b7a318",
+    "27dd4da69e",
+    "286b55a2bf",
+    "31a2c91c43",
+    "3864514494",
+    "38d58a7a31",
+    "3db0a1c8f3",
+    "3e8bba0176",
+    "3f15a9266d",
+    "40aec5fffa",
+    "45b0dac5e3",
+    "5748ce6f01",
+    "578511c8a9",
+    "5942004064",
+    "5eb31827b7",
+    "5ee7c22ba0",
+    "5f99900f09",
+    "6115eddb86",
+    "7831862f02",
+    "7b6477cb95",
+    "7bc286c1b6",
+    "825d228aec",
+    "9071e139d9",
+    "99fa5c25e1",
+    "a24f64f7fb",
+    "a8bf42d646",
+    "a980334473",
+    "ac48a9b736",
+    "acd95847c5",
+    "b0a08200c9",
+    "bcd2436daf",
+    "bde1e479ad",
+    "c49a8c6cff",
+    "c4c04e6d6c",
+    "c50d2d1d42",
+    "c5439f4607",
+    "cc5237fd77",
+    "d755b3d9d8",
+    "e398684d27",
+    "e7af285f7d",
+    "f2dc06b1d2",
+    "f3685d06a9",
+    "f3d64c30f8",
+    "f9f95681fd",
+    "fb5a96b1a2"
+  ],
+  "splits": [
+    {
+      "split_id": 0,
+      "seed": 2031,
+      "support": [
+        {
+          "novel_idx": 1,
+          "orig_class_id": 17,
+          "class_name": "monitor",
+          "scene_id": "8be0cd3817",
+          "instance_id": 47,
+          "n_pts": 13860
+        },
+        {
+          "novel_idx": 1,
+          "orig_class_id": 17,
+          "class_name": "monitor",
+          "scene_id": "4318f8bb3c",
+          "instance_id": 15,
+          "n_pts": 8717
+        },
+        {
+          "novel_idx": 1,
+          "orig_class_id": 17,
+          "class_name": "monitor",
+          "scene_id": "55b2bf8036",
+          "instance_id": 68,
+          "n_pts": 15369
+        },
+        {
+          "novel_idx": 1,
+          "orig_class_id": 17,
+          "class_name": "monitor",
+          "scene_id": "9b74afd2d2",
+          "instance_id": 29,
+          "n_pts": 11610
+        },
+        {
+          "novel_idx": 1,
+          "orig_class_id": 17,
+          "class_name": "monitor",
+          "scene_id": "c06a983e63",
+          "instance_id": 17,
+          "n_pts": 44759
+        },
+        {
+          "novel_idx": 2,
+          "orig_class_id": 13,
+          "class_name": "whiteboard",
+          "scene_id": "c173f62b15",
+          "instance_id": 44,
+          "n_pts": 10565
+        },
+        {
+          "novel_idx": 2,
+          "orig_class_id": 13,
+          "class_name": "whiteboard",
+          "scene_id": "f34d532901",
+          "instance_id": 81,
+          "n_pts": 28754
+        },
+        {
+          "novel_idx": 2,
+          "orig_class_id": 13,
+          "class_name": "whiteboard",
+          "scene_id": "d6d9ddb03f",
+          "instance_id": 57,
+          "n_pts": 14797
+        },
+        {
+          "novel_idx": 2,
+          "orig_class_id": 13,
+          "class_name": "whiteboard",
+          "scene_id": "ad2d07fd11",
+          "instance_id": 69,
+          "n_pts": 18738
+        },
+        {
+          "novel_idx": 2,
+          "orig_class_id": 13,
+          "class_name": "whiteboard",
+          "scene_id": "daffc70503",
+          "instance_id": 30,
+          "n_pts": 27990
+        },
+        {
+          "novel_idx": 3,
+          "orig_class_id": 11,
+          "class_name": "office chair",
+          "scene_id": "2a496183e1",
+          "instance_id": 40,
+          "n_pts": 13871
+        },
+        {
+          "novel_idx": 3,
+          "orig_class_id": 11,
+          "class_name": "office chair",
+          "scene_id": "8890d0a267",
+          "instance_id": 65,
+          "n_pts": 34547
+        },
+        {
+          "novel_idx": 3,
+          "orig_class_id": 11,
+          "class_name": "office chair",
+          "scene_id": "fd361ab85f",
+          "instance_id": 16,
+          "n_pts": 12076
+        },
+        {
+          "novel_idx": 3,
+          "orig_class_id": 11,
+          "class_name": "office chair",
+          "scene_id": "54b6127146",
+          "instance_id": 60,
+          "n_pts": 23770
+        },
+        {
+          "novel_idx": 3,
+          "orig_class_id": 11,
+          "class_name": "office chair",
+          "scene_id": "0b031f3119",
+          "instance_id": 77,
+          "n_pts": 12605
+        },
+        {
+          "novel_idx": 4,
+          "orig_class_id": 56,
+          "class_name": "bottle",
+          "scene_id": "94ee15e8ba",
+          "instance_id": 81,
+          "n_pts": 290
+        },
+        {
+          "novel_idx": 4,
+          "orig_class_id": 56,
+          "class_name": "bottle",
+          "scene_id": "320c3af000",
+          "instance_id": 53,
+          "n_pts": 291
+        },
+        {
+          "novel_idx": 4,
+          "orig_class_id": 56,
+          "class_name": "bottle",
+          "scene_id": "b09431c547",
+          "instance_id": 19,
+          "n_pts": 542
+        },
+        {
+          "novel_idx": 4,
+          "orig_class_id": 56,
+          "class_name": "bottle",
+          "scene_id": "ed2216380b",
+          "instance_id": 78,
+          "n_pts": 366
+        },
+        {
+          "novel_idx": 4,
+          "orig_class_id": 56,
+          "class_name": "bottle",
+          "scene_id": "39f36da05b",
+          "instance_id": 54,
+          "n_pts": 1618
+        },
+        {
+          "novel_idx": 5,
+          "orig_class_id": 19,
+          "class_name": "doorframe",
+          "scene_id": "2e74812d00",
+          "instance_id": 167,
+          "n_pts": 3224
+        },
+        {
+          "novel_idx": 5,
+          "orig_class_id": 19,
+          "class_name": "doorframe",
+          "scene_id": "419cbe7c11",
+          "instance_id": 46,
+          "n_pts": 4631
+        },
+        {
+          "novel_idx": 5,
+          "orig_class_id": 19,
+          "class_name": "doorframe",
+          "scene_id": "0cf2e9402d",
+          "instance_id": 66,
+          "n_pts": 4894
+        },
+        {
+          "novel_idx": 5,
+          "orig_class_id": 19,
+          "class_name": "doorframe",
+          "scene_id": "0e75f3c4d9",
+          "instance_id": 36,
+          "n_pts": 3206
+        },
+        {
+          "novel_idx": 5,
+          "orig_class_id": 19,
+          "class_name": "doorframe",
+          "scene_id": "d7abfc4b17",
+          "instance_id": 20,
+          "n_pts": 6962
+        },
+        {
+          "novel_idx": 6,
+          "orig_class_id": 45,
+          "class_name": "keyboard",
+          "scene_id": "a29cccc784",
+          "instance_id": 166,
+          "n_pts": 2653
+        },
+        {
+          "novel_idx": 6,
+          "orig_class_id": 45,
+          "class_name": "keyboard",
+          "scene_id": "9b74afd2d2",
+          "instance_id": 32,
+          "n_pts": 5434
+        },
+        {
+          "novel_idx": 6,
+          "orig_class_id": 45,
+          "class_name": "keyboard",
+          "scene_id": "355e5e32db",
+          "instance_id": 33,
+          "n_pts": 1501
+        },
+        {
+          "novel_idx": 6,
+          "orig_class_id": 45,
+          "class_name": "keyboard",
+          "scene_id": "f248c2bcdc",
+          "instance_id": 7,
+          "n_pts": 2153
+        },
+        {
+          "novel_idx": 6,
+          "orig_class_id": 45,
+          "class_name": "keyboard",
+          "scene_id": "98b4ec142f",
+          "instance_id": 78,
+          "n_pts": 2388
+        },
+        {
+          "novel_idx": 7,
+          "orig_class_id": 16,
+          "class_name": "window frame",
+          "scene_id": "076c822ecc",
+          "instance_id": 78,
+          "n_pts": 2315
+        },
+        {
+          "novel_idx": 7,
+          "orig_class_id": 16,
+          "class_name": "window frame",
+          "scene_id": "1b9692f0c7",
+          "instance_id": 16,
+          "n_pts": 12357
+        },
+        {
+          "novel_idx": 7,
+          "orig_class_id": 16,
+          "class_name": "window frame",
+          "scene_id": "fb05e13ad1",
+          "instance_id": 12,
+          "n_pts": 23080
+        },
+        {
+          "novel_idx": 7,
+          "orig_class_id": 16,
+          "class_name": "window frame",
+          "scene_id": "1831b3823a",
+          "instance_id": 69,
+          "n_pts": 19878
+        },
+        {
+          "novel_idx": 7,
+          "orig_class_id": 16,
+          "class_name": "window frame",
+          "scene_id": "87f6d7d564",
+          "instance_id": 29,
+          "n_pts": 3111
+        },
+        {
+          "novel_idx": 8,
+          "orig_class_id": 81,
+          "class_name": "mouse",
+          "scene_id": "c8f2218ee2",
+          "instance_id": 46,
+          "n_pts": 265
+        },
+        {
+          "novel_idx": 8,
+          "orig_class_id": 81,
+          "class_name": "mouse",
+          "scene_id": "89214f3ca0",
+          "instance_id": 71,
+          "n_pts": 256
+        },
+        {
+          "novel_idx": 8,
+          "orig_class_id": 81,
+          "class_name": "mouse",
+          "scene_id": "2a496183e1",
+          "instance_id": 67,
+          "n_pts": 483
+        },
+        {
+          "novel_idx": 8,
+          "orig_class_id": 81,
+          "class_name": "mouse",
+          "scene_id": "1d003b07bd",
+          "instance_id": 12,
+          "n_pts": 143
+        },
+        {
+          "novel_idx": 8,
+          "orig_class_id": 81,
+          "class_name": "mouse",
+          "scene_id": "50809ea0d8",
+          "instance_id": 102,
+          "n_pts": 617
+        },
+        {
+          "novel_idx": 9,
+          "orig_class_id": 48,
+          "class_name": "paper",
+          "scene_id": "e91722b5a3",
+          "instance_id": 66,
+          "n_pts": 905
+        },
+        {
+          "novel_idx": 9,
+          "orig_class_id": 48,
+          "class_name": "paper",
+          "scene_id": "bc03d88fc3",
+          "instance_id": 56,
+          "n_pts": 714
+        },
+        {
+          "novel_idx": 9,
+          "orig_class_id": 48,
+          "class_name": "paper",
+          "scene_id": "ab6983ae6c",
+          "instance_id": 126,
+          "n_pts": 790
+        },
+        {
+          "novel_idx": 9,
+          "orig_class_id": 48,
+          "class_name": "paper",
+          "scene_id": "d918af9c5f",
+          "instance_id": 203,
+          "n_pts": 775
+        },
+        {
+          "novel_idx": 9,
+          "orig_class_id": 48,
+          "class_name": "paper",
+          "scene_id": "fb05e13ad1",
+          "instance_id": 15,
+          "n_pts": 461
+        },
+        {
+          "novel_idx": 10,
+          "orig_class_id": 7,
+          "class_name": "blinds",
+          "scene_id": "a08dda47a8",
+          "instance_id": 77,
+          "n_pts": 109915
+        },
+        {
+          "novel_idx": 10,
+          "orig_class_id": 7,
+          "class_name": "blinds",
+          "scene_id": "39f36da05b",
+          "instance_id": 31,
+          "n_pts": 27317
+        },
+        {
+          "novel_idx": 10,
+          "orig_class_id": 7,
+          "class_name": "blinds",
+          "scene_id": "98b4ec142f",
+          "instance_id": 121,
+          "n_pts": 17503
+        },
+        {
+          "novel_idx": 10,
+          "orig_class_id": 7,
+          "class_name": "blinds",
+          "scene_id": "785e7504b9",
+          "instance_id": 149,
+          "n_pts": 10619
+        },
+        {
+          "novel_idx": 10,
+          "orig_class_id": 7,
+          "class_name": "blinds",
+          "scene_id": "1841a0b525",
+          "instance_id": 20,
+          "n_pts": 60253
+        },
+        {
+          "novel_idx": 11,
+          "orig_class_id": 27,
+          "class_name": "trash can",
+          "scene_id": "0a76e06478",
+          "instance_id": 81,
+          "n_pts": 3429
+        },
+        {
+          "novel_idx": 11,
+          "orig_class_id": 27,
+          "class_name": "trash can",
+          "scene_id": "dfac5b38df",
+          "instance_id": 77,
+          "n_pts": 8002
+        },
+        {
+          "novel_idx": 11,
+          "orig_class_id": 27,
+          "class_name": "trash can",
+          "scene_id": "302a7f6b67",
+          "instance_id": 79,
+          "n_pts": 5257
+        },
+        {
+          "novel_idx": 11,
+          "orig_class_id": 27,
+          "class_name": "trash can",
+          "scene_id": "41b00feddb",
+          "instance_id": 94,
+          "n_pts": 2502
+        },
+        {
+          "novel_idx": 11,
+          "orig_class_id": 27,
+          "class_name": "trash can",
+          "scene_id": "ada5304e41",
+          "instance_id": 42,
+          "n_pts": 7950
+        },
+        {
+          "novel_idx": 12,
+          "orig_class_id": 61,
+          "class_name": "telephone",
+          "scene_id": "260fa55d50",
+          "instance_id": 21,
+          "n_pts": 5223
+        },
+        {
+          "novel_idx": 12,
+          "orig_class_id": 61,
+          "class_name": "telephone",
+          "scene_id": "54b6127146",
+          "instance_id": 27,
+          "n_pts": 2727
+        },
+        {
+          "novel_idx": 12,
+          "orig_class_id": 61,
+          "class_name": "telephone",
+          "scene_id": "bc400d86e1",
+          "instance_id": 6,
+          "n_pts": 2196
+        },
+        {
+          "novel_idx": 12,
+          "orig_class_id": 61,
+          "class_name": "telephone",
+          "scene_id": "56a0ec536c",
+          "instance_id": 49,
+          "n_pts": 1471
+        },
+        {
+          "novel_idx": 12,
+          "orig_class_id": 61,
+          "class_name": "telephone",
+          "scene_id": "07f5b601ee",
+          "instance_id": 46,
+          "n_pts": 1433
+        },
+        {
+          "novel_idx": 13,
+          "orig_class_id": 28,
+          "class_name": "book",
+          "scene_id": "39f36da05b",
+          "instance_id": 59,
+          "n_pts": 4540
+        },
+        {
+          "novel_idx": 13,
+          "orig_class_id": 28,
+          "class_name": "book",
+          "scene_id": "480ddaadc0",
+          "instance_id": 32,
+          "n_pts": 5485
+        },
+        {
+          "novel_idx": 13,
+          "orig_class_id": 28,
+          "class_name": "book",
+          "scene_id": "324d07a5b3",
+          "instance_id": 115,
+          "n_pts": 1941
+        },
+        {
+          "novel_idx": 13,
+          "orig_class_id": 28,
+          "class_name": "book",
+          "scene_id": "e0abd740ba",
+          "instance_id": 15,
+          "n_pts": 2453
+        },
+        {
+          "novel_idx": 13,
+          "orig_class_id": 28,
+          "class_name": "book",
+          "scene_id": "bb87c292ad",
+          "instance_id": 278,
+          "n_pts": 396
+        },
+        {
+          "novel_idx": 14,
+          "orig_class_id": 18,
+          "class_name": "shelf",
+          "scene_id": "f5401524e5",
+          "instance_id": 23,
+          "n_pts": 10379
+        },
+        {
+          "novel_idx": 14,
+          "orig_class_id": 18,
+          "class_name": "shelf",
+          "scene_id": "f34d532901",
+          "instance_id": 61,
+          "n_pts": 3249
+        },
+        {
+          "novel_idx": 14,
+          "orig_class_id": 18,
+          "class_name": "shelf",
+          "scene_id": "e0abd740ba",
+          "instance_id": 13,
+          "n_pts": 15823
+        },
+        {
+          "novel_idx": 14,
+          "orig_class_id": 18,
+          "class_name": "shelf",
+          "scene_id": "ab11145646",
+          "instance_id": 65,
+          "n_pts": 13440
+        },
+        {
+          "novel_idx": 14,
+          "orig_class_id": 18,
+          "class_name": "shelf",
+          "scene_id": "8b5caf3398",
+          "instance_id": 31,
+          "n_pts": 23826
+        },
+        {
+          "novel_idx": 15,
+          "orig_class_id": 37,
+          "class_name": "sink",
+          "scene_id": "a08d9a2476",
+          "instance_id": 30,
+          "n_pts": 4134
+        },
+        {
+          "novel_idx": 15,
+          "orig_class_id": 37,
+          "class_name": "sink",
+          "scene_id": "6ee2fc1070",
+          "instance_id": 7,
+          "n_pts": 3892
+        },
+        {
+          "novel_idx": 15,
+          "orig_class_id": 37,
+          "class_name": "sink",
+          "scene_id": "88cf747085",
+          "instance_id": 22,
+          "n_pts": 5869
+        },
+        {
+          "novel_idx": 15,
+          "orig_class_id": 37,
+          "class_name": "sink",
+          "scene_id": "0a7cc12c0e",
+          "instance_id": 16,
+          "n_pts": 6972
+        },
+        {
+          "novel_idx": 15,
+          "orig_class_id": 37,
+          "class_name": "sink",
+          "scene_id": "ebc200e928",
+          "instance_id": 25,
+          "n_pts": 8829
+        },
+        {
+          "novel_idx": 16,
+          "orig_class_id": 24,
+          "class_name": "windowsill",
+          "scene_id": "1366d5ae89",
+          "instance_id": 17,
+          "n_pts": 42910
+        },
+        {
+          "novel_idx": 16,
+          "orig_class_id": 24,
+          "class_name": "windowsill",
+          "scene_id": "d2f44bf242",
+          "instance_id": 107,
+          "n_pts": 18696
+        },
+        {
+          "novel_idx": 16,
+          "orig_class_id": 24,
+          "class_name": "windowsill",
+          "scene_id": "8a20d62ac0",
+          "instance_id": 125,
+          "n_pts": 5162
+        },
+        {
+          "novel_idx": 16,
+          "orig_class_id": 24,
+          "class_name": "windowsill",
+          "scene_id": "61adeff7d5",
+          "instance_id": 292,
+          "n_pts": 1411
+        },
+        {
+          "novel_idx": 16,
+          "orig_class_id": 24,
+          "class_name": "windowsill",
+          "scene_id": "fb05e13ad1",
+          "instance_id": 48,
+          "n_pts": 2638
+        },
+        {
+          "novel_idx": 17,
+          "orig_class_id": 38,
+          "class_name": "bag",
+          "scene_id": "5656608266",
+          "instance_id": 27,
+          "n_pts": 1909
+        },
+        {
+          "novel_idx": 17,
+          "orig_class_id": 38,
+          "class_name": "bag",
+          "scene_id": "39e6ee46df",
+          "instance_id": 56,
+          "n_pts": 10782
+        },
+        {
+          "novel_idx": 17,
+          "orig_class_id": 38,
+          "class_name": "bag",
+          "scene_id": "1a130d092a",
+          "instance_id": 47,
+          "n_pts": 1059
+        },
+        {
+          "novel_idx": 17,
+          "orig_class_id": 38,
+          "class_name": "bag",
+          "scene_id": "8890d0a267",
+          "instance_id": 37,
+          "n_pts": 6212
+        },
+        {
+          "novel_idx": 17,
+          "orig_class_id": 38,
+          "class_name": "bag",
+          "scene_id": "a003a6585e",
+          "instance_id": 95,
+          "n_pts": 5385
+        },
+        {
+          "novel_idx": 18,
+          "orig_class_id": 76,
+          "class_name": "smoke detector",
+          "scene_id": "8f82c394d6",
+          "instance_id": 10,
+          "n_pts": 382
+        },
+        {
+          "novel_idx": 18,
+          "orig_class_id": 76,
+          "class_name": "smoke detector",
+          "scene_id": "16c9bd2e1e",
+          "instance_id": 9,
+          "n_pts": 639
+        },
+        {
+          "novel_idx": 18,
+          "orig_class_id": 76,
+          "class_name": "smoke detector",
+          "scene_id": "89214f3ca0",
+          "instance_id": 35,
+          "n_pts": 310
+        },
+        {
+          "novel_idx": 18,
+          "orig_class_id": 76,
+          "class_name": "smoke detector",
+          "scene_id": "9859de300f",
+          "instance_id": 4,
+          "n_pts": 489
+        },
+        {
+          "novel_idx": 18,
+          "orig_class_id": 76,
+          "class_name": "smoke detector",
+          "scene_id": "55b2bf8036",
+          "instance_id": 25,
+          "n_pts": 832
+        }
+      ],
+      "support_scenes": [
+        "076c822ecc",
+        "07f5b601ee",
+        "0a76e06478",
+        "0a7cc12c0e",
+        "0b031f3119",
+        "0cf2e9402d",
+        "0e75f3c4d9",
+        "1366d5ae89",
+        "16c9bd2e1e",
+        "1831b3823a",
+        "1841a0b525",
+        "1a130d092a",
+        "1b9692f0c7",
+        "1d003b07bd",
+        "260fa55d50",
+        "2a496183e1",
+        "2e74812d00",
+        "302a7f6b67",
+        "320c3af000",
+        "324d07a5b3",
+        "355e5e32db",
+        "39e6ee46df",
+        "39f36da05b",
+        "419cbe7c11",
+        "41b00feddb",
+        "4318f8bb3c",
+        "480ddaadc0",
+        "50809ea0d8",
+        "54b6127146",
+        "55b2bf8036",
+        "5656608266",
+        "56a0ec536c",
+        "61adeff7d5",
+        "6ee2fc1070",
+        "785e7504b9",
+        "87f6d7d564",
+        "8890d0a267",
+        "88cf747085",
+        "89214f3ca0",
+        "8a20d62ac0",
+        "8b5caf3398",
+        "8be0cd3817",
+        "8f82c394d6",
+        "94ee15e8ba",
+        "9859de300f",
+        "98b4ec142f",
+        "9b74afd2d2",
+        "a003a6585e",
+        "a08d9a2476",
+        "a08dda47a8",
+        "a29cccc784",
+        "ab11145646",
+        "ab6983ae6c",
+        "ad2d07fd11",
+        "ada5304e41",
+        "b09431c547",
+        "bb87c292ad",
+        "bc03d88fc3",
+        "bc400d86e1",
+        "c06a983e63",
+        "c173f62b15",
+        "c8f2218ee2",
+        "d2f44bf242",
+        "d6d9ddb03f",
+        "d7abfc4b17",
+        "d918af9c5f",
+        "daffc70503",
+        "dfac5b38df",
+        "e0abd740ba",
+        "e91722b5a3",
+        "ebc200e928",
+        "ed2216380b",
+        "f248c2bcdc",
+        "f34d532901",
+        "f5401524e5",
+        "fb05e13ad1",
+        "fd361ab85f"
+      ],
+      "unlabeled_scenes_nested": [
+        "30966f4c6e",
+        "1b75758486",
+        "8d563fc2cc",
+        "108ec0b806",
+        "98fe276aa8",
+        "c47168fab2",
+        "824d9cfa6e",
+        "484ad681df",
+        "cbd4b3055e",
+        "689fec23d7",
+        "ef25276c25",
+        "0a5c013435",
+        "eb4bc76767",
+        "bd9305480d",
+        "104acbf7d2",
+        "e9ac2fc517",
+        "251443268c",
+        "45d2e33be1",
+        "b26e64c4b0",
+        "75d29d69b8",
+        "c0c863b72d",
+        "303745abc7",
+        "6b40d1a939",
+        "7cd2ac43b4",
+        "fe1733741f",
+        "9f21bdec45",
+        "4a1a3a7dc5",
+        "8a35ef3cfe",
+        "66c98f4a9b",
+        "a4e227f506"
+      ],
+      "default_M": 20
+    },
+    {
+      "split_id": 1,
+      "seed": 2131,
+      "support": [
+        {
+          "novel_idx": 1,
+          "orig_class_id": 17,
+          "class_name": "monitor",
+          "scene_id": "6f1848d1e3",
+          "instance_id": 59,
+          "n_pts": 5856
+        },
+        {
+          "novel_idx": 1,
+          "orig_class_id": 17,
+          "class_name": "monitor",
+          "scene_id": "8d563fc2cc",
+          "instance_id": 66,
+          "n_pts": 12475
+        },
+        {
+          "novel_idx": 1,
+          "orig_class_id": 17,
+          "class_name": "monitor",
+          "scene_id": "0e75f3c4d9",
+          "instance_id": 189,
+          "n_pts": 8373
+        },
+        {
+          "novel_idx": 1,
+          "orig_class_id": 17,
+          "class_name": "monitor",
+          "scene_id": "6464461276",
+          "instance_id": 43,
+          "n_pts": 8085
+        },
+        {
+          "novel_idx": 1,
+          "orig_class_id": 17,
+          "class_name": "monitor",
+          "scene_id": "d6cbe4b28b",
+          "instance_id": 11,
+          "n_pts": 7227
+        },
+        {
+          "novel_idx": 2,
+          "orig_class_id": 13,
+          "class_name": "whiteboard",
+          "scene_id": "076c822ecc",
+          "instance_id": 17,
+          "n_pts": 18204
+        },
+        {
+          "novel_idx": 2,
+          "orig_class_id": 13,
+          "class_name": "whiteboard",
+          "scene_id": "689fec23d7",
+          "instance_id": 36,
+          "n_pts": 15579
+        },
+        {
+          "novel_idx": 2,
+          "orig_class_id": 13,
+          "class_name": "whiteboard",
+          "scene_id": "9471b8d485",
+          "instance_id": 2,
+          "n_pts": 23290
+        },
+        {
+          "novel_idx": 2,
+          "orig_class_id": 13,
+          "class_name": "whiteboard",
+          "scene_id": "9460c8889d",
+          "instance_id": 26,
+          "n_pts": 57886
+        },
+        {
+          "novel_idx": 2,
+          "orig_class_id": 13,
+          "class_name": "whiteboard",
+          "scene_id": "bd7375297e",
+          "instance_id": 93,
+          "n_pts": 4441
+        },
+        {
+          "novel_idx": 3,
+          "orig_class_id": 11,
+          "class_name": "office chair",
+          "scene_id": "d918af9c5f",
+          "instance_id": 20,
+          "n_pts": 26322
+        },
+        {
+          "novel_idx": 3,
+          "orig_class_id": 11,
+          "class_name": "office chair",
+          "scene_id": "fd361ab85f",
+          "instance_id": 40,
+          "n_pts": 21922
+        },
+        {
+          "novel_idx": 3,
+          "orig_class_id": 11,
+          "class_name": "office chair",
+          "scene_id": "4a1a3a7dc5",
+          "instance_id": 35,
+          "n_pts": 23801
+        },
+        {
+          "novel_idx": 3,
+          "orig_class_id": 11,
+          "class_name": "office chair",
+          "scene_id": "7e09430da7",
+          "instance_id": 27,
+          "n_pts": 17800
+        },
+        {
+          "novel_idx": 3,
+          "orig_class_id": 11,
+          "class_name": "office chair",
+          "scene_id": "108ec0b806",
+          "instance_id": 17,
+          "n_pts": 12534
+        },
+        {
+          "novel_idx": 4,
+          "orig_class_id": 56,
+          "class_name": "bottle",
+          "scene_id": "c47168fab2",
+          "instance_id": 105,
+          "n_pts": 381
+        },
+        {
+          "novel_idx": 4,
+          "orig_class_id": 56,
+          "class_name": "bottle",
+          "scene_id": "bd7375297e",
+          "instance_id": 120,
+          "n_pts": 299
+        },
+        {
+          "novel_idx": 4,
+          "orig_class_id": 56,
+          "class_name": "bottle",
+          "scene_id": "893fb90e89",
+          "instance_id": 115,
+          "n_pts": 407
+        },
+        {
+          "novel_idx": 4,
+          "orig_class_id": 56,
+          "class_name": "bottle",
+          "scene_id": "ed2216380b",
+          "instance_id": 78,
+          "n_pts": 366
+        },
+        {
+          "novel_idx": 4,
+          "orig_class_id": 56,
+          "class_name": "bottle",
+          "scene_id": "d6d9ddb03f",
+          "instance_id": 5,
+          "n_pts": 383
+        },
+        {
+          "novel_idx": 5,
+          "orig_class_id": 19,
+          "class_name": "doorframe",
+          "scene_id": "f248c2bcdc",
+          "instance_id": 30,
+          "n_pts": 5773
+        },
+        {
+          "novel_idx": 5,
+          "orig_class_id": 19,
+          "class_name": "doorframe",
+          "scene_id": "7977624358",
+          "instance_id": 28,
+          "n_pts": 48373
+        },
+        {
+          "novel_idx": 5,
+          "orig_class_id": 19,
+          "class_name": "doorframe",
+          "scene_id": "75d29d69b8",
+          "instance_id": 66,
+          "n_pts": 3781
+        },
+        {
+          "novel_idx": 5,
+          "orig_class_id": 19,
+          "class_name": "doorframe",
+          "scene_id": "c545851c4f",
+          "instance_id": 72,
+          "n_pts": 11968
+        },
+        {
+          "novel_idx": 5,
+          "orig_class_id": 19,
+          "class_name": "doorframe",
+          "scene_id": "4c5c60fa76",
+          "instance_id": 33,
+          "n_pts": 10197
+        },
+        {
+          "novel_idx": 6,
+          "orig_class_id": 45,
+          "class_name": "keyboard",
+          "scene_id": "c8f2218ee2",
+          "instance_id": 66,
+          "n_pts": 1385
+        },
+        {
+          "novel_idx": 6,
+          "orig_class_id": 45,
+          "class_name": "keyboard",
+          "scene_id": "f8f12e4e6b",
+          "instance_id": 57,
+          "n_pts": 1206
+        },
+        {
+          "novel_idx": 6,
+          "orig_class_id": 45,
+          "class_name": "keyboard",
+          "scene_id": "bc400d86e1",
+          "instance_id": 9,
+          "n_pts": 4756
+        },
+        {
+          "novel_idx": 6,
+          "orig_class_id": 45,
+          "class_name": "keyboard",
+          "scene_id": "8d563fc2cc",
+          "instance_id": 70,
+          "n_pts": 839
+        },
+        {
+          "novel_idx": 6,
+          "orig_class_id": 45,
+          "class_name": "keyboard",
+          "scene_id": "c413b34238",
+          "instance_id": 18,
+          "n_pts": 2106
+        },
+        {
+          "novel_idx": 7,
+          "orig_class_id": 16,
+          "class_name": "window frame",
+          "scene_id": "f34d532901",
+          "instance_id": 24,
+          "n_pts": 13339
+        },
+        {
+          "novel_idx": 7,
+          "orig_class_id": 16,
+          "class_name": "window frame",
+          "scene_id": "95d525fbfd",
+          "instance_id": 159,
+          "n_pts": 3920
+        },
+        {
+          "novel_idx": 7,
+          "orig_class_id": 16,
+          "class_name": "window frame",
+          "scene_id": "52599ae063",
+          "instance_id": 12,
+          "n_pts": 10068
+        },
+        {
+          "novel_idx": 7,
+          "orig_class_id": 16,
+          "class_name": "window frame",
+          "scene_id": "dfac5b38df",
+          "instance_id": 75,
+          "n_pts": 3854
+        },
+        {
+          "novel_idx": 7,
+          "orig_class_id": 16,
+          "class_name": "window frame",
+          "scene_id": "2b1dc6d6a5",
+          "instance_id": 9,
+          "n_pts": 17505
+        },
+        {
+          "novel_idx": 8,
+          "orig_class_id": 81,
+          "class_name": "mouse",
+          "scene_id": "a1d9da703c",
+          "instance_id": 19,
+          "n_pts": 278
+        },
+        {
+          "novel_idx": 8,
+          "orig_class_id": 81,
+          "class_name": "mouse",
+          "scene_id": "2a496183e1",
+          "instance_id": 77,
+          "n_pts": 272
+        },
+        {
+          "novel_idx": 8,
+          "orig_class_id": 81,
+          "class_name": "mouse",
+          "scene_id": "394a542a19",
+          "instance_id": 13,
+          "n_pts": 234
+        },
+        {
+          "novel_idx": 8,
+          "orig_class_id": 81,
+          "class_name": "mouse",
+          "scene_id": "a05ee63164",
+          "instance_id": 122,
+          "n_pts": 212
+        },
+        {
+          "novel_idx": 8,
+          "orig_class_id": 81,
+          "class_name": "mouse",
+          "scene_id": "302a7f6b67",
+          "instance_id": 57,
+          "n_pts": 330
+        },
+        {
+          "novel_idx": 9,
+          "orig_class_id": 48,
+          "class_name": "paper",
+          "scene_id": "785e7504b9",
+          "instance_id": 75,
+          "n_pts": 606
+        },
+        {
+          "novel_idx": 9,
+          "orig_class_id": 48,
+          "class_name": "paper",
+          "scene_id": "6464461276",
+          "instance_id": 60,
+          "n_pts": 166
+        },
+        {
+          "novel_idx": 9,
+          "orig_class_id": 48,
+          "class_name": "paper",
+          "scene_id": "0a184cf634",
+          "instance_id": 109,
+          "n_pts": 799
+        },
+        {
+          "novel_idx": 9,
+          "orig_class_id": 48,
+          "class_name": "paper",
+          "scene_id": "c545851c4f",
+          "instance_id": 71,
+          "n_pts": 389
+        },
+        {
+          "novel_idx": 9,
+          "orig_class_id": 48,
+          "class_name": "paper",
+          "scene_id": "ab11145646",
+          "instance_id": 76,
+          "n_pts": 1588
+        },
+        {
+          "novel_idx": 10,
+          "orig_class_id": 7,
+          "class_name": "blinds",
+          "scene_id": "d918af9c5f",
+          "instance_id": 143,
+          "n_pts": 10050
+        },
+        {
+          "novel_idx": 10,
+          "orig_class_id": 7,
+          "class_name": "blinds",
+          "scene_id": "1b75758486",
+          "instance_id": 111,
+          "n_pts": 2836
+        },
+        {
+          "novel_idx": 10,
+          "orig_class_id": 7,
+          "class_name": "blinds",
+          "scene_id": "f248c2bcdc",
+          "instance_id": 44,
+          "n_pts": 16314
+        },
+        {
+          "novel_idx": 10,
+          "orig_class_id": 7,
+          "class_name": "blinds",
+          "scene_id": "824d9cfa6e",
+          "instance_id": 88,
+          "n_pts": 54851
+        },
+        {
+          "novel_idx": 10,
+          "orig_class_id": 7,
+          "class_name": "blinds",
+          "scene_id": "6f1848d1e3",
+          "instance_id": 99,
+          "n_pts": 22909
+        },
+        {
+          "novel_idx": 11,
+          "orig_class_id": 27,
+          "class_name": "trash can",
+          "scene_id": "ad2d07fd11",
+          "instance_id": 86,
+          "n_pts": 11723
+        },
+        {
+          "novel_idx": 11,
+          "orig_class_id": 27,
+          "class_name": "trash can",
+          "scene_id": "260db9cf5a",
+          "instance_id": 58,
+          "n_pts": 10601
+        },
+        {
+          "novel_idx": 11,
+          "orig_class_id": 27,
+          "class_name": "trash can",
+          "scene_id": "6b40d1a939",
+          "instance_id": 26,
+          "n_pts": 2379
+        },
+        {
+          "novel_idx": 11,
+          "orig_class_id": 27,
+          "class_name": "trash can",
+          "scene_id": "d918af9c5f",
+          "instance_id": 332,
+          "n_pts": 16134
+        },
+        {
+          "novel_idx": 11,
+          "orig_class_id": 27,
+          "class_name": "trash can",
+          "scene_id": "bc400d86e1",
+          "instance_id": 56,
+          "n_pts": 3961
+        },
+        {
+          "novel_idx": 12,
+          "orig_class_id": 61,
+          "class_name": "telephone",
+          "scene_id": "302a7f6b67",
+          "instance_id": 6,
+          "n_pts": 5088
+        },
+        {
+          "novel_idx": 12,
+          "orig_class_id": 61,
+          "class_name": "telephone",
+          "scene_id": "ef18cf0708",
+          "instance_id": 34,
+          "n_pts": 1738
+        },
+        {
+          "novel_idx": 12,
+          "orig_class_id": 61,
+          "class_name": "telephone",
+          "scene_id": "87f6d7d564",
+          "instance_id": 23,
+          "n_pts": 1378
+        },
+        {
+          "novel_idx": 12,
+          "orig_class_id": 61,
+          "class_name": "telephone",
+          "scene_id": "bc03d88fc3",
+          "instance_id": 51,
+          "n_pts": 2789
+        },
+        {
+          "novel_idx": 12,
+          "orig_class_id": 61,
+          "class_name": "telephone",
+          "scene_id": "fe1733741f",
+          "instance_id": 227,
+          "n_pts": 809
+        },
+        {
+          "novel_idx": 13,
+          "orig_class_id": 28,
+          "class_name": "book",
+          "scene_id": "1a130d092a",
+          "instance_id": 61,
+          "n_pts": 2175
+        },
+        {
+          "novel_idx": 13,
+          "orig_class_id": 28,
+          "class_name": "book",
+          "scene_id": "8b2c0938d6",
+          "instance_id": 1,
+          "n_pts": 626
+        },
+        {
+          "novel_idx": 13,
+          "orig_class_id": 28,
+          "class_name": "book",
+          "scene_id": "1f7cbbdde1",
+          "instance_id": 75,
+          "n_pts": 241
+        },
+        {
+          "novel_idx": 13,
+          "orig_class_id": 28,
+          "class_name": "book",
+          "scene_id": "2e74812d00",
+          "instance_id": 84,
+          "n_pts": 472
+        },
+        {
+          "novel_idx": 13,
+          "orig_class_id": 28,
+          "class_name": "book",
+          "scene_id": "9471b8d485",
+          "instance_id": 10,
+          "n_pts": 1072
+        },
+        {
+          "novel_idx": 14,
+          "orig_class_id": 18,
+          "class_name": "shelf",
+          "scene_id": "40b56bf310",
+          "instance_id": 21,
+          "n_pts": 53135
+        },
+        {
+          "novel_idx": 14,
+          "orig_class_id": 18,
+          "class_name": "shelf",
+          "scene_id": "4c5c60fa76",
+          "instance_id": 218,
+          "n_pts": 4085
+        },
+        {
+          "novel_idx": 14,
+          "orig_class_id": 18,
+          "class_name": "shelf",
+          "scene_id": "c9abde4c4b",
+          "instance_id": 22,
+          "n_pts": 3427
+        },
+        {
+          "novel_idx": 14,
+          "orig_class_id": 18,
+          "class_name": "shelf",
+          "scene_id": "a08d9a2476",
+          "instance_id": 79,
+          "n_pts": 32778
+        },
+        {
+          "novel_idx": 14,
+          "orig_class_id": 18,
+          "class_name": "shelf",
+          "scene_id": "c173f62b15",
+          "instance_id": 55,
+          "n_pts": 16757
+        },
+        {
+          "novel_idx": 15,
+          "orig_class_id": 37,
+          "class_name": "sink",
+          "scene_id": "32280ecbca",
+          "instance_id": 92,
+          "n_pts": 3353
+        },
+        {
+          "novel_idx": 15,
+          "orig_class_id": 37,
+          "class_name": "sink",
+          "scene_id": "98b4ec142f",
+          "instance_id": 4,
+          "n_pts": 6231
+        },
+        {
+          "novel_idx": 15,
+          "orig_class_id": 37,
+          "class_name": "sink",
+          "scene_id": "e7ac609391",
+          "instance_id": 106,
+          "n_pts": 1887
+        },
+        {
+          "novel_idx": 15,
+          "orig_class_id": 37,
+          "class_name": "sink",
+          "scene_id": "7e09430da7",
+          "instance_id": 31,
+          "n_pts": 17044
+        },
+        {
+          "novel_idx": 15,
+          "orig_class_id": 37,
+          "class_name": "sink",
+          "scene_id": "8be0cd3817",
+          "instance_id": 61,
+          "n_pts": 5889
+        },
+        {
+          "novel_idx": 16,
+          "orig_class_id": 24,
+          "class_name": "windowsill",
+          "scene_id": "893fb90e89",
+          "instance_id": 89,
+          "n_pts": 8802
+        },
+        {
+          "novel_idx": 16,
+          "orig_class_id": 24,
+          "class_name": "windowsill",
+          "scene_id": "75d29d69b8",
+          "instance_id": 48,
+          "n_pts": 7377
+        },
+        {
+          "novel_idx": 16,
+          "orig_class_id": 24,
+          "class_name": "windowsill",
+          "scene_id": "6cc2231b9c",
+          "instance_id": 91,
+          "n_pts": 9843
+        },
+        {
+          "novel_idx": 16,
+          "orig_class_id": 24,
+          "class_name": "windowsill",
+          "scene_id": "9471b8d485",
+          "instance_id": 56,
+          "n_pts": 29984
+        },
+        {
+          "novel_idx": 16,
+          "orig_class_id": 24,
+          "class_name": "windowsill",
+          "scene_id": "cbd4b3055e",
+          "instance_id": 125,
+          "n_pts": 981
+        },
+        {
+          "novel_idx": 17,
+          "orig_class_id": 38,
+          "class_name": "bag",
+          "scene_id": "281ba69af1",
+          "instance_id": 158,
+          "n_pts": 2903
+        },
+        {
+          "novel_idx": 17,
+          "orig_class_id": 38,
+          "class_name": "bag",
+          "scene_id": "25927bb04c",
+          "instance_id": 64,
+          "n_pts": 7165
+        },
+        {
+          "novel_idx": 17,
+          "orig_class_id": 38,
+          "class_name": "bag",
+          "scene_id": "e3ecd49e2b",
+          "instance_id": 32,
+          "n_pts": 4317
+        },
+        {
+          "novel_idx": 17,
+          "orig_class_id": 38,
+          "class_name": "bag",
+          "scene_id": "961911d451",
+          "instance_id": 1,
+          "n_pts": 2567
+        },
+        {
+          "novel_idx": 17,
+          "orig_class_id": 38,
+          "class_name": "bag",
+          "scene_id": "ef69d58016",
+          "instance_id": 26,
+          "n_pts": 4984
+        },
+        {
+          "novel_idx": 18,
+          "orig_class_id": 76,
+          "class_name": "smoke detector",
+          "scene_id": "1f7cbbdde1",
+          "instance_id": 19,
+          "n_pts": 761
+        },
+        {
+          "novel_idx": 18,
+          "orig_class_id": 76,
+          "class_name": "smoke detector",
+          "scene_id": "c24f94007b",
+          "instance_id": 24,
+          "n_pts": 738
+        },
+        {
+          "novel_idx": 18,
+          "orig_class_id": 76,
+          "class_name": "smoke detector",
+          "scene_id": "55b2bf8036",
+          "instance_id": 25,
+          "n_pts": 832
+        },
+        {
+          "novel_idx": 18,
+          "orig_class_id": 76,
+          "class_name": "smoke detector",
+          "scene_id": "f6659a3107",
+          "instance_id": 10,
+          "n_pts": 453
+        },
+        {
+          "novel_idx": 18,
+          "orig_class_id": 76,
+          "class_name": "smoke detector",
+          "scene_id": "290ef3f2c9",
+          "instance_id": 27,
+          "n_pts": 311
+        }
+      ],
+      "support_scenes": [
+        "076c822ecc",
+        "0a184cf634",
+        "0e75f3c4d9",
+        "108ec0b806",
+        "1a130d092a",
+        "1b75758486",
+        "1f7cbbdde1",
+        "25927bb04c",
+        "260db9cf5a",
+        "281ba69af1",
+        "290ef3f2c9",
+        "2a496183e1",
+        "2b1dc6d6a5",
+        "2e74812d00",
+        "302a7f6b67",
+        "32280ecbca",
+        "394a542a19",
+        "40b56bf310",
+        "4a1a3a7dc5",
+        "4c5c60fa76",
+        "52599ae063",
+        "55b2bf8036",
+        "6464461276",
+        "689fec23d7",
+        "6b40d1a939",
+        "6cc2231b9c",
+        "6f1848d1e3",
+        "75d29d69b8",
+        "785e7504b9",
+        "7977624358",
+        "7e09430da7",
+        "824d9cfa6e",
+        "87f6d7d564",
+        "893fb90e89",
+        "8b2c0938d6",
+        "8be0cd3817",
+        "8d563fc2cc",
+        "9460c8889d",
+        "9471b8d485",
+        "95d525fbfd",
+        "961911d451",
+        "98b4ec142f",
+        "a05ee63164",
+        "a08d9a2476",
+        "a1d9da703c",
+        "ab11145646",
+        "ad2d07fd11",
+        "bc03d88fc3",
+        "bc400d86e1",
+        "bd7375297e",
+        "c173f62b15",
+        "c24f94007b",
+        "c413b34238",
+        "c47168fab2",
+        "c545851c4f",
+        "c8f2218ee2",
+        "c9abde4c4b",
+        "cbd4b3055e",
+        "d6cbe4b28b",
+        "d6d9ddb03f",
+        "d918af9c5f",
+        "dfac5b38df",
+        "e3ecd49e2b",
+        "e7ac609391",
+        "ed2216380b",
+        "ef18cf0708",
+        "ef69d58016",
+        "f248c2bcdc",
+        "f34d532901",
+        "f6659a3107",
+        "f8f12e4e6b",
+        "fd361ab85f",
+        "fe1733741f"
+      ],
+      "unlabeled_scenes_nested": [
+        "8e6ff28354",
+        "f07340dfea",
+        "39e6ee46df",
+        "88627b561e",
+        "e0abd740ba",
+        "0b031f3119",
+        "6d89a7320d",
+        "b08a908f0f",
+        "d6702c681d",
+        "50809ea0d8",
+        "4ea827f5a1",
+        "260fa55d50",
+        "d415cc449b",
+        "116456116b",
+        "1366d5ae89",
+        "5654092cc2",
+        "419cbe7c11",
+        "b20a261fdf",
+        "e050c15a8d",
+        "104acbf7d2",
+        "d2f44bf242",
+        "47b37eb6f9",
+        "61adeff7d5",
+        "e1b1d9de55",
+        "5d152fab1b",
+        "a4e227f506",
+        "c06a983e63",
+        "7079b59642",
+        "bb87c292ad",
+        "3f1e1610de"
+      ],
+      "default_M": 20
+    },
+    {
+      "split_id": 2,
+      "seed": 2231,
+      "support": [
+        {
+          "novel_idx": 1,
+          "orig_class_id": 17,
+          "class_name": "monitor",
+          "scene_id": "7e09430da7",
+          "instance_id": 15,
+          "n_pts": 14673
+        },
+        {
+          "novel_idx": 1,
+          "orig_class_id": 17,
+          "class_name": "monitor",
+          "scene_id": "e050c15a8d",
+          "instance_id": 30,
+          "n_pts": 14130
+        },
+        {
+          "novel_idx": 1,
+          "orig_class_id": 17,
+          "class_name": "monitor",
+          "scene_id": "e3ecd49e2b",
+          "instance_id": 59,
+          "n_pts": 3374
+        },
+        {
+          "novel_idx": 1,
+          "orig_class_id": 17,
+          "class_name": "monitor",
+          "scene_id": "faec2f0468",
+          "instance_id": 7,
+          "n_pts": 11915
+        },
+        {
+          "novel_idx": 1,
+          "orig_class_id": 17,
+          "class_name": "monitor",
+          "scene_id": "785e7504b9",
+          "instance_id": 132,
+          "n_pts": 8911
+        },
+        {
+          "novel_idx": 2,
+          "orig_class_id": 13,
+          "class_name": "whiteboard",
+          "scene_id": "1b75758486",
+          "instance_id": 45,
+          "n_pts": 15106
+        },
+        {
+          "novel_idx": 2,
+          "orig_class_id": 13,
+          "class_name": "whiteboard",
+          "scene_id": "b08a908f0f",
+          "instance_id": 51,
+          "n_pts": 28293
+        },
+        {
+          "novel_idx": 2,
+          "orig_class_id": 13,
+          "class_name": "whiteboard",
+          "scene_id": "08bbbdcc3d",
+          "instance_id": 13,
+          "n_pts": 76686
+        },
+        {
+          "novel_idx": 2,
+          "orig_class_id": 13,
+          "class_name": "whiteboard",
+          "scene_id": "2e74812d00",
+          "instance_id": 163,
+          "n_pts": 18864
+        },
+        {
+          "novel_idx": 2,
+          "orig_class_id": 13,
+          "class_name": "whiteboard",
+          "scene_id": "c173f62b15",
+          "instance_id": 43,
+          "n_pts": 4284
+        },
+        {
+          "novel_idx": 3,
+          "orig_class_id": 11,
+          "class_name": "office chair",
+          "scene_id": "e9ac2fc517",
+          "instance_id": 48,
+          "n_pts": 17084
+        },
+        {
+          "novel_idx": 3,
+          "orig_class_id": 11,
+          "class_name": "office chair",
+          "scene_id": "67d702f2e8",
+          "instance_id": 13,
+          "n_pts": 28686
+        },
+        {
+          "novel_idx": 3,
+          "orig_class_id": 11,
+          "class_name": "office chair",
+          "scene_id": "893fb90e89",
+          "instance_id": 6,
+          "n_pts": 16570
+        },
+        {
+          "novel_idx": 3,
+          "orig_class_id": 11,
+          "class_name": "office chair",
+          "scene_id": "59e3f1ea37",
+          "instance_id": 21,
+          "n_pts": 14078
+        },
+        {
+          "novel_idx": 3,
+          "orig_class_id": 11,
+          "class_name": "office chair",
+          "scene_id": "ccfd3ed9c7",
+          "instance_id": 7,
+          "n_pts": 26036
+        },
+        {
+          "novel_idx": 4,
+          "orig_class_id": 56,
+          "class_name": "bottle",
+          "scene_id": "bc03d88fc3",
+          "instance_id": 52,
+          "n_pts": 698
+        },
+        {
+          "novel_idx": 4,
+          "orig_class_id": 56,
+          "class_name": "bottle",
+          "scene_id": "410c470782",
+          "instance_id": 180,
+          "n_pts": 291
+        },
+        {
+          "novel_idx": 4,
+          "orig_class_id": 56,
+          "class_name": "bottle",
+          "scene_id": "281bc17764",
+          "instance_id": 79,
+          "n_pts": 423
+        },
+        {
+          "novel_idx": 4,
+          "orig_class_id": 56,
+          "class_name": "bottle",
+          "scene_id": "824d9cfa6e",
+          "instance_id": 55,
+          "n_pts": 1779
+        },
+        {
+          "novel_idx": 4,
+          "orig_class_id": 56,
+          "class_name": "bottle",
+          "scene_id": "7e09430da7",
+          "instance_id": 90,
+          "n_pts": 153
+        },
+        {
+          "novel_idx": 5,
+          "orig_class_id": 19,
+          "class_name": "doorframe",
+          "scene_id": "a5114ca13d",
+          "instance_id": 5,
+          "n_pts": 3186
+        },
+        {
+          "novel_idx": 5,
+          "orig_class_id": 19,
+          "class_name": "doorframe",
+          "scene_id": "fb05e13ad1",
+          "instance_id": 47,
+          "n_pts": 3725
+        },
+        {
+          "novel_idx": 5,
+          "orig_class_id": 19,
+          "class_name": "doorframe",
+          "scene_id": "260fa55d50",
+          "instance_id": 52,
+          "n_pts": 3615
+        },
+        {
+          "novel_idx": 5,
+          "orig_class_id": 19,
+          "class_name": "doorframe",
+          "scene_id": "e7ac609391",
+          "instance_id": 56,
+          "n_pts": 4021
+        },
+        {
+          "novel_idx": 5,
+          "orig_class_id": 19,
+          "class_name": "doorframe",
+          "scene_id": "41b00feddb",
+          "instance_id": 125,
+          "n_pts": 5547
+        },
+        {
+          "novel_idx": 6,
+          "orig_class_id": 45,
+          "class_name": "keyboard",
+          "scene_id": "3f1e1610de",
+          "instance_id": 34,
+          "n_pts": 3484
+        },
+        {
+          "novel_idx": 6,
+          "orig_class_id": 45,
+          "class_name": "keyboard",
+          "scene_id": "a1d9da703c",
+          "instance_id": 110,
+          "n_pts": 1052
+        },
+        {
+          "novel_idx": 6,
+          "orig_class_id": 45,
+          "class_name": "keyboard",
+          "scene_id": "faec2f0468",
+          "instance_id": 42,
+          "n_pts": 1710
+        },
+        {
+          "novel_idx": 6,
+          "orig_class_id": 45,
+          "class_name": "keyboard",
+          "scene_id": "ef18cf0708",
+          "instance_id": 73,
+          "n_pts": 1048
+        },
+        {
+          "novel_idx": 6,
+          "orig_class_id": 45,
+          "class_name": "keyboard",
+          "scene_id": "be0ed6b33c",
+          "instance_id": 8,
+          "n_pts": 918
+        },
+        {
+          "novel_idx": 7,
+          "orig_class_id": 16,
+          "class_name": "window frame",
+          "scene_id": "75d29d69b8",
+          "instance_id": 65,
+          "n_pts": 14495
+        },
+        {
+          "novel_idx": 7,
+          "orig_class_id": 16,
+          "class_name": "window frame",
+          "scene_id": "69e5939669",
+          "instance_id": 246,
+          "n_pts": 4162
+        },
+        {
+          "novel_idx": 7,
+          "orig_class_id": 16,
+          "class_name": "window frame",
+          "scene_id": "410c470782",
+          "instance_id": 186,
+          "n_pts": 2506
+        },
+        {
+          "novel_idx": 7,
+          "orig_class_id": 16,
+          "class_name": "window frame",
+          "scene_id": "1831b3823a",
+          "instance_id": 69,
+          "n_pts": 19878
+        },
+        {
+          "novel_idx": 7,
+          "orig_class_id": 16,
+          "class_name": "window frame",
+          "scene_id": "116456116b",
+          "instance_id": 38,
+          "n_pts": 14848
+        },
+        {
+          "novel_idx": 8,
+          "orig_class_id": 81,
+          "class_name": "mouse",
+          "scene_id": "09bced689e",
+          "instance_id": 69,
+          "n_pts": 265
+        },
+        {
+          "novel_idx": 8,
+          "orig_class_id": 81,
+          "class_name": "mouse",
+          "scene_id": "9f79564dbf",
+          "instance_id": 106,
+          "n_pts": 213
+        },
+        {
+          "novel_idx": 8,
+          "orig_class_id": 81,
+          "class_name": "mouse",
+          "scene_id": "961911d451",
+          "instance_id": 44,
+          "n_pts": 351
+        },
+        {
+          "novel_idx": 8,
+          "orig_class_id": 81,
+          "class_name": "mouse",
+          "scene_id": "ccfd3ed9c7",
+          "instance_id": 94,
+          "n_pts": 216
+        },
+        {
+          "novel_idx": 8,
+          "orig_class_id": 81,
+          "class_name": "mouse",
+          "scene_id": "251443268c",
+          "instance_id": 18,
+          "n_pts": 250
+        },
+        {
+          "novel_idx": 9,
+          "orig_class_id": 48,
+          "class_name": "paper",
+          "scene_id": "fe1733741f",
+          "instance_id": 111,
+          "n_pts": 609
+        },
+        {
+          "novel_idx": 9,
+          "orig_class_id": 48,
+          "class_name": "paper",
+          "scene_id": "94ee15e8ba",
+          "instance_id": 31,
+          "n_pts": 224
+        },
+        {
+          "novel_idx": 9,
+          "orig_class_id": 48,
+          "class_name": "paper",
+          "scene_id": "480ddaadc0",
+          "instance_id": 15,
+          "n_pts": 476
+        },
+        {
+          "novel_idx": 9,
+          "orig_class_id": 48,
+          "class_name": "paper",
+          "scene_id": "e91722b5a3",
+          "instance_id": 49,
+          "n_pts": 628
+        },
+        {
+          "novel_idx": 9,
+          "orig_class_id": 48,
+          "class_name": "paper",
+          "scene_id": "1b9692f0c7",
+          "instance_id": 44,
+          "n_pts": 1502
+        },
+        {
+          "novel_idx": 10,
+          "orig_class_id": 7,
+          "class_name": "blinds",
+          "scene_id": "28a9ee4557",
+          "instance_id": 10,
+          "n_pts": 73014
+        },
+        {
+          "novel_idx": 10,
+          "orig_class_id": 7,
+          "class_name": "blinds",
+          "scene_id": "8b2c0938d6",
+          "instance_id": 84,
+          "n_pts": 81045
+        },
+        {
+          "novel_idx": 10,
+          "orig_class_id": 7,
+          "class_name": "blinds",
+          "scene_id": "8e00ac7f59",
+          "instance_id": 63,
+          "n_pts": 90100
+        },
+        {
+          "novel_idx": 10,
+          "orig_class_id": 7,
+          "class_name": "blinds",
+          "scene_id": "9460c8889d",
+          "instance_id": 34,
+          "n_pts": 25045
+        },
+        {
+          "novel_idx": 10,
+          "orig_class_id": 7,
+          "class_name": "blinds",
+          "scene_id": "1a8e0d78c0",
+          "instance_id": 32,
+          "n_pts": 48910
+        },
+        {
+          "novel_idx": 11,
+          "orig_class_id": 27,
+          "class_name": "trash can",
+          "scene_id": "824d9cfa6e",
+          "instance_id": 75,
+          "n_pts": 4418
+        },
+        {
+          "novel_idx": 11,
+          "orig_class_id": 27,
+          "class_name": "trash can",
+          "scene_id": "ada5304e41",
+          "instance_id": 42,
+          "n_pts": 7950
+        },
+        {
+          "novel_idx": 11,
+          "orig_class_id": 27,
+          "class_name": "trash can",
+          "scene_id": "e050c15a8d",
+          "instance_id": 158,
+          "n_pts": 5549
+        },
+        {
+          "novel_idx": 11,
+          "orig_class_id": 27,
+          "class_name": "trash can",
+          "scene_id": "55b2bf8036",
+          "instance_id": 61,
+          "n_pts": 11906
+        },
+        {
+          "novel_idx": 11,
+          "orig_class_id": 27,
+          "class_name": "trash can",
+          "scene_id": "39e6ee46df",
+          "instance_id": 153,
+          "n_pts": 3432
+        },
+        {
+          "novel_idx": 12,
+          "orig_class_id": 61,
+          "class_name": "telephone",
+          "scene_id": "9b74afd2d2",
+          "instance_id": 51,
+          "n_pts": 1784
+        },
+        {
+          "novel_idx": 12,
+          "orig_class_id": 61,
+          "class_name": "telephone",
+          "scene_id": "acd69a1746",
+          "instance_id": 36,
+          "n_pts": 1669
+        },
+        {
+          "novel_idx": 12,
+          "orig_class_id": 61,
+          "class_name": "telephone",
+          "scene_id": "303745abc7",
+          "instance_id": 21,
+          "n_pts": 2033
+        },
+        {
+          "novel_idx": 12,
+          "orig_class_id": 61,
+          "class_name": "telephone",
+          "scene_id": "8133208cb6",
+          "instance_id": 153,
+          "n_pts": 2170
+        },
+        {
+          "novel_idx": 12,
+          "orig_class_id": 61,
+          "class_name": "telephone",
+          "scene_id": "ef18cf0708",
+          "instance_id": 35,
+          "n_pts": 644
+        },
+        {
+          "novel_idx": 13,
+          "orig_class_id": 28,
+          "class_name": "book",
+          "scene_id": "acd69a1746",
+          "instance_id": 75,
+          "n_pts": 369
+        },
+        {
+          "novel_idx": 13,
+          "orig_class_id": 28,
+          "class_name": "book",
+          "scene_id": "07ff1c45bb",
+          "instance_id": 98,
+          "n_pts": 337
+        },
+        {
+          "novel_idx": 13,
+          "orig_class_id": 28,
+          "class_name": "book",
+          "scene_id": "f8f12e4e6b",
+          "instance_id": 38,
+          "n_pts": 866
+        },
+        {
+          "novel_idx": 13,
+          "orig_class_id": 28,
+          "class_name": "book",
+          "scene_id": "079a326597",
+          "instance_id": 56,
+          "n_pts": 1541
+        },
+        {
+          "novel_idx": 13,
+          "orig_class_id": 28,
+          "class_name": "book",
+          "scene_id": "108ec0b806",
+          "instance_id": 33,
+          "n_pts": 196
+        },
+        {
+          "novel_idx": 14,
+          "orig_class_id": 18,
+          "class_name": "shelf",
+          "scene_id": "e9ac2fc517",
+          "instance_id": 58,
+          "n_pts": 29471
+        },
+        {
+          "novel_idx": 14,
+          "orig_class_id": 18,
+          "class_name": "shelf",
+          "scene_id": "69e5939669",
+          "instance_id": 50,
+          "n_pts": 6829
+        },
+        {
+          "novel_idx": 14,
+          "orig_class_id": 18,
+          "class_name": "shelf",
+          "scene_id": "4318f8bb3c",
+          "instance_id": 30,
+          "n_pts": 18880
+        },
+        {
+          "novel_idx": 14,
+          "orig_class_id": 18,
+          "class_name": "shelf",
+          "scene_id": "324d07a5b3",
+          "instance_id": 33,
+          "n_pts": 881
+        },
+        {
+          "novel_idx": 14,
+          "orig_class_id": 18,
+          "class_name": "shelf",
+          "scene_id": "785e7504b9",
+          "instance_id": 67,
+          "n_pts": 8526
+        },
+        {
+          "novel_idx": 15,
+          "orig_class_id": 37,
+          "class_name": "sink",
+          "scene_id": "0e75f3c4d9",
+          "instance_id": 63,
+          "n_pts": 4551
+        },
+        {
+          "novel_idx": 15,
+          "orig_class_id": 37,
+          "class_name": "sink",
+          "scene_id": "7cd2ac43b4",
+          "instance_id": 96,
+          "n_pts": 1920
+        },
+        {
+          "novel_idx": 15,
+          "orig_class_id": 37,
+          "class_name": "sink",
+          "scene_id": "3e928dc2f6",
+          "instance_id": 32,
+          "n_pts": 5580
+        },
+        {
+          "novel_idx": 15,
+          "orig_class_id": 37,
+          "class_name": "sink",
+          "scene_id": "b1d75ecd55",
+          "instance_id": 26,
+          "n_pts": 12212
+        },
+        {
+          "novel_idx": 15,
+          "orig_class_id": 37,
+          "class_name": "sink",
+          "scene_id": "6f1848d1e3",
+          "instance_id": 118,
+          "n_pts": 3705
+        },
+        {
+          "novel_idx": 16,
+          "orig_class_id": 24,
+          "class_name": "windowsill",
+          "scene_id": "f07340dfea",
+          "instance_id": 62,
+          "n_pts": 55950
+        },
+        {
+          "novel_idx": 16,
+          "orig_class_id": 24,
+          "class_name": "windowsill",
+          "scene_id": "8a20d62ac0",
+          "instance_id": 125,
+          "n_pts": 5162
+        },
+        {
+          "novel_idx": 16,
+          "orig_class_id": 24,
+          "class_name": "windowsill",
+          "scene_id": "e91722b5a3",
+          "instance_id": 27,
+          "n_pts": 1468
+        },
+        {
+          "novel_idx": 16,
+          "orig_class_id": 24,
+          "class_name": "windowsill",
+          "scene_id": "bf6e439e38",
+          "instance_id": 34,
+          "n_pts": 23804
+        },
+        {
+          "novel_idx": 16,
+          "orig_class_id": 24,
+          "class_name": "windowsill",
+          "scene_id": "88627b561e",
+          "instance_id": 61,
+          "n_pts": 90765
+        },
+        {
+          "novel_idx": 17,
+          "orig_class_id": 38,
+          "class_name": "bag",
+          "scene_id": "281bc17764",
+          "instance_id": 43,
+          "n_pts": 3189
+        },
+        {
+          "novel_idx": 17,
+          "orig_class_id": 38,
+          "class_name": "bag",
+          "scene_id": "4a1a3a7dc5",
+          "instance_id": 37,
+          "n_pts": 1198
+        },
+        {
+          "novel_idx": 17,
+          "orig_class_id": 38,
+          "class_name": "bag",
+          "scene_id": "e7ac609391",
+          "instance_id": 200,
+          "n_pts": 1560
+        },
+        {
+          "novel_idx": 17,
+          "orig_class_id": 38,
+          "class_name": "bag",
+          "scene_id": "961911d451",
+          "instance_id": 1,
+          "n_pts": 2567
+        },
+        {
+          "novel_idx": 17,
+          "orig_class_id": 38,
+          "class_name": "bag",
+          "scene_id": "07f5b601ee",
+          "instance_id": 29,
+          "n_pts": 3050
+        },
+        {
+          "novel_idx": 18,
+          "orig_class_id": 76,
+          "class_name": "smoke detector",
+          "scene_id": "ef25276c25",
+          "instance_id": 46,
+          "n_pts": 594
+        },
+        {
+          "novel_idx": 18,
+          "orig_class_id": 76,
+          "class_name": "smoke detector",
+          "scene_id": "bf6e439e38",
+          "instance_id": 64,
+          "n_pts": 830
+        },
+        {
+          "novel_idx": 18,
+          "orig_class_id": 76,
+          "class_name": "smoke detector",
+          "scene_id": "410c470782",
+          "instance_id": 50,
+          "n_pts": 222
+        },
+        {
+          "novel_idx": 18,
+          "orig_class_id": 76,
+          "class_name": "smoke detector",
+          "scene_id": "9859de300f",
+          "instance_id": 4,
+          "n_pts": 489
+        },
+        {
+          "novel_idx": 18,
+          "orig_class_id": 76,
+          "class_name": "smoke detector",
+          "scene_id": "cbd4b3055e",
+          "instance_id": 52,
+          "n_pts": 338
+        }
+      ],
+      "support_scenes": [
+        "079a326597",
+        "07f5b601ee",
+        "07ff1c45bb",
+        "08bbbdcc3d",
+        "09bced689e",
+        "0e75f3c4d9",
+        "108ec0b806",
+        "116456116b",
+        "1831b3823a",
+        "1a8e0d78c0",
+        "1b75758486",
+        "1b9692f0c7",
+        "251443268c",
+        "260fa55d50",
+        "281bc17764",
+        "28a9ee4557",
+        "2e74812d00",
+        "303745abc7",
+        "324d07a5b3",
+        "39e6ee46df",
+        "3e928dc2f6",
+        "3f1e1610de",
+        "410c470782",
+        "41b00feddb",
+        "4318f8bb3c",
+        "480ddaadc0",
+        "4a1a3a7dc5",
+        "55b2bf8036",
+        "59e3f1ea37",
+        "67d702f2e8",
+        "69e5939669",
+        "6f1848d1e3",
+        "75d29d69b8",
+        "785e7504b9",
+        "7cd2ac43b4",
+        "7e09430da7",
+        "8133208cb6",
+        "824d9cfa6e",
+        "88627b561e",
+        "893fb90e89",
+        "8a20d62ac0",
+        "8b2c0938d6",
+        "8e00ac7f59",
+        "9460c8889d",
+        "94ee15e8ba",
+        "961911d451",
+        "9859de300f",
+        "9b74afd2d2",
+        "9f79564dbf",
+        "a1d9da703c",
+        "a5114ca13d",
+        "acd69a1746",
+        "ada5304e41",
+        "b08a908f0f",
+        "b1d75ecd55",
+        "bc03d88fc3",
+        "be0ed6b33c",
+        "bf6e439e38",
+        "c173f62b15",
+        "cbd4b3055e",
+        "ccfd3ed9c7",
+        "e050c15a8d",
+        "e3ecd49e2b",
+        "e7ac609391",
+        "e91722b5a3",
+        "e9ac2fc517",
+        "ef18cf0708",
+        "ef25276c25",
+        "f07340dfea",
+        "f8f12e4e6b",
+        "faec2f0468",
+        "fb05e13ad1",
+        "fe1733741f"
+      ],
+      "unlabeled_scenes_nested": [
+        "076c822ecc",
+        "ad2d07fd11",
+        "8be0cd3817",
+        "c856c41c99",
+        "aaa11940d3",
+        "1841a0b525",
+        "80ffca8a48",
+        "32280ecbca",
+        "bd9305480d",
+        "c8f2218ee2",
+        "f6659a3107",
+        "bc2fce1d81",
+        "6b40d1a939",
+        "bd7375297e",
+        "e898c76c1f",
+        "1a130d092a",
+        "dfac5b38df",
+        "0a5c013435",
+        "89214f3ca0",
+        "104acbf7d2",
+        "54b6127146",
+        "d918af9c5f",
+        "8d563fc2cc",
+        "dc263dfbf0",
+        "320c3af000",
+        "302a7f6b67",
+        "cf1ffd871d",
+        "a003a6585e",
+        "8e6ff28354",
+        "1204e08f17"
+      ],
+      "default_M": 20
+    },
+    {
+      "split_id": 3,
+      "seed": 2331,
+      "support": [
+        {
+          "novel_idx": 1,
+          "orig_class_id": 17,
+          "class_name": "monitor",
+          "scene_id": "8a20d62ac0",
+          "instance_id": 35,
+          "n_pts": 7167
+        },
+        {
+          "novel_idx": 1,
+          "orig_class_id": 17,
+          "class_name": "monitor",
+          "scene_id": "55b2bf8036",
+          "instance_id": 54,
+          "n_pts": 11186
+        },
+        {
+          "novel_idx": 1,
+          "orig_class_id": 17,
+          "class_name": "monitor",
+          "scene_id": "b26e64c4b0",
+          "instance_id": 71,
+          "n_pts": 28428
+        },
+        {
+          "novel_idx": 1,
+          "orig_class_id": 17,
+          "class_name": "monitor",
+          "scene_id": "dfac5b38df",
+          "instance_id": 64,
+          "n_pts": 26801
+        },
+        {
+          "novel_idx": 1,
+          "orig_class_id": 17,
+          "class_name": "monitor",
+          "scene_id": "be0ed6b33c",
+          "instance_id": 28,
+          "n_pts": 5078
+        },
+        {
+          "novel_idx": 2,
+          "orig_class_id": 13,
+          "class_name": "whiteboard",
+          "scene_id": "e91722b5a3",
+          "instance_id": 75,
+          "n_pts": 9439
+        },
+        {
+          "novel_idx": 2,
+          "orig_class_id": 13,
+          "class_name": "whiteboard",
+          "scene_id": "824d9cfa6e",
+          "instance_id": 17,
+          "n_pts": 17808
+        },
+        {
+          "novel_idx": 2,
+          "orig_class_id": 13,
+          "class_name": "whiteboard",
+          "scene_id": "94ee15e8ba",
+          "instance_id": 10,
+          "n_pts": 19169
+        },
+        {
+          "novel_idx": 2,
+          "orig_class_id": 13,
+          "class_name": "whiteboard",
+          "scene_id": "961911d451",
+          "instance_id": 30,
+          "n_pts": 21334
+        },
+        {
+          "novel_idx": 2,
+          "orig_class_id": 13,
+          "class_name": "whiteboard",
+          "scene_id": "419cbe7c11",
+          "instance_id": 20,
+          "n_pts": 16012
+        },
+        {
+          "novel_idx": 3,
+          "orig_class_id": 11,
+          "class_name": "office chair",
+          "scene_id": "712dc47104",
+          "instance_id": 1,
+          "n_pts": 33205
+        },
+        {
+          "novel_idx": 3,
+          "orig_class_id": 11,
+          "class_name": "office chair",
+          "scene_id": "8a35ef3cfe",
+          "instance_id": 28,
+          "n_pts": 21865
+        },
+        {
+          "novel_idx": 3,
+          "orig_class_id": 11,
+          "class_name": "office chair",
+          "scene_id": "09bced689e",
+          "instance_id": 53,
+          "n_pts": 19860
+        },
+        {
+          "novel_idx": 3,
+          "orig_class_id": 11,
+          "class_name": "office chair",
+          "scene_id": "0a76e06478",
+          "instance_id": 17,
+          "n_pts": 36079
+        },
+        {
+          "novel_idx": 3,
+          "orig_class_id": 11,
+          "class_name": "office chair",
+          "scene_id": "2a496183e1",
+          "instance_id": 16,
+          "n_pts": 19709
+        },
+        {
+          "novel_idx": 4,
+          "orig_class_id": 56,
+          "class_name": "bottle",
+          "scene_id": "0a7cc12c0e",
+          "instance_id": 6,
+          "n_pts": 305
+        },
+        {
+          "novel_idx": 4,
+          "orig_class_id": 56,
+          "class_name": "bottle",
+          "scene_id": "0a184cf634",
+          "instance_id": 65,
+          "n_pts": 833
+        },
+        {
+          "novel_idx": 4,
+          "orig_class_id": 56,
+          "class_name": "bottle",
+          "scene_id": "0cf2e9402d",
+          "instance_id": 76,
+          "n_pts": 370
+        },
+        {
+          "novel_idx": 4,
+          "orig_class_id": 56,
+          "class_name": "bottle",
+          "scene_id": "be0ed6b33c",
+          "instance_id": 1,
+          "n_pts": 800
+        },
+        {
+          "novel_idx": 4,
+          "orig_class_id": 56,
+          "class_name": "bottle",
+          "scene_id": "07ff1c45bb",
+          "instance_id": 153,
+          "n_pts": 422
+        },
+        {
+          "novel_idx": 5,
+          "orig_class_id": 19,
+          "class_name": "doorframe",
+          "scene_id": "6cc2231b9c",
+          "instance_id": 27,
+          "n_pts": 13483
+        },
+        {
+          "novel_idx": 5,
+          "orig_class_id": 19,
+          "class_name": "doorframe",
+          "scene_id": "e0de253456",
+          "instance_id": 16,
+          "n_pts": 5228
+        },
+        {
+          "novel_idx": 5,
+          "orig_class_id": 19,
+          "class_name": "doorframe",
+          "scene_id": "ab11145646",
+          "instance_id": 97,
+          "n_pts": 17243
+        },
+        {
+          "novel_idx": 5,
+          "orig_class_id": 19,
+          "class_name": "doorframe",
+          "scene_id": "a29cccc784",
+          "instance_id": 30,
+          "n_pts": 7007
+        },
+        {
+          "novel_idx": 5,
+          "orig_class_id": 19,
+          "class_name": "doorframe",
+          "scene_id": "dfac5b38df",
+          "instance_id": 51,
+          "n_pts": 7618
+        },
+        {
+          "novel_idx": 6,
+          "orig_class_id": 45,
+          "class_name": "keyboard",
+          "scene_id": "1b75758486",
+          "instance_id": 106,
+          "n_pts": 2870
+        },
+        {
+          "novel_idx": 6,
+          "orig_class_id": 45,
+          "class_name": "keyboard",
+          "scene_id": "fd361ab85f",
+          "instance_id": 66,
+          "n_pts": 1233
+        },
+        {
+          "novel_idx": 6,
+          "orig_class_id": 45,
+          "class_name": "keyboard",
+          "scene_id": "b5918e4637",
+          "instance_id": 8,
+          "n_pts": 1949
+        },
+        {
+          "novel_idx": 6,
+          "orig_class_id": 45,
+          "class_name": "keyboard",
+          "scene_id": "40b56bf310",
+          "instance_id": 36,
+          "n_pts": 1508
+        },
+        {
+          "novel_idx": 6,
+          "orig_class_id": 45,
+          "class_name": "keyboard",
+          "scene_id": "6d89a7320d",
+          "instance_id": 48,
+          "n_pts": 1082
+        },
+        {
+          "novel_idx": 7,
+          "orig_class_id": 16,
+          "class_name": "window frame",
+          "scene_id": "56a0ec536c",
+          "instance_id": 48,
+          "n_pts": 10994
+        },
+        {
+          "novel_idx": 7,
+          "orig_class_id": 16,
+          "class_name": "window frame",
+          "scene_id": "fb05e13ad1",
+          "instance_id": 12,
+          "n_pts": 23080
+        },
+        {
+          "novel_idx": 7,
+          "orig_class_id": 16,
+          "class_name": "window frame",
+          "scene_id": "98b4ec142f",
+          "instance_id": 169,
+          "n_pts": 9930
+        },
+        {
+          "novel_idx": 7,
+          "orig_class_id": 16,
+          "class_name": "window frame",
+          "scene_id": "1366d5ae89",
+          "instance_id": 110,
+          "n_pts": 25573
+        },
+        {
+          "novel_idx": 7,
+          "orig_class_id": 16,
+          "class_name": "window frame",
+          "scene_id": "59e3f1ea37",
+          "instance_id": 46,
+          "n_pts": 9794
+        },
+        {
+          "novel_idx": 8,
+          "orig_class_id": 81,
+          "class_name": "mouse",
+          "scene_id": "49a82360aa",
+          "instance_id": 88,
+          "n_pts": 257
+        },
+        {
+          "novel_idx": 8,
+          "orig_class_id": 81,
+          "class_name": "mouse",
+          "scene_id": "1a130d092a",
+          "instance_id": 63,
+          "n_pts": 220
+        },
+        {
+          "novel_idx": 8,
+          "orig_class_id": 81,
+          "class_name": "mouse",
+          "scene_id": "b08a908f0f",
+          "instance_id": 25,
+          "n_pts": 297
+        },
+        {
+          "novel_idx": 8,
+          "orig_class_id": 81,
+          "class_name": "mouse",
+          "scene_id": "aaa11940d3",
+          "instance_id": 33,
+          "n_pts": 485
+        },
+        {
+          "novel_idx": 8,
+          "orig_class_id": 81,
+          "class_name": "mouse",
+          "scene_id": "c0c863b72d",
+          "instance_id": 77,
+          "n_pts": 302
+        },
+        {
+          "novel_idx": 9,
+          "orig_class_id": 48,
+          "class_name": "paper",
+          "scene_id": "6f1848d1e3",
+          "instance_id": 95,
+          "n_pts": 1116
+        },
+        {
+          "novel_idx": 9,
+          "orig_class_id": 48,
+          "class_name": "paper",
+          "scene_id": "bc2fce1d81",
+          "instance_id": 52,
+          "n_pts": 400
+        },
+        {
+          "novel_idx": 9,
+          "orig_class_id": 48,
+          "class_name": "paper",
+          "scene_id": "7e09430da7",
+          "instance_id": 95,
+          "n_pts": 1362
+        },
+        {
+          "novel_idx": 9,
+          "orig_class_id": 48,
+          "class_name": "paper",
+          "scene_id": "e01b287af5",
+          "instance_id": 30,
+          "n_pts": 1490
+        },
+        {
+          "novel_idx": 9,
+          "orig_class_id": 48,
+          "class_name": "paper",
+          "scene_id": "69e5939669",
+          "instance_id": 75,
+          "n_pts": 337
+        },
+        {
+          "novel_idx": 10,
+          "orig_class_id": 7,
+          "class_name": "blinds",
+          "scene_id": "961911d451",
+          "instance_id": 24,
+          "n_pts": 17711
+        },
+        {
+          "novel_idx": 10,
+          "orig_class_id": 7,
+          "class_name": "blinds",
+          "scene_id": "1831b3823a",
+          "instance_id": 14,
+          "n_pts": 106260
+        },
+        {
+          "novel_idx": 10,
+          "orig_class_id": 7,
+          "class_name": "blinds",
+          "scene_id": "f248c2bcdc",
+          "instance_id": 44,
+          "n_pts": 16314
+        },
+        {
+          "novel_idx": 10,
+          "orig_class_id": 7,
+          "class_name": "blinds",
+          "scene_id": "eb4bc76767",
+          "instance_id": 48,
+          "n_pts": 61954
+        },
+        {
+          "novel_idx": 10,
+          "orig_class_id": 7,
+          "class_name": "blinds",
+          "scene_id": "0b031f3119",
+          "instance_id": 26,
+          "n_pts": 60073
+        },
+        {
+          "novel_idx": 11,
+          "orig_class_id": 27,
+          "class_name": "trash can",
+          "scene_id": "7cd2ac43b4",
+          "instance_id": 62,
+          "n_pts": 7126
+        },
+        {
+          "novel_idx": 11,
+          "orig_class_id": 27,
+          "class_name": "trash can",
+          "scene_id": "faec2f0468",
+          "instance_id": 87,
+          "n_pts": 4484
+        },
+        {
+          "novel_idx": 11,
+          "orig_class_id": 27,
+          "class_name": "trash can",
+          "scene_id": "079a326597",
+          "instance_id": 6,
+          "n_pts": 15403
+        },
+        {
+          "novel_idx": 11,
+          "orig_class_id": 27,
+          "class_name": "trash can",
+          "scene_id": "88627b561e",
+          "instance_id": 98,
+          "n_pts": 8834
+        },
+        {
+          "novel_idx": 11,
+          "orig_class_id": 27,
+          "class_name": "trash can",
+          "scene_id": "55b2bf8036",
+          "instance_id": 62,
+          "n_pts": 9571
+        },
+        {
+          "novel_idx": 12,
+          "orig_class_id": 61,
+          "class_name": "telephone",
+          "scene_id": "260fa55d50",
+          "instance_id": 21,
+          "n_pts": 5223
+        },
+        {
+          "novel_idx": 12,
+          "orig_class_id": 61,
+          "class_name": "telephone",
+          "scene_id": "1366d5ae89",
+          "instance_id": 43,
+          "n_pts": 2175
+        },
+        {
+          "novel_idx": 12,
+          "orig_class_id": 61,
+          "class_name": "telephone",
+          "scene_id": "4ba22fa7e4",
+          "instance_id": 12,
+          "n_pts": 1904
+        },
+        {
+          "novel_idx": 12,
+          "orig_class_id": 61,
+          "class_name": "telephone",
+          "scene_id": "a05ee63164",
+          "instance_id": 115,
+          "n_pts": 1288
+        },
+        {
+          "novel_idx": 12,
+          "orig_class_id": 61,
+          "class_name": "telephone",
+          "scene_id": "f07340dfea",
+          "instance_id": 63,
+          "n_pts": 1107
+        },
+        {
+          "novel_idx": 13,
+          "orig_class_id": 28,
+          "class_name": "book",
+          "scene_id": "94ee15e8ba",
+          "instance_id": 46,
+          "n_pts": 790
+        },
+        {
+          "novel_idx": 13,
+          "orig_class_id": 28,
+          "class_name": "book",
+          "scene_id": "ef69d58016",
+          "instance_id": 66,
+          "n_pts": 1122
+        },
+        {
+          "novel_idx": 13,
+          "orig_class_id": 28,
+          "class_name": "book",
+          "scene_id": "ccfd3ed9c7",
+          "instance_id": 37,
+          "n_pts": 302
+        },
+        {
+          "novel_idx": 13,
+          "orig_class_id": 28,
+          "class_name": "book",
+          "scene_id": "32280ecbca",
+          "instance_id": 34,
+          "n_pts": 1696
+        },
+        {
+          "novel_idx": 13,
+          "orig_class_id": 28,
+          "class_name": "book",
+          "scene_id": "50809ea0d8",
+          "instance_id": 60,
+          "n_pts": 791
+        },
+        {
+          "novel_idx": 14,
+          "orig_class_id": 18,
+          "class_name": "shelf",
+          "scene_id": "d6d9ddb03f",
+          "instance_id": 58,
+          "n_pts": 92700
+        },
+        {
+          "novel_idx": 14,
+          "orig_class_id": 18,
+          "class_name": "shelf",
+          "scene_id": "785e7504b9",
+          "instance_id": 67,
+          "n_pts": 8526
+        },
+        {
+          "novel_idx": 14,
+          "orig_class_id": 18,
+          "class_name": "shelf",
+          "scene_id": "ab11145646",
+          "instance_id": 65,
+          "n_pts": 13440
+        },
+        {
+          "novel_idx": 14,
+          "orig_class_id": 18,
+          "class_name": "shelf",
+          "scene_id": "1204e08f17",
+          "instance_id": 48,
+          "n_pts": 55101
+        },
+        {
+          "novel_idx": 14,
+          "orig_class_id": 18,
+          "class_name": "shelf",
+          "scene_id": "8133208cb6",
+          "instance_id": 56,
+          "n_pts": 2546
+        },
+        {
+          "novel_idx": 15,
+          "orig_class_id": 37,
+          "class_name": "sink",
+          "scene_id": "8be0cd3817",
+          "instance_id": 61,
+          "n_pts": 5889
+        },
+        {
+          "novel_idx": 15,
+          "orig_class_id": 37,
+          "class_name": "sink",
+          "scene_id": "8890d0a267",
+          "instance_id": 58,
+          "n_pts": 8151
+        },
+        {
+          "novel_idx": 15,
+          "orig_class_id": 37,
+          "class_name": "sink",
+          "scene_id": "a29cccc784",
+          "instance_id": 21,
+          "n_pts": 4705
+        },
+        {
+          "novel_idx": 15,
+          "orig_class_id": 37,
+          "class_name": "sink",
+          "scene_id": "a08d9a2476",
+          "instance_id": 47,
+          "n_pts": 11176
+        },
+        {
+          "novel_idx": 15,
+          "orig_class_id": 37,
+          "class_name": "sink",
+          "scene_id": "d918af9c5f",
+          "instance_id": 43,
+          "n_pts": 7068
+        },
+        {
+          "novel_idx": 16,
+          "orig_class_id": 24,
+          "class_name": "windowsill",
+          "scene_id": "0e75f3c4d9",
+          "instance_id": 183,
+          "n_pts": 28549
+        },
+        {
+          "novel_idx": 16,
+          "orig_class_id": 24,
+          "class_name": "windowsill",
+          "scene_id": "410c470782",
+          "instance_id": 185,
+          "n_pts": 2498
+        },
+        {
+          "novel_idx": 16,
+          "orig_class_id": 24,
+          "class_name": "windowsill",
+          "scene_id": "1366d5ae89",
+          "instance_id": 17,
+          "n_pts": 42910
+        },
+        {
+          "novel_idx": 16,
+          "orig_class_id": 24,
+          "class_name": "windowsill",
+          "scene_id": "c8f2218ee2",
+          "instance_id": 36,
+          "n_pts": 8909
+        },
+        {
+          "novel_idx": 16,
+          "orig_class_id": 24,
+          "class_name": "windowsill",
+          "scene_id": "036bce3393",
+          "instance_id": 99,
+          "n_pts": 25621
+        },
+        {
+          "novel_idx": 17,
+          "orig_class_id": 38,
+          "class_name": "bag",
+          "scene_id": "961911d451",
+          "instance_id": 1,
+          "n_pts": 2567
+        },
+        {
+          "novel_idx": 17,
+          "orig_class_id": 38,
+          "class_name": "bag",
+          "scene_id": "a08d9a2476",
+          "instance_id": 43,
+          "n_pts": 8915
+        },
+        {
+          "novel_idx": 17,
+          "orig_class_id": 38,
+          "class_name": "bag",
+          "scene_id": "280b83fcf3",
+          "instance_id": 112,
+          "n_pts": 2418
+        },
+        {
+          "novel_idx": 17,
+          "orig_class_id": 38,
+          "class_name": "bag",
+          "scene_id": "c47168fab2",
+          "instance_id": 114,
+          "n_pts": 8653
+        },
+        {
+          "novel_idx": 17,
+          "orig_class_id": 38,
+          "class_name": "bag",
+          "scene_id": "acd69a1746",
+          "instance_id": 25,
+          "n_pts": 1182
+        },
+        {
+          "novel_idx": 18,
+          "orig_class_id": 76,
+          "class_name": "smoke detector",
+          "scene_id": "61adeff7d5",
+          "instance_id": 278,
+          "n_pts": 372
+        },
+        {
+          "novel_idx": 18,
+          "orig_class_id": 76,
+          "class_name": "smoke detector",
+          "scene_id": "50809ea0d8",
+          "instance_id": 22,
+          "n_pts": 355
+        },
+        {
+          "novel_idx": 18,
+          "orig_class_id": 76,
+          "class_name": "smoke detector",
+          "scene_id": "0a184cf634",
+          "instance_id": 11,
+          "n_pts": 4572
+        },
+        {
+          "novel_idx": 18,
+          "orig_class_id": 76,
+          "class_name": "smoke detector",
+          "scene_id": "7977624358",
+          "instance_id": 7,
+          "n_pts": 607
+        },
+        {
+          "novel_idx": 18,
+          "orig_class_id": 76,
+          "class_name": "smoke detector",
+          "scene_id": "bf6e439e38",
+          "instance_id": 64,
+          "n_pts": 830
+        }
+      ],
+      "support_scenes": [
+        "036bce3393",
+        "079a326597",
+        "07ff1c45bb",
+        "09bced689e",
+        "0a184cf634",
+        "0a76e06478",
+        "0a7cc12c0e",
+        "0b031f3119",
+        "0cf2e9402d",
+        "0e75f3c4d9",
+        "1204e08f17",
+        "1366d5ae89",
+        "1831b3823a",
+        "1a130d092a",
+        "1b75758486",
+        "260fa55d50",
+        "280b83fcf3",
+        "2a496183e1",
+        "32280ecbca",
+        "40b56bf310",
+        "410c470782",
+        "419cbe7c11",
+        "49a82360aa",
+        "4ba22fa7e4",
+        "50809ea0d8",
+        "55b2bf8036",
+        "56a0ec536c",
+        "59e3f1ea37",
+        "61adeff7d5",
+        "69e5939669",
+        "6cc2231b9c",
+        "6d89a7320d",
+        "6f1848d1e3",
+        "712dc47104",
+        "785e7504b9",
+        "7977624358",
+        "7cd2ac43b4",
+        "7e09430da7",
+        "8133208cb6",
+        "824d9cfa6e",
+        "88627b561e",
+        "8890d0a267",
+        "8a20d62ac0",
+        "8a35ef3cfe",
+        "8be0cd3817",
+        "94ee15e8ba",
+        "961911d451",
+        "98b4ec142f",
+        "a05ee63164",
+        "a08d9a2476",
+        "a29cccc784",
+        "aaa11940d3",
+        "ab11145646",
+        "acd69a1746",
+        "b08a908f0f",
+        "b26e64c4b0",
+        "b5918e4637",
+        "bc2fce1d81",
+        "be0ed6b33c",
+        "bf6e439e38",
+        "c0c863b72d",
+        "c47168fab2",
+        "c8f2218ee2",
+        "ccfd3ed9c7",
+        "d6d9ddb03f",
+        "d918af9c5f",
+        "dfac5b38df",
+        "e01b287af5",
+        "e0de253456",
+        "e91722b5a3",
+        "eb4bc76767",
+        "ef69d58016",
+        "f07340dfea",
+        "f248c2bcdc",
+        "faec2f0468",
+        "fb05e13ad1",
+        "fd361ab85f"
+      ],
+      "unlabeled_scenes_nested": [
+        "f6659a3107",
+        "c173f62b15",
+        "b1d75ecd55",
+        "54b6127146",
+        "e7ac609391",
+        "6b40d1a939",
+        "41b00feddb",
+        "7eac902fd5",
+        "f8f12e4e6b",
+        "a5114ca13d",
+        "116456116b",
+        "8f82c394d6",
+        "e898c76c1f",
+        "85251de7d1",
+        "1ae9e5d2a6",
+        "3928249b53",
+        "8b2c0938d6",
+        "c0f5742640",
+        "8b5caf3398",
+        "98fe276aa8",
+        "9859de300f",
+        "bfd3fd54d2",
+        "4c5c60fa76",
+        "9f21bdec45",
+        "13285009a4",
+        "4422722c49",
+        "e1b1d9de55",
+        "302a7f6b67",
+        "9b74afd2d2",
+        "25927bb04c"
+      ],
+      "default_M": 20
+    },
+    {
+      "split_id": 4,
+      "seed": 2431,
+      "support": [
+        {
+          "novel_idx": 1,
+          "orig_class_id": 17,
+          "class_name": "monitor",
+          "scene_id": "6464461276",
+          "instance_id": 43,
+          "n_pts": 8085
+        },
+        {
+          "novel_idx": 1,
+          "orig_class_id": 17,
+          "class_name": "monitor",
+          "scene_id": "a05ee63164",
+          "instance_id": 108,
+          "n_pts": 7950
+        },
+        {
+          "novel_idx": 1,
+          "orig_class_id": 17,
+          "class_name": "monitor",
+          "scene_id": "824d9cfa6e",
+          "instance_id": 89,
+          "n_pts": 8160
+        },
+        {
+          "novel_idx": 1,
+          "orig_class_id": 17,
+          "class_name": "monitor",
+          "scene_id": "4318f8bb3c",
+          "instance_id": 15,
+          "n_pts": 8717
+        },
+        {
+          "novel_idx": 1,
+          "orig_class_id": 17,
+          "class_name": "monitor",
+          "scene_id": "67d702f2e8",
+          "instance_id": 88,
+          "n_pts": 7699
+        },
+        {
+          "novel_idx": 2,
+          "orig_class_id": 13,
+          "class_name": "whiteboard",
+          "scene_id": "961911d451",
+          "instance_id": 30,
+          "n_pts": 21334
+        },
+        {
+          "novel_idx": 2,
+          "orig_class_id": 13,
+          "class_name": "whiteboard",
+          "scene_id": "a08dda47a8",
+          "instance_id": 14,
+          "n_pts": 16288
+        },
+        {
+          "novel_idx": 2,
+          "orig_class_id": 13,
+          "class_name": "whiteboard",
+          "scene_id": "e898c76c1f",
+          "instance_id": 24,
+          "n_pts": 60906
+        },
+        {
+          "novel_idx": 2,
+          "orig_class_id": 13,
+          "class_name": "whiteboard",
+          "scene_id": "281bc17764",
+          "instance_id": 19,
+          "n_pts": 20009
+        },
+        {
+          "novel_idx": 2,
+          "orig_class_id": 13,
+          "class_name": "whiteboard",
+          "scene_id": "f07340dfea",
+          "instance_id": 1,
+          "n_pts": 27693
+        },
+        {
+          "novel_idx": 3,
+          "orig_class_id": 11,
+          "class_name": "office chair",
+          "scene_id": "281ba69af1",
+          "instance_id": 35,
+          "n_pts": 34680
+        },
+        {
+          "novel_idx": 3,
+          "orig_class_id": 11,
+          "class_name": "office chair",
+          "scene_id": "893fb90e89",
+          "instance_id": 6,
+          "n_pts": 16570
+        },
+        {
+          "novel_idx": 3,
+          "orig_class_id": 11,
+          "class_name": "office chair",
+          "scene_id": "d6d9ddb03f",
+          "instance_id": 43,
+          "n_pts": 10612
+        },
+        {
+          "novel_idx": 3,
+          "orig_class_id": 11,
+          "class_name": "office chair",
+          "scene_id": "f248c2bcdc",
+          "instance_id": 21,
+          "n_pts": 15502
+        },
+        {
+          "novel_idx": 3,
+          "orig_class_id": 11,
+          "class_name": "office chair",
+          "scene_id": "108ec0b806",
+          "instance_id": 17,
+          "n_pts": 12534
+        },
+        {
+          "novel_idx": 4,
+          "orig_class_id": 56,
+          "class_name": "bottle",
+          "scene_id": "7eac902fd5",
+          "instance_id": 58,
+          "n_pts": 496
+        },
+        {
+          "novel_idx": 4,
+          "orig_class_id": 56,
+          "class_name": "bottle",
+          "scene_id": "108ec0b806",
+          "instance_id": 224,
+          "n_pts": 157
+        },
+        {
+          "novel_idx": 4,
+          "orig_class_id": 56,
+          "class_name": "bottle",
+          "scene_id": "6ee2fc1070",
+          "instance_id": 42,
+          "n_pts": 1684
+        },
+        {
+          "novel_idx": 4,
+          "orig_class_id": 56,
+          "class_name": "bottle",
+          "scene_id": "32280ecbca",
+          "instance_id": 115,
+          "n_pts": 1086
+        },
+        {
+          "novel_idx": 4,
+          "orig_class_id": 56,
+          "class_name": "bottle",
+          "scene_id": "8b2c0938d6",
+          "instance_id": 95,
+          "n_pts": 350
+        },
+        {
+          "novel_idx": 5,
+          "orig_class_id": 19,
+          "class_name": "doorframe",
+          "scene_id": "712dc47104",
+          "instance_id": 6,
+          "n_pts": 3149
+        },
+        {
+          "novel_idx": 5,
+          "orig_class_id": 19,
+          "class_name": "doorframe",
+          "scene_id": "251443268c",
+          "instance_id": 46,
+          "n_pts": 4023
+        },
+        {
+          "novel_idx": 5,
+          "orig_class_id": 19,
+          "class_name": "doorframe",
+          "scene_id": "e8ea9b4da8",
+          "instance_id": 19,
+          "n_pts": 2088
+        },
+        {
+          "novel_idx": 5,
+          "orig_class_id": 19,
+          "class_name": "doorframe",
+          "scene_id": "ef18cf0708",
+          "instance_id": 103,
+          "n_pts": 2679
+        },
+        {
+          "novel_idx": 5,
+          "orig_class_id": 19,
+          "class_name": "doorframe",
+          "scene_id": "c173f62b15",
+          "instance_id": 19,
+          "n_pts": 4379
+        },
+        {
+          "novel_idx": 6,
+          "orig_class_id": 45,
+          "class_name": "keyboard",
+          "scene_id": "e3ecd49e2b",
+          "instance_id": 63,
+          "n_pts": 2272
+        },
+        {
+          "novel_idx": 6,
+          "orig_class_id": 45,
+          "class_name": "keyboard",
+          "scene_id": "c47168fab2",
+          "instance_id": 64,
+          "n_pts": 1307
+        },
+        {
+          "novel_idx": 6,
+          "orig_class_id": 45,
+          "class_name": "keyboard",
+          "scene_id": "8b2c0938d6",
+          "instance_id": 32,
+          "n_pts": 1717
+        },
+        {
+          "novel_idx": 6,
+          "orig_class_id": 45,
+          "class_name": "keyboard",
+          "scene_id": "ccfd3ed9c7",
+          "instance_id": 85,
+          "n_pts": 2048
+        },
+        {
+          "novel_idx": 6,
+          "orig_class_id": 45,
+          "class_name": "keyboard",
+          "scene_id": "785e7504b9",
+          "instance_id": 122,
+          "n_pts": 1684
+        },
+        {
+          "novel_idx": 7,
+          "orig_class_id": 16,
+          "class_name": "window frame",
+          "scene_id": "a1d9da703c",
+          "instance_id": 168,
+          "n_pts": 1961
+        },
+        {
+          "novel_idx": 7,
+          "orig_class_id": 16,
+          "class_name": "window frame",
+          "scene_id": "ef25276c25",
+          "instance_id": 80,
+          "n_pts": 23453
+        },
+        {
+          "novel_idx": 7,
+          "orig_class_id": 16,
+          "class_name": "window frame",
+          "scene_id": "a08dda47a8",
+          "instance_id": 75,
+          "n_pts": 4284
+        },
+        {
+          "novel_idx": 7,
+          "orig_class_id": 16,
+          "class_name": "window frame",
+          "scene_id": "acd69a1746",
+          "instance_id": 42,
+          "n_pts": 18334
+        },
+        {
+          "novel_idx": 7,
+          "orig_class_id": 16,
+          "class_name": "window frame",
+          "scene_id": "1831b3823a",
+          "instance_id": 69,
+          "n_pts": 19878
+        },
+        {
+          "novel_idx": 8,
+          "orig_class_id": 81,
+          "class_name": "mouse",
+          "scene_id": "b20a261fdf",
+          "instance_id": 45,
+          "n_pts": 248
+        },
+        {
+          "novel_idx": 8,
+          "orig_class_id": 81,
+          "class_name": "mouse",
+          "scene_id": "faec2f0468",
+          "instance_id": 43,
+          "n_pts": 123
+        },
+        {
+          "novel_idx": 8,
+          "orig_class_id": 81,
+          "class_name": "mouse",
+          "scene_id": "4a1a3a7dc5",
+          "instance_id": 59,
+          "n_pts": 206
+        },
+        {
+          "novel_idx": 8,
+          "orig_class_id": 81,
+          "class_name": "mouse",
+          "scene_id": "0b031f3119",
+          "instance_id": 29,
+          "n_pts": 358
+        },
+        {
+          "novel_idx": 8,
+          "orig_class_id": 81,
+          "class_name": "mouse",
+          "scene_id": "c413b34238",
+          "instance_id": 25,
+          "n_pts": 193
+        },
+        {
+          "novel_idx": 9,
+          "orig_class_id": 48,
+          "class_name": "paper",
+          "scene_id": "320c3af000",
+          "instance_id": 41,
+          "n_pts": 167
+        },
+        {
+          "novel_idx": 9,
+          "orig_class_id": 48,
+          "class_name": "paper",
+          "scene_id": "fd361ab85f",
+          "instance_id": 65,
+          "n_pts": 492
+        },
+        {
+          "novel_idx": 9,
+          "orig_class_id": 48,
+          "class_name": "paper",
+          "scene_id": "108ec0b806",
+          "instance_id": 194,
+          "n_pts": 722
+        },
+        {
+          "novel_idx": 9,
+          "orig_class_id": 48,
+          "class_name": "paper",
+          "scene_id": "ab11145646",
+          "instance_id": 76,
+          "n_pts": 1588
+        },
+        {
+          "novel_idx": 9,
+          "orig_class_id": 48,
+          "class_name": "paper",
+          "scene_id": "302a7f6b67",
+          "instance_id": 70,
+          "n_pts": 1316
+        },
+        {
+          "novel_idx": 10,
+          "orig_class_id": 7,
+          "class_name": "blinds",
+          "scene_id": "a08dda47a8",
+          "instance_id": 77,
+          "n_pts": 109915
+        },
+        {
+          "novel_idx": 10,
+          "orig_class_id": 7,
+          "class_name": "blinds",
+          "scene_id": "785e7504b9",
+          "instance_id": 152,
+          "n_pts": 15147
+        },
+        {
+          "novel_idx": 10,
+          "orig_class_id": 7,
+          "class_name": "blinds",
+          "scene_id": "f248c2bcdc",
+          "instance_id": 44,
+          "n_pts": 16314
+        },
+        {
+          "novel_idx": 10,
+          "orig_class_id": 7,
+          "class_name": "blinds",
+          "scene_id": "56a0ec536c",
+          "instance_id": 2,
+          "n_pts": 41196
+        },
+        {
+          "novel_idx": 10,
+          "orig_class_id": 7,
+          "class_name": "blinds",
+          "scene_id": "08bbbdcc3d",
+          "instance_id": 45,
+          "n_pts": 88159
+        },
+        {
+          "novel_idx": 11,
+          "orig_class_id": 27,
+          "class_name": "trash can",
+          "scene_id": "bc400d86e1",
+          "instance_id": 56,
+          "n_pts": 3961
+        },
+        {
+          "novel_idx": 11,
+          "orig_class_id": 27,
+          "class_name": "trash can",
+          "scene_id": "acd69a1746",
+          "instance_id": 21,
+          "n_pts": 3093
+        },
+        {
+          "novel_idx": 11,
+          "orig_class_id": 27,
+          "class_name": "trash can",
+          "scene_id": "281bc17764",
+          "instance_id": 46,
+          "n_pts": 11672
+        },
+        {
+          "novel_idx": 11,
+          "orig_class_id": 27,
+          "class_name": "trash can",
+          "scene_id": "16c9bd2e1e",
+          "instance_id": 14,
+          "n_pts": 2963
+        },
+        {
+          "novel_idx": 11,
+          "orig_class_id": 27,
+          "class_name": "trash can",
+          "scene_id": "bb87c292ad",
+          "instance_id": 233,
+          "n_pts": 3045
+        },
+        {
+          "novel_idx": 12,
+          "orig_class_id": 61,
+          "class_name": "telephone",
+          "scene_id": "f8062cb7ce",
+          "instance_id": 46,
+          "n_pts": 559
+        },
+        {
+          "novel_idx": 12,
+          "orig_class_id": 61,
+          "class_name": "telephone",
+          "scene_id": "4422722c49",
+          "instance_id": 4,
+          "n_pts": 711
+        },
+        {
+          "novel_idx": 12,
+          "orig_class_id": 61,
+          "class_name": "telephone",
+          "scene_id": "09bced689e",
+          "instance_id": 62,
+          "n_pts": 1305
+        },
+        {
+          "novel_idx": 12,
+          "orig_class_id": 61,
+          "class_name": "telephone",
+          "scene_id": "39f36da05b",
+          "instance_id": 69,
+          "n_pts": 1765
+        },
+        {
+          "novel_idx": 12,
+          "orig_class_id": 61,
+          "class_name": "telephone",
+          "scene_id": "dfac5b38df",
+          "instance_id": 96,
+          "n_pts": 1999
+        },
+        {
+          "novel_idx": 13,
+          "orig_class_id": 28,
+          "class_name": "book",
+          "scene_id": "69e5939669",
+          "instance_id": 192,
+          "n_pts": 295
+        },
+        {
+          "novel_idx": 13,
+          "orig_class_id": 28,
+          "class_name": "book",
+          "scene_id": "1a130d092a",
+          "instance_id": 61,
+          "n_pts": 2175
+        },
+        {
+          "novel_idx": 13,
+          "orig_class_id": 28,
+          "class_name": "book",
+          "scene_id": "2e74812d00",
+          "instance_id": 126,
+          "n_pts": 909
+        },
+        {
+          "novel_idx": 13,
+          "orig_class_id": 28,
+          "class_name": "book",
+          "scene_id": "39f36da05b",
+          "instance_id": 59,
+          "n_pts": 4540
+        },
+        {
+          "novel_idx": 13,
+          "orig_class_id": 28,
+          "class_name": "book",
+          "scene_id": "4318f8bb3c",
+          "instance_id": 33,
+          "n_pts": 455
+        },
+        {
+          "novel_idx": 14,
+          "orig_class_id": 18,
+          "class_name": "shelf",
+          "scene_id": "3f1e1610de",
+          "instance_id": 56,
+          "n_pts": 29831
+        },
+        {
+          "novel_idx": 14,
+          "orig_class_id": 18,
+          "class_name": "shelf",
+          "scene_id": "d7abfc4b17",
+          "instance_id": 175,
+          "n_pts": 2781
+        },
+        {
+          "novel_idx": 14,
+          "orig_class_id": 18,
+          "class_name": "shelf",
+          "scene_id": "d6d9ddb03f",
+          "instance_id": 58,
+          "n_pts": 92700
+        },
+        {
+          "novel_idx": 14,
+          "orig_class_id": 18,
+          "class_name": "shelf",
+          "scene_id": "281ba69af1",
+          "instance_id": 146,
+          "n_pts": 50610
+        },
+        {
+          "novel_idx": 14,
+          "orig_class_id": 18,
+          "class_name": "shelf",
+          "scene_id": "fe1733741f",
+          "instance_id": 159,
+          "n_pts": 8957
+        },
+        {
+          "novel_idx": 15,
+          "orig_class_id": 37,
+          "class_name": "sink",
+          "scene_id": "e7ac609391",
+          "instance_id": 106,
+          "n_pts": 1887
+        },
+        {
+          "novel_idx": 15,
+          "orig_class_id": 37,
+          "class_name": "sink",
+          "scene_id": "3c95c89d61",
+          "instance_id": 53,
+          "n_pts": 13051
+        },
+        {
+          "novel_idx": 15,
+          "orig_class_id": 37,
+          "class_name": "sink",
+          "scene_id": "ab11145646",
+          "instance_id": 29,
+          "n_pts": 6019
+        },
+        {
+          "novel_idx": 15,
+          "orig_class_id": 37,
+          "class_name": "sink",
+          "scene_id": "fe1733741f",
+          "instance_id": 150,
+          "n_pts": 2476
+        },
+        {
+          "novel_idx": 15,
+          "orig_class_id": 37,
+          "class_name": "sink",
+          "scene_id": "b1d75ecd55",
+          "instance_id": 26,
+          "n_pts": 12212
+        },
+        {
+          "novel_idx": 16,
+          "orig_class_id": 24,
+          "class_name": "windowsill",
+          "scene_id": "c8f2218ee2",
+          "instance_id": 36,
+          "n_pts": 8909
+        },
+        {
+          "novel_idx": 16,
+          "orig_class_id": 24,
+          "class_name": "windowsill",
+          "scene_id": "09bced689e",
+          "instance_id": 85,
+          "n_pts": 2359
+        },
+        {
+          "novel_idx": 16,
+          "orig_class_id": 24,
+          "class_name": "windowsill",
+          "scene_id": "893fb90e89",
+          "instance_id": 89,
+          "n_pts": 8802
+        },
+        {
+          "novel_idx": 16,
+          "orig_class_id": 24,
+          "class_name": "windowsill",
+          "scene_id": "d2f44bf242",
+          "instance_id": 107,
+          "n_pts": 18696
+        },
+        {
+          "novel_idx": 16,
+          "orig_class_id": 24,
+          "class_name": "windowsill",
+          "scene_id": "4c5c60fa76",
+          "instance_id": 201,
+          "n_pts": 4864
+        },
+        {
+          "novel_idx": 17,
+          "orig_class_id": 38,
+          "class_name": "bag",
+          "scene_id": "6855e1ac32",
+          "instance_id": 20,
+          "n_pts": 5191
+        },
+        {
+          "novel_idx": 17,
+          "orig_class_id": 38,
+          "class_name": "bag",
+          "scene_id": "785e7504b9",
+          "instance_id": 102,
+          "n_pts": 3050
+        },
+        {
+          "novel_idx": 17,
+          "orig_class_id": 38,
+          "class_name": "bag",
+          "scene_id": "419cbe7c11",
+          "instance_id": 33,
+          "n_pts": 4904
+        },
+        {
+          "novel_idx": 17,
+          "orig_class_id": 38,
+          "class_name": "bag",
+          "scene_id": "1a130d092a",
+          "instance_id": 70,
+          "n_pts": 7629
+        },
+        {
+          "novel_idx": 17,
+          "orig_class_id": 38,
+          "class_name": "bag",
+          "scene_id": "484ad681df",
+          "instance_id": 6,
+          "n_pts": 5913
+        },
+        {
+          "novel_idx": 18,
+          "orig_class_id": 76,
+          "class_name": "smoke detector",
+          "scene_id": "419cbe7c11",
+          "instance_id": 15,
+          "n_pts": 823
+        },
+        {
+          "novel_idx": 18,
+          "orig_class_id": 76,
+          "class_name": "smoke detector",
+          "scene_id": "16c9bd2e1e",
+          "instance_id": 9,
+          "n_pts": 639
+        },
+        {
+          "novel_idx": 18,
+          "orig_class_id": 76,
+          "class_name": "smoke detector",
+          "scene_id": "290ef3f2c9",
+          "instance_id": 27,
+          "n_pts": 311
+        },
+        {
+          "novel_idx": 18,
+          "orig_class_id": 76,
+          "class_name": "smoke detector",
+          "scene_id": "410c470782",
+          "instance_id": 50,
+          "n_pts": 222
+        },
+        {
+          "novel_idx": 18,
+          "orig_class_id": 76,
+          "class_name": "smoke detector",
+          "scene_id": "5656608266",
+          "instance_id": 47,
+          "n_pts": 451
+        }
+      ],
+      "support_scenes": [
+        "08bbbdcc3d",
+        "09bced689e",
+        "0b031f3119",
+        "108ec0b806",
+        "16c9bd2e1e",
+        "1831b3823a",
+        "1a130d092a",
+        "251443268c",
+        "281ba69af1",
+        "281bc17764",
+        "290ef3f2c9",
+        "2e74812d00",
+        "302a7f6b67",
+        "320c3af000",
+        "32280ecbca",
+        "39f36da05b",
+        "3c95c89d61",
+        "3f1e1610de",
+        "410c470782",
+        "419cbe7c11",
+        "4318f8bb3c",
+        "4422722c49",
+        "484ad681df",
+        "4a1a3a7dc5",
+        "4c5c60fa76",
+        "5656608266",
+        "56a0ec536c",
+        "6464461276",
+        "67d702f2e8",
+        "6855e1ac32",
+        "69e5939669",
+        "6ee2fc1070",
+        "712dc47104",
+        "785e7504b9",
+        "7eac902fd5",
+        "824d9cfa6e",
+        "893fb90e89",
+        "8b2c0938d6",
+        "961911d451",
+        "a05ee63164",
+        "a08dda47a8",
+        "a1d9da703c",
+        "ab11145646",
+        "acd69a1746",
+        "b1d75ecd55",
+        "b20a261fdf",
+        "bb87c292ad",
+        "bc400d86e1",
+        "c173f62b15",
+        "c413b34238",
+        "c47168fab2",
+        "c8f2218ee2",
+        "ccfd3ed9c7",
+        "d2f44bf242",
+        "d6d9ddb03f",
+        "d7abfc4b17",
+        "dfac5b38df",
+        "e3ecd49e2b",
+        "e7ac609391",
+        "e898c76c1f",
+        "e8ea9b4da8",
+        "ef18cf0708",
+        "ef25276c25",
+        "f07340dfea",
+        "f248c2bcdc",
+        "f8062cb7ce",
+        "faec2f0468",
+        "fd361ab85f",
+        "fe1733741f"
+      ],
+      "unlabeled_scenes_nested": [
+        "7e7cd69a59",
+        "d6cbe4b28b",
+        "1d003b07bd",
+        "fb05e13ad1",
+        "5654092cc2",
+        "ad2d07fd11",
+        "0a5c013435",
+        "25927bb04c",
+        "a08d9a2476",
+        "1ae9e5d2a6",
+        "8b5caf3398",
+        "8a35ef3cfe",
+        "41b00feddb",
+        "54b6127146",
+        "b26e64c4b0",
+        "303745abc7",
+        "210f741378",
+        "13285009a4",
+        "7977624358",
+        "49a82360aa",
+        "d918af9c5f",
+        "89214f3ca0",
+        "9b74afd2d2",
+        "c856c41c99",
+        "079a326597",
+        "0e75f3c4d9",
+        "4ea827f5a1",
+        "07f5b601ee",
+        "55b2bf8036",
+        "ebc200e928"
+      ],
+      "default_M": 20
+    }
+  ]
+}

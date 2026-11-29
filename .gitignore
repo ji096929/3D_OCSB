@@ -20,6 +20,12 @@ results/
 logs/
 output/
 *.log
+*.pkl
+*.ply
+exp/
+cache/
+refs/
+ws_ss_fs3d/tmp/
 ply_png/
 ply2_png/
 
