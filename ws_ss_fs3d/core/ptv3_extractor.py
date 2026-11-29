@@ -150,8 +150,7 @@ def extract_scene(model, hooks, scene_dir: str, dataset: str, grid_size: float, 
         offset=torch.tensor([d["coord"].shape[0]], dtype=torch.long, device=device),
     )
 
-    with torch.cuda.amp.autocast(dtype=torch.bfloat16):
-        _ = model.backbone(batch)
+    _ = model.backbone(batch)
     dec0_v, dec2_v = hooks.get_dec0_dec2()
     dec0_np = dec0_v.float().cpu().numpy().astype(np.float16)
     dec2_np = dec2_v.float().cpu().numpy().astype(np.float16)

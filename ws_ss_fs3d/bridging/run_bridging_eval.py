@@ -173,18 +173,40 @@ def predict_probs(head: nn.Module, feats: np.ndarray, device: torch.device, batc
     return np.concatenate(out, axis=0)
 
 
+_VAL_CACHE = {}
+
+
 def eval_on_val(head, dataset: str, cache_dir: str, val_scenes: list, novel_ids: list, novel_names: list, layer: str, device):
     ev = FullResCumulEvaluator(novel_names)
-    for sc in val_scenes:
-        npz = np.load(os.path.join(cache_dir, "val", f"{sc}.npz"))
-        v_feat = get_layer_feat(npz, layer, is_sp=False)
-        inv = npz["inverse_idx"]
-        v_probs = predict_probs(head, v_feat, device)
-        v_pred = v_probs.argmax(axis=1).astype(np.int32)
-        full_pred = v_pred[inv]  # 100% exact full resolution!
-        raw_seg, _ = load_raw_labels(dataset, "val", sc)
-        full_gt = map_raw_to_novel_labels(raw_seg, novel_ids)
-        ev.update(full_pred, full_gt)
+    use_mem_cache = (dataset == "scannet20")
+    cache_key = (cache_dir, layer, tuple(novel_ids))
+    if use_mem_cache and cache_key not in _VAL_CACHE:
+        loaded = []
+        for sc in val_scenes:
+            npz = np.load(os.path.join(cache_dir, "val", f"{sc}.npz"))
+            v_feat = get_layer_feat(npz, layer, is_sp=False)
+            inv = npz["inverse_idx"]
+            raw_seg, _ = load_raw_labels(dataset, "val", sc)
+            full_gt = map_raw_to_novel_labels(raw_seg, novel_ids)
+            loaded.append((v_feat, inv, full_gt))
+        _VAL_CACHE[cache_key] = loaded
+
+    if use_mem_cache:
+        for v_feat, inv, full_gt in _VAL_CACHE[cache_key]:
+            v_probs = predict_probs(head, v_feat, device)
+            full_pred = v_probs.argmax(axis=1).astype(np.int32)[inv]
+            ev.update(full_pred, full_gt)
+    else:
+        for sc in val_scenes:
+            npz = np.load(os.path.join(cache_dir, "val", f"{sc}.npz"))
+            v_feat = get_layer_feat(npz, layer, is_sp=False)
+            inv = npz["inverse_idx"]
+            v_probs = predict_probs(head, v_feat, device)
+            v_pred = v_probs.argmax(axis=1).astype(np.int32)
+            full_pred = v_pred[inv]  # 100% exact full resolution!
+            raw_seg, _ = load_raw_labels(dataset, "val", sc)
+            full_gt = map_raw_to_novel_labels(raw_seg, novel_ids)
+            ev.update(full_pred, full_gt)
     return ev.summary()
 
 
