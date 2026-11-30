@@ -1,6 +1,7 @@
 """Leak-free ScanNet-20 2-fold Base-only dataset for PTv3 Stage-1 pretraining."""
 
 import os
+import json
 import numpy as np
 from pointcept.datasets.builder import DATASETS
 from pointcept.datasets.scannet import ScanNetDataset
@@ -32,7 +33,7 @@ class ScanNet20FoldBaseDataset(ScanNetDataset):
     and sets ALL 10 Novel classes + ignore (-1) to ignore_index (-1).
     """
 
-    def __init__(self, cvfold=0, **kwargs):
+    def __init__(self, cvfold=0, allowed_rooms_file=None, allowed_rooms_key="d_base_rooms", **kwargs):
         assert cvfold in (0, 1), f"Invalid cvfold={cvfold}"
         self.cvfold = int(cvfold)
         self.base_ids = FOLD_BASE_IDS[self.cvfold]
@@ -40,7 +41,23 @@ class ScanNet20FoldBaseDataset(ScanNetDataset):
         self.lookup = np.full(20, -1, dtype=np.int32)
         for new_idx, orig_id in enumerate(self.base_ids):
             self.lookup[orig_id] = new_idx
+        self.allowed_rooms_file = allowed_rooms_file
+        self.allowed_rooms_key = allowed_rooms_key
         super().__init__(**kwargs)
+
+    def get_data_list(self):
+        data_list = super().get_data_list()
+        if self.allowed_rooms_file is not None:
+            with open(self.allowed_rooms_file, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+            allowed = set(meta[self.allowed_rooms_key])
+            orig_n = len(data_list)
+            data_list = [
+                p for p in data_list
+                if os.path.basename(p).split("_")[0] in allowed
+            ]
+            assert len(data_list) > 0, f"Filter left 0 scenes from {orig_n}!"
+        return data_list
 
     def get_data(self, idx):
         data_path = self.data_list[idx % len(self.data_list)]
