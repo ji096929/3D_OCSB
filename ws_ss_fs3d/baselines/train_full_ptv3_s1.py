@@ -282,9 +282,13 @@ def main():
     ap.add_argument("--lr-enc", type=float, default=1e-4)
     ap.add_argument("--lr-dec", type=float, default=3e-4)
     ap.add_argument("--lr-head", type=float, default=3e-3)
-    ap.add_argument("--u-weight", type=float, default=0.7)
+    ap.add_argument("--u-weight", type=float, default=0.5)
     ap.add_argument("--lovasz-w", type=float, default=0.5)
-    ap.add_argument("--tau", type=float, default=0.90)
+    ap.add_argument("--pseudo-lovasz-w", type=float, default=0.0)
+    ap.add_argument("--tau", type=float, default=0.95)
+    ap.add_argument("--burnin-steps", type=int, default=200)
+    ap.add_argument("--rampup-steps", type=int, default=200)
+    ap.add_argument("--ema-decay", type=float, default=0.99)
     ap.add_argument("--eval-every", type=int, default=0)
     ap.add_argument("--out-json", required=True)
     args = ap.parse_args()
@@ -322,6 +326,17 @@ def main():
     model = FullBackbonePTv3(seg_model.backbone, num_novel).to(device)
     init_head_from_support(model, sup_scenes, num_novel, device, rng)
 
+    # Independent EMA Teacher for online SSL (clean separate hooks, zero aliasing)
+    teacher = None
+    is_online_ssl = args.method in ("fixmatch_3d", "freematch_3d")
+    if is_online_ssl:
+        t_seg = build_ptv3_model(args.ckpt, num_classes=10, device=device)
+        teacher = FullBackbonePTv3(t_seg.backbone, num_novel).to(device)
+        teacher.load_state_dict(model.state_dict())
+        for p in teacher.parameters():
+            p.requires_grad = False
+        teacher.eval()
+
     # Full-backbone unfreezing with differential LRs
     enc_params, dec_params, head_params = [], [], list(model.head.parameters())
     for name, p in model.backbone.named_parameters():
@@ -357,12 +372,27 @@ def main():
     u_order = rng.permutation(len(u_scenes))
     u_ptr = 0
     grad_checked = False
-    u_scale = 1.0 if args.method == "oracle" else args.u_weight
+    base_u_scale = 1.0 if args.method == "oracle" else args.u_weight
 
     for step in range(1, args.steps + 1):
         model.train()
         opt.zero_grad(set_to_none=True)
         tot_loss_val = 0.0
+
+        # Effective u_scale: online SSL uses supervised burn-in + linear ramp-up; offline uses gentle 100-step ramp
+        if args.method == "s_only":
+            eff_u_scale = 0.0
+        elif args.method == "oracle":
+            eff_u_scale = 1.0
+        elif is_online_ssl:
+            if step <= args.burnin_steps:
+                eff_u_scale = 0.0
+            else:
+                ramp = min(1.0, float(step - args.burnin_steps) / float(max(1, args.rampup_steps)))
+                eff_u_scale = base_u_scale * ramp
+        else:
+            ramp = min(1.0, float(step) / 100.0)
+            eff_u_scale = base_u_scale * ramp
 
         for _ in range(args.grad_accum):
             # 1. Support S supervised forward
@@ -380,7 +410,7 @@ def main():
                 loss_s = loss_s + args.lovasz_w * lovasz_fn(lg_s, y_s)
 
             loss_u = lg_s.sum() * 0.0
-            if args.method != "s_only":
+            if eff_u_scale > 0.0:
                 if u_ptr >= len(u_order):
                     u_order = rng.permutation(len(u_scenes))
                     u_ptr = 0
@@ -392,13 +422,12 @@ def main():
                     c_u, col_u, nrm_u, lbl_u, wt_u, point_max=65536, rng=rng, center_on_fg=False,
                 )
 
-                if args.method in ("fixmatch_3d", "freematch_3d"):
+                if is_online_ssl:
                     aug_w = apply_weak_3d_aug(cu_v, colu_v, noru_v, rng=rng)
-                    model.eval()
+                    teacher.eval()
                     with torch.no_grad():
-                        pw = F.softmax(model(to_batch(aug_w, device)), dim=-1)
+                        pw = F.softmax(teacher(to_batch(aug_w, device)), dim=-1)
                         conf_w, pred_w = pw.max(dim=-1)
-                    model.train()
 
                     if args.method == "fixmatch_3d":
                         mask_w = conf_w >= args.tau
@@ -411,7 +440,7 @@ def main():
                             if mc.any():
                                 ema_p_cls[c] = 0.99 * ema_p_cls[c] + 0.01 * float(c_np[mc].mean())
                         tau_cls = torch.from_numpy(ema_p_glob * (ema_p_cls / max(float(ema_p_cls.max()), 1e-6))).to(device)
-                        mask_w = conf_w >= tau_cls[pred_w].clamp(0.40, 0.95)
+                        mask_w = conf_w >= tau_cls[pred_w].clamp(0.70, 0.95)
 
                     # Diagnostics
                     m_bg_w = pred_w == 0
@@ -423,12 +452,12 @@ def main():
                     aug_st = apply_strong_3d_aug(cu_v, colu_v, noru_v, rng=rng)
                     kidx = torch.from_numpy(aug_st["keep_idx"]).long().to(device)
                     y_u = torch.where(mask_w[kidx], pred_w[kidx], torch.full_like(pred_w[kidx], -1))
-                    w_u = torch.ones_like(y_u, dtype=torch.float32)
+                    w_u = conf_w[kidx].detach()
                     lg_u = model(to_batch(aug_st, device))
                     if (y_u >= 0).any():
                         loss_u = weighted_balanced_ce(lg_u, y_u, w_u, num_novel)
-                        if args.lovasz_w > 0 and (y_u > 0).any():
-                            loss_u = loss_u + args.lovasz_w * lovasz_fn(lg_u, y_u)
+                        if args.pseudo_lovasz_w > 0 and (y_u > 0).any():
+                            loss_u = loss_u + args.pseudo_lovasz_w * lovasz_fn(lg_u, y_u)
                 else:
                     # Offline pseudo-label OR Oracle GT
                     aug_st = apply_strong_3d_aug(cu_v, colu_v, noru_v, rng=rng)
@@ -438,10 +467,11 @@ def main():
                     lg_u = model(to_batch(aug_st, device))
                     if ((y_u >= 0) & (w_u > 0)).any():
                         loss_u = weighted_balanced_ce(lg_u, y_u, w_u, num_novel)
-                        if args.lovasz_w > 0 and ((y_u > 0) & (w_u > 0)).any():
-                            loss_u = loss_u + args.lovasz_w * lovasz_fn(lg_u, y_u)
+                        lw = args.lovasz_w if args.method == "oracle" else args.pseudo_lovasz_w
+                        if lw > 0 and ((y_u > 0) & (w_u > 0)).any():
+                            loss_u = loss_u + lw * lovasz_fn(lg_u, y_u)
 
-            step_loss = (loss_s + u_scale * loss_u) / float(args.grad_accum)
+            step_loss = (loss_s + eff_u_scale * loss_u) / float(args.grad_accum)
             step_loss.backward()
             tot_loss_val += float(step_loss.item())
 
@@ -456,6 +486,18 @@ def main():
         opt.step()
         sched.step()
 
+        # Update EMA teacher
+        if teacher is not None:
+            with torch.no_grad():
+                if step <= args.burnin_steps:
+                    teacher.load_state_dict(model.state_dict())
+                else:
+                    m = args.ema_decay
+                    for tp, sp in zip(teacher.parameters(), model.parameters()):
+                        tp.mul_(m).add_(sp, alpha=1.0 - m)
+                    for tb, sb in zip(teacher.buffers(), model.buffers()):
+                        tb.copy_(sb)
+
         if step % 100 == 0:
             extra = ""
             if diag_fg_pass:
@@ -467,7 +509,8 @@ def main():
             eval_history.append(dict(step=step, **res_mid))
             print(f"  [MID-EVAL step {step}] mIoU={res_mid['mIoU']:.2f}% Prec={res_mid['prec']:.2f}% Rec={res_mid['rec']:.2f}% FP/TP={res_mid['fp_div_tp']:.2f}", flush=True)
 
-    res_final = evaluate_full_res(model, val_cache, novel_names, device)
+    res_final = evaluate_full_res(teacher if teacher is not None else model, val_cache, novel_names, device)
+    res_student = evaluate_full_res(model, val_cache, novel_names, device) if teacher is not None else None
     diag = {}
     if diag_fg_pass:
         diag = dict(
@@ -475,15 +518,16 @@ def main():
             fg_pass=round(100.0 * float(np.mean(diag_fg_pass)), 2),
             act_nv=round(float(np.mean(diag_act_nv)), 2),
         )
+    st_msg = f" (student={res_student['mIoU']:.2f}%)" if res_student is not None else ""
     print(
-        f"[FINAL] method={args.method} split={args.split_id} | mIoU={res_final['mIoU']:.2f}% "
+        f"[FINAL] method={args.method} split={args.split_id} | mIoU={res_final['mIoU']:.2f}%{st_msg} "
         f"Prec={res_final['prec']:.2f}% Rec={res_final['rec']:.2f}% FP/TP={res_final['fp_div_tp']:.2f} "
         f"({time.time()-t0:.1f}s)",
         flush=True,
     )
     os.makedirs(os.path.dirname(args.out_json), exist_ok=True)
     with open(args.out_json, "w", encoding="utf-8") as f:
-        json.dump(dict(args=vars(args), result=res_final, eval_history=eval_history, diag=diag), f, indent=2)
+        json.dump(dict(args=vars(args), result=res_final, student_result=res_student, eval_history=eval_history, diag=diag), f, indent=2)
     print(f"[SAVED] {args.out_json}", flush=True)
 
 
