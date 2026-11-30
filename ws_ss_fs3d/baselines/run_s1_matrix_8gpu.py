@@ -1,0 +1,141 @@
+"""Stage 3B: Dynamic 8-GPU Job Queue Runner for Scheme-1 Full-Backbone 8-Row Table 1 Matrix.
+
+Runs all 4 settings (f0_k1, f0_k5, f1_k1, f1_k5) x 3 splits [0,1,2] x 8 methods = 96 jobs
+across 8 GPUs (CUDA_DEVICE_ORDER=PCI_BUS_ID) with zero idle gaps and automatic resume.
+"""
+
+import os
+import sys
+import json
+import time
+import argparse
+import subprocess
+from collections import deque
+
+PY = "/data01/jh/conda_envs/gfs_vl/bin/python"
+TR = "/data01/jh/code/3D_OCSB_v2/ws_ss_fs3d/baselines/train_full_ptv3_s1.py"
+SPLIT_DIR = "/data01/jh/code/3D_OCSB_v2/ws_ss_fs3d/splits_s1"
+CACHE_ROOT = "/data01/jh/data/ws_ss_cache_s1"
+PSEUDO_ROOT = "/data01/jh/data/ws_ss_pseudo_s1"
+CKPT_ROOT = "/data01/jh/exp/ws_ss_fs3d_s1"
+
+METHODS = [
+    "s_only",
+    "fixmatch_3d",
+    "freematch_3d",
+    "attmpti_3d",
+    "gfsvl_3d",
+    "scope_adapted",
+    "dual_bridge",
+    "oracle",
+]
+OFFLINE_METHODS = {"point_conf", "attmpti_3d", "gfsvl_3d", "scope_adapted", "dual_bridge", "spat_bridge"}
+
+
+def build_jobs(args):
+    jobs = []
+    # Order: split 0 across all 4 configs first (so full Table 1 preview appears quickly!), then sp1, sp2
+    for sp_id in args.splits:
+        for fold in args.folds:
+            for k in args.shots:
+                tag = f"f{fold}_k{k}"
+                split_json = os.path.join(SPLIT_DIR, f"scannet20_s1_{tag}.json")
+                ckpt = os.path.join(CKPT_ROOT, f"ptv3_s1_f{fold}_base", "model", "model_best.pth")
+                cache_dir = os.path.join(CACHE_ROOT, f"f{fold}")
+                for m in args.methods:
+                    out_json = os.path.join(args.out_root, tag, f"sp{sp_id}_{m}.json")
+                    log_path = os.path.join(args.out_root, tag, f"sp{sp_id}_{m}.log")
+                    if os.path.isfile(out_json):
+                        continue
+                    cmd = [
+                        PY, TR,
+                        "--split-json", split_json,
+                        "--ckpt", ckpt,
+                        "--cache-dir", cache_dir,
+                        "--method", m,
+                        "--split-id", str(sp_id),
+                        "--steps", str(args.steps),
+                        "--grad-accum", str(args.grad_accum),
+                        "--lr-enc", str(args.lr_enc),
+                        "--lr-dec", str(args.lr_dec),
+                        "--lr-head", str(args.lr_head),
+                        "--u-weight", str(args.u_weight),
+                        "--lovasz-w", str(args.lovasz_w),
+                        "--out-json", out_json,
+                    ]
+                    if m in OFFLINE_METHODS:
+                        p_npz = os.path.join(PSEUDO_ROOT, tag, f"sp{sp_id}", f"{m}.npz")
+                        cmd += ["--pseudo-npz", p_npz]
+                    jobs.append(dict(name=f"{tag}/sp{sp_id}/{m}", cmd=cmd, log=log_path, out_json=out_json))
+    return jobs
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--gpus", type=int, nargs="+", default=[0, 1, 2, 3, 4, 5, 6, 7])
+    ap.add_argument("--folds", type=int, nargs="+", default=[0, 1])
+    ap.add_argument("--shots", type=int, nargs="+", default=[1, 5])
+    ap.add_argument("--splits", type=int, nargs="+", default=[0, 1, 2])
+    ap.add_argument("--methods", nargs="+", default=METHODS)
+    ap.add_argument("--steps", type=int, default=1200)
+    ap.add_argument("--grad-accum", type=int, default=2)
+    ap.add_argument("--lr-enc", type=float, default=3e-4)
+    ap.add_argument("--lr-dec", type=float, default=1e-3)
+    ap.add_argument("--lr-head", type=float, default=5e-3)
+    ap.add_argument("--u-weight", type=float, default=0.7)
+    ap.add_argument("--lovasz-w", type=float, default=0.5)
+    ap.add_argument("--out-root", default="/data01/jh/exp/ws_ss_fs3d_s1/matrix_v1")
+    args = ap.parse_args()
+
+    os.makedirs(args.out_root, exist_ok=True)
+    queue = deque(build_jobs(args))
+    total = len(queue)
+    print(f"[MATRIX] Queued {total} jobs across GPUs {args.gpus} -> {args.out_root}", flush=True)
+    if total == 0:
+        print("[MATRIX] Nothing to run (all outputs already exist).")
+        return
+
+    running = {}  # gpu -> (job, popen, fh, t_start)
+    done_ok = 0
+    done_fail = []
+    t0 = time.time()
+
+    while queue or running:
+        # Launch on any free GPU
+        for g in args.gpus:
+            if g not in running and queue:
+                job = queue.popleft()
+                os.makedirs(os.path.dirname(job["log"]), exist_ok=True)
+                env = os.environ.copy()
+                env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+                env["CUDA_VISIBLE_DEVICES"] = str(g)
+                fh = open(job["log"], "w", encoding="utf-8")
+                p = subprocess.Popen(job["cmd"], stdout=fh, stderr=subprocess.STDOUT, env=env)
+                running[g] = (job, p, fh, time.time())
+                print(f"[LAUNCH gpu={g}] {job['name']} (left={len(queue)})", flush=True)
+                time.sleep(1.5)
+
+        # Poll active jobs
+        time.sleep(5.0)
+        for g in list(running.keys()):
+            job, p, fh, ts = running[g]
+            rc = p.poll()
+            if rc is not None:
+                fh.close()
+                del running[g]
+                dt = time.time() - ts
+                if rc == 0 and os.path.isfile(job["out_json"]):
+                    done_ok += 1
+                    miou = json.load(open(job["out_json"]))["result"]["mIoU"]
+                    print(f"[DONE gpu={g}] {job['name']} -> mIoU={miou:.2f}% ({dt:.0f}s) | progress={done_ok}/{total} elapsed={(time.time()-t0)/60:.1f}m", flush=True)
+                else:
+                    done_fail.append((job["name"], rc))
+                    print(f"[FAIL gpu={g}] {job['name']} rc={rc} ({dt:.0f}s) see {job['log']}", flush=True)
+
+    print(f"\n[MATRIX_COMPLETE] ok={done_ok}/{total} fail={len(done_fail)} total_time={(time.time()-t0)/60:.1f}m", flush=True)
+    if done_fail:
+        print("FAILED_JOBS:", done_fail, flush=True)
+
+
+if __name__ == "__main__":
+    main()

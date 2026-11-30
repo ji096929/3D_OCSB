@@ -15,7 +15,7 @@ from ws_ss_fs3d.stage1.scannet20_fold_dataset import FOLD_BASE_IDS, FOLD_NOVEL_I
 
 def verify_fold(fold: int, cfg_path: str):
     cfg = Config.fromfile(cfg_path)
-    assert cfg.epoch == 100 and cfg.eval_epoch == 100
+    assert cfg.epoch == 180 and cfg.eval_epoch == 180
     assert cfg.model.num_classes == 10
 
     meta = json.load(open(cfg.allowed_rooms_file, "r", encoding="utf-8"))

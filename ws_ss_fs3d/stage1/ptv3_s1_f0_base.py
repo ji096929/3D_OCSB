@@ -64,9 +64,9 @@ model = dict(
     ],
 )
 
-# 40% D_base (~480 scans) * loop=4 = ~1920 samples/epoch (~160 iter/ep * 100 ep = 16k iters, ~1.1h on 2xA6000)
-epoch = 100
-eval_epoch = 100
+# 40% D_base (492 scans) -> 41 iter/ep * 180 ep = 7,380 grad steps (~55-60 min on 2xA6000)
+epoch = 180
+eval_epoch = 180
 optimizer = dict(type="AdamW", lr=0.006, weight_decay=0.05)
 scheduler = dict(
     type="OneCycleLR",

@@ -64,8 +64,8 @@ model = dict(
     ],
 )
 
-epoch = 100
-eval_epoch = 100
+epoch = 180
+eval_epoch = 180
 optimizer = dict(type="AdamW", lr=0.006, weight_decay=0.05)
 scheduler = dict(
     type="OneCycleLR",
