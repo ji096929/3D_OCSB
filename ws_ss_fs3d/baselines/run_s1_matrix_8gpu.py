@@ -33,6 +33,10 @@ OFFLINE_METHODS = {"point_conf", "attmpti_3d", "gfsvl_3d", "scope_adapted", "dua
 
 
 def build_jobs(args):
+    try:
+        active_ps = subprocess.check_output(["ps", "-u", "jh", "-o", "args"], text=True)
+    except Exception:
+        active_ps = ""
     jobs = []
     # Order: split 0 across all 4 configs first (so full Table 1 preview appears quickly!), then sp1, sp2
     for sp_id in args.splits:
@@ -45,7 +49,7 @@ def build_jobs(args):
                 for m in args.methods:
                     out_json = os.path.join(args.out_root, tag, f"sp{sp_id}_{m}.json")
                     log_path = os.path.join(args.out_root, tag, f"sp{sp_id}_{m}.log")
-                    if os.path.isfile(out_json):
+                    if os.path.isfile(out_json) or (out_json in active_ps):
                         continue
                     cmd = [
                         PY, TR,
@@ -68,6 +72,17 @@ def build_jobs(args):
                         cmd += ["--pseudo-npz", p_npz]
                     jobs.append(dict(name=f"{tag}/sp{sp_id}/{m}", cmd=cmd, log=log_path, out_json=out_json))
     return jobs
+
+
+def gpu_mem_used_mb(gpu_idx: int) -> int:
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "-i", str(gpu_idx), "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+            text=True,
+        ).strip()
+        return int(out.splitlines()[0].strip())
+    except Exception:
+        return 99999
 
 
 def main():
@@ -101,9 +116,16 @@ def main():
     t0 = time.time()
 
     while queue or running:
-        # Launch on any free GPU
+        # Launch on any free GPU (also skip GPUs still running an orphaned sp0 job until it exits)
         for g in args.gpus:
             if g not in running and queue:
+                if gpu_mem_used_mb(g) > 1000:
+                    continue
+                # Skip jobs that completed while waiting
+                while queue and os.path.isfile(queue[0]["out_json"]):
+                    queue.popleft()
+                if not queue:
+                    break
                 job = queue.popleft()
                 os.makedirs(os.path.dirname(job["log"]), exist_ok=True)
                 env = os.environ.copy()
