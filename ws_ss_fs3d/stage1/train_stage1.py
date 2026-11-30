@@ -7,6 +7,7 @@ sys.path.insert(0, "/data01/jh/code/GFS-VL")
 sys.path.insert(0, "/data01/jh/code/GFS-VL/pointcept/models/PLA")
 
 import ws_ss_fs3d.stage1.scannet20_fold_dataset  # noqa: F401, registers ScanNet20FoldBaseDataset
+import ws_ss_fs3d.stage1.s3dis_fold_dataset  # noqa: F401, registers S3DISFoldBaseDataset
 from pointcept.engines.defaults import default_argument_parser, default_config_parser, default_setup
 from pointcept.engines.train import TRAINERS
 from pointcept.engines.launch import launch
@@ -15,6 +16,7 @@ from pointcept.engines.launch import launch
 def main_worker(cfg):
     # Ensure child DDP workers also register the custom dataset
     import ws_ss_fs3d.stage1.scannet20_fold_dataset  # noqa: F401
+    import ws_ss_fs3d.stage1.s3dis_fold_dataset  # noqa: F401
     cfg = default_setup(cfg)
     trainer = TRAINERS.build(dict(type=cfg.train.type, cfg=cfg))
     trainer.train()
