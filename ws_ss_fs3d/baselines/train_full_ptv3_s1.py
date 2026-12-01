@@ -1,16 +1,20 @@
-"""Stage 3: Unified Full-Backbone Unfrozen PTv3 + dec0_dec2 Fine-Tuning Engine (Scheme-1).
+"""Stage 3: Unified Full-Backbone Unfrozen PTv3 Fine-Tuning Engine.
 
-ALL Table 1 rows share the EXACT same unfrozen PTv3 backbone (enc + dec), dec0_dec2 head,
-optimizer, cosine LR schedule, CE + Lovasz loss, and 100% full-resolution official val (312 scans):
+Supports selectable decoder feature layer via --layer:
+    - dec0      (64-dim default PTv3 final decoder layer -> standard setting for all 7 baselines)
+    - dec2      (128-dim intermediate decoder layer)
+    - dec0_dec2 (192-dim normalized concat of dec0 + dec2 -> cross-layer setting / ablation)
+
+Methods supported:
     - s_only         (Support S only -> lower-bound anchor)
-    - fixmatch_3d    (NeurIPS'20 online weak->strong 3D consistency, tau=0.90)
-    - freematch_3d   (ICLR'23 online self-adaptive EMA thresholds)
+    - fixmatch_3d    (NeurIPS'20 online weak->strong 3D consistency + EMA teacher)
+    - freematch_3d   (ICLR'23 online self-adaptive EMA thresholds + EMA teacher)
     - point_conf     (Offline Point-Conf pseudo-labels + full-backbone PTv3)
     - attmpti_3d     (Offline attMPTI-3D pseudo-labels + full-backbone PTv3)
     - gfsvl_3d       (Offline GFS-VL 3D-PS+AI pseudo-labels + full-backbone PTv3)
     - scope_adapted  (Offline SCOPE-adapted IPB pseudo-labels + full-backbone PTv3)
-    - dual_bridge    (Ours v1: Offline Dual-Bridge pseudo-labels + full-backbone PTv3)
-    - spat_bridge    (Ablation: Spatial-Bridge only + full-backbone PTv3)
+    - dual_bridge    (Offline feature + 3D spatial bridging pseudo-labels + full-backbone PTv3)
+    - spat_bridge    (Ablation: 3D spatial bridging only + full-backbone PTv3)
     - oracle         (Support S + U=ALL GT -> learnable full-backbone upper bound)
 
 CRITICAL: Uses differentiable PTv3TrainHooks (NO .detach() on out.feat!) and asserts
@@ -40,15 +44,17 @@ from ws_ss_fs3d.bridging.run_bridging_eval import BalancedCosineHead, load_raw_l
 
 
 class PTv3TrainHooks:
-    """Differentiable hooks capturing dec0 (64d) + upsampled dec2 (128d) WITH gradients intact."""
+    """Differentiable hooks capturing dec0 (64d) and/or upsampled dec2 (128d) WITH gradients intact."""
 
-    def __init__(self, backbone):
+    def __init__(self, backbone, layer: str = "dec0"):
+        self.layer = layer
         self.buf = {}
-        self.handles = [
-            backbone.dec.dec2.register_forward_hook(self._hook("dec2")),
-            backbone.dec.dec1.register_forward_hook(self._hook("dec1")),
-            backbone.dec.dec0.register_forward_hook(self._hook("dec0")),
-        ]
+        self.handles = []
+        if layer in ("dec2", "dec0_dec2"):
+            self.handles.append(backbone.dec.dec2.register_forward_hook(self._hook("dec2")))
+            self.handles.append(backbone.dec.dec1.register_forward_hook(self._hook("dec1")))
+        if layer in ("dec0", "dec0_dec2"):
+            self.handles.append(backbone.dec.dec0.register_forward_hook(self._hook("dec0")))
 
     def _hook(self, name):
         def fn(module, inp, out):
@@ -57,6 +63,18 @@ class PTv3TrainHooks:
             if "pooling_inverse" in out.keys():
                 self.buf[name + "_inv"] = out["pooling_inverse"].detach()
         return fn
+
+    def get_dec0(self):
+        dec0 = self.buf["dec0_feat"]
+        self.buf.clear()
+        return dec0
+
+    def get_dec2(self):
+        dec2 = self.buf["dec2_feat"]
+        dec2_up1 = dec2[self.buf["dec2_inv"]]
+        dec2_up0 = dec2_up1[self.buf["dec1_inv"]]
+        self.buf.clear()
+        return dec2_up0
 
     def get_dec0_dec2(self):
         dec0 = self.buf["dec0_feat"]
@@ -72,18 +90,28 @@ class PTv3TrainHooks:
 
 
 class FullBackbonePTv3(nn.Module):
-    def __init__(self, backbone: nn.Module, num_novel: int):
+    LAYER_DIMS = {"dec0": 64, "dec2": 128, "dec0_dec2": 192}
+
+    def __init__(self, backbone: nn.Module, num_novel: int, layer: str = "dec0"):
         super().__init__()
+        assert layer in self.LAYER_DIMS, f"Unsupported layer: {layer}"
+        self.layer = layer
+        self.feat_dim = self.LAYER_DIMS[layer]
         self.backbone = backbone
-        self.hooks = PTv3TrainHooks(backbone)
-        self.head = BalancedCosineHead(192, num_novel + 1, scale=12.0)
+        self.hooks = PTv3TrainHooks(backbone, layer=layer)
+        self.head = BalancedCosineHead(self.feat_dim, num_novel + 1, scale=12.0)
 
     def extract_feat(self, batch: dict) -> torch.Tensor:
         _ = self.backbone(batch)
-        dec0, dec2 = self.hooks.get_dec0_dec2()
-        f0 = F.normalize(dec0, dim=-1)
-        f2 = F.normalize(dec2, dim=-1)
-        return F.normalize(torch.cat([f0, f2], dim=-1), dim=-1)
+        if self.layer == "dec0":
+            return F.normalize(self.hooks.get_dec0(), dim=-1)
+        elif self.layer == "dec2":
+            return F.normalize(self.hooks.get_dec2(), dim=-1)
+        else:
+            dec0, dec2 = self.hooks.get_dec0_dec2()
+            f0 = F.normalize(dec0, dim=-1)
+            f2 = F.normalize(dec2, dim=-1)
+            return F.normalize(torch.cat([f0, f2], dim=-1), dim=-1)
 
     def forward(self, batch: dict) -> torch.Tensor:
         return self.head(self.extract_feat(batch))
@@ -106,6 +134,16 @@ def to_batch(aug_dict: dict, device: torch.device) -> dict:
         feat=torch.from_numpy(aug_dict["feat"]).to(device),
         offset=torch.tensor([c.shape[0]], dtype=torch.long, device=device),
     )
+
+
+def weighted_pointwise_ce(logits: torch.Tensor, target: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """Standard point-wise confidence-weighted CE for unlabeled pseudo-labels (prevents magnifying rare-class FPs)."""
+    valid = (target >= 0) & (weight > 0)
+    if not valid.any():
+        return logits.sum() * 0.0
+    ce_all = F.cross_entropy(logits[valid], target[valid], reduction="none")
+    wt = weight[valid]
+    return (ce_all * wt).sum() / wt.sum().clamp_min(1e-6)
 
 
 def weighted_balanced_ce(logits: torch.Tensor, target: torch.Tensor, weight: torch.Tensor, num_novel: int) -> torch.Tensor:
@@ -226,7 +264,7 @@ def voxelize_crop_with_weights(
 @torch.no_grad()
 def init_head_from_support(model: FullBackbonePTv3, sup_scenes: list, num_novel: int, device: torch.device, rng):
     model.eval()
-    sums = torch.zeros((num_novel + 1, 192), device=device)
+    sums = torch.zeros((num_novel + 1, model.feat_dim), device=device)
     cnts = torch.zeros(num_novel + 1, device=device)
     for sc in sup_scenes:
         c_v, col_v, nor_v, lbl_v = base_voxelize_and_crop(
@@ -276,6 +314,7 @@ def main():
         "point_conf", "attmpti_3d", "gfsvl_3d", "scope_adapted", "dual_bridge", "spat_bridge", "oracle",
     ])
     ap.add_argument("--pseudo-npz", default="")
+    ap.add_argument("--layer", default="dec0", choices=["dec0", "dec2", "dec0_dec2"])
     ap.add_argument("--split-id", type=int, default=0)
     ap.add_argument("--steps", type=int, default=800)
     ap.add_argument("--grad-accum", type=int, default=2)
@@ -283,6 +322,7 @@ def main():
     ap.add_argument("--lr-dec", type=float, default=3e-4)
     ap.add_argument("--lr-head", type=float, default=3e-3)
     ap.add_argument("--u-weight", type=float, default=0.5)
+    ap.add_argument("--u-loss-mode", default="pointwise", choices=["pointwise", "balanced"])
     ap.add_argument("--lovasz-w", type=float, default=0.5)
     ap.add_argument("--pseudo-lovasz-w", type=float, default=0.0)
     ap.add_argument("--tau", type=float, default=0.95)
@@ -317,13 +357,13 @@ def main():
     sup_scenes = prepare_support_scenes(sp_obj, novel_ids)
     val_cache = preload_val_scenes(val_scenes, novel_ids)
     print(
-        f"[START] method={args.method} split={args.split_id} S_scenes={len(sup_scenes)} "
-        f"U_scans={len(u_scenes)} steps={args.steps}x{args.grad_accum} preload={time.time()-t0:.1f}s",
+        f"[START] method={args.method} layer={args.layer} u_loss={args.u_loss_mode} split={args.split_id} "
+        f"S_scenes={len(sup_scenes)} U_scans={len(u_scenes)} steps={args.steps}x{args.grad_accum} preload={time.time()-t0:.1f}s",
         flush=True,
     )
 
     seg_model = build_ptv3_model(args.ckpt, num_classes=10, device=device)
-    model = FullBackbonePTv3(seg_model.backbone, num_novel).to(device)
+    model = FullBackbonePTv3(seg_model.backbone, num_novel, layer=args.layer).to(device)
     init_head_from_support(model, sup_scenes, num_novel, device, rng)
 
     # Independent EMA Teacher for online SSL (clean separate hooks, zero aliasing)
@@ -331,7 +371,7 @@ def main():
     is_online_ssl = args.method in ("fixmatch_3d", "freematch_3d")
     if is_online_ssl:
         t_seg = build_ptv3_model(args.ckpt, num_classes=10, device=device)
-        teacher = FullBackbonePTv3(t_seg.backbone, num_novel).to(device)
+        teacher = FullBackbonePTv3(t_seg.backbone, num_novel, layer=args.layer).to(device)
         teacher.load_state_dict(model.state_dict())
         for p in teacher.parameters():
             p.requires_grad = False
@@ -455,7 +495,10 @@ def main():
                     w_u = conf_w[kidx].detach()
                     lg_u = model(to_batch(aug_st, device))
                     if (y_u >= 0).any():
-                        loss_u = weighted_balanced_ce(lg_u, y_u, w_u, num_novel)
+                        if args.u_loss_mode == "pointwise":
+                            loss_u = weighted_pointwise_ce(lg_u, y_u, w_u)
+                        else:
+                            loss_u = weighted_balanced_ce(lg_u, y_u, w_u, num_novel)
                         if args.pseudo_lovasz_w > 0 and (y_u > 0).any():
                             loss_u = loss_u + args.pseudo_lovasz_w * lovasz_fn(lg_u, y_u)
                 else:
@@ -466,7 +509,10 @@ def main():
                     w_u = torch.from_numpy(wu_v[kidx]).float().to(device)
                     lg_u = model(to_batch(aug_st, device))
                     if ((y_u >= 0) & (w_u > 0)).any():
-                        loss_u = weighted_balanced_ce(lg_u, y_u, w_u, num_novel)
+                        if args.method == "oracle" or args.u_loss_mode == "balanced":
+                            loss_u = weighted_balanced_ce(lg_u, y_u, w_u, num_novel)
+                        else:
+                            loss_u = weighted_pointwise_ce(lg_u, y_u, w_u)
                         lw = args.lovasz_w if args.method == "oracle" else args.pseudo_lovasz_w
                         if lw > 0 and ((y_u > 0) & (w_u > 0)).any():
                             loss_u = loss_u + lw * lovasz_fn(lg_u, y_u)

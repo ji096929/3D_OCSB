@@ -1,7 +1,7 @@
-"""Stage 3B: Dynamic 8-GPU Job Queue Runner for Scheme-1 Full-Backbone 8-Row Table 1 Matrix.
+"""Stage 3B: Dynamic Multi-GPU Job Queue Runner for Full-Backbone Baseline Matrix.
 
-Runs all 4 settings (f0_k1, f0_k5, f1_k1, f1_k5) x 3 splits [0,1,2] x 8 methods = 96 jobs
-across 8 GPUs (CUDA_DEVICE_ORDER=PCI_BUS_ID) with zero idle gaps and automatic resume.
+Launches queued jobs across specified GPUs (CUDA_DEVICE_ORDER=PCI_BUS_ID), skipping
+busy GPUs (> 1000 MiB) and already-completed outputs for safe resume.
 """
 
 import os
@@ -16,7 +16,6 @@ PY = "/data01/jh/conda_envs/gfs_vl/bin/python"
 TR = "/data01/jh/code/3D_OCSB_v2/ws_ss_fs3d/baselines/train_full_ptv3_s1.py"
 SPLIT_DIR = "/data01/jh/code/3D_OCSB_v2/ws_ss_fs3d/splits_s1"
 CACHE_ROOT = "/data01/jh/data/ws_ss_cache_s1"
-PSEUDO_ROOT = "/data01/jh/data/ws_ss_pseudo_s1"
 CKPT_ROOT = "/data01/jh/exp/ws_ss_fs3d_s1"
 
 METHODS = [
@@ -26,7 +25,6 @@ METHODS = [
     "attmpti_3d",
     "gfsvl_3d",
     "scope_adapted",
-    "dual_bridge",
     "oracle",
 ]
 OFFLINE_METHODS = {"point_conf", "attmpti_3d", "gfsvl_3d", "scope_adapted", "dual_bridge", "spat_bridge"}
@@ -63,6 +61,7 @@ def build_jobs(args):
                         "--ckpt", ckpt,
                         "--cache-dir", cache_dir,
                         "--method", m,
+                        "--layer", args.layer,
                         "--split-id", str(sp_id),
                         "--steps", str(m_steps),
                         "--grad-accum", str(args.grad_accum),
@@ -70,6 +69,7 @@ def build_jobs(args):
                         "--lr-dec", str(m_lr_dec),
                         "--lr-head", str(m_lr_head),
                         "--u-weight", str(args.u_weight),
+                        "--u-loss-mode", args.u_loss_mode,
                         "--lovasz-w", str(args.lovasz_w),
                         "--pseudo-lovasz-w", str(args.pseudo_lovasz_w),
                         "--tau", str(args.tau),
@@ -78,7 +78,7 @@ def build_jobs(args):
                         "--out-json", out_json,
                     ]
                     if m in OFFLINE_METHODS:
-                        p_npz = os.path.join(PSEUDO_ROOT, tag, f"sp{sp_id}", f"{m}.npz")
+                        p_npz = os.path.join(args.pseudo_root, tag, f"sp{sp_id}", f"{m}.npz")
                         cmd += ["--pseudo-npz", p_npz]
                     jobs.append(dict(name=f"{tag}/sp{sp_id}/{m}", cmd=cmd, log=log_path, out_json=out_json))
     return jobs
@@ -102,6 +102,9 @@ def main():
     ap.add_argument("--shots", type=int, nargs="+", default=[1, 5])
     ap.add_argument("--splits", type=int, nargs="+", default=[0, 1, 2])
     ap.add_argument("--methods", nargs="+", default=METHODS)
+    ap.add_argument("--layer", default="dec0", choices=["dec0", "dec2", "dec0_dec2"])
+    ap.add_argument("--u-loss-mode", default="pointwise", choices=["pointwise", "balanced"])
+    ap.add_argument("--pseudo-root", default="/data01/jh/data/ws_ss_pseudo_s1_dec0")
     ap.add_argument("--steps", type=int, default=1000)
     ap.add_argument("--grad-accum", type=int, default=2)
     ap.add_argument("--lr-enc", type=float, default=1e-4)
@@ -117,7 +120,7 @@ def main():
     ap.add_argument("--oracle-lr-enc", type=float, default=3e-4)
     ap.add_argument("--oracle-lr-dec", type=float, default=1e-3)
     ap.add_argument("--oracle-lr-head", type=float, default=5e-3)
-    ap.add_argument("--out-root", default="/data01/jh/exp/ws_ss_fs3d_s1/matrix_v2")
+    ap.add_argument("--out-root", default="/data01/jh/exp/ws_ss_fs3d_s1/baselines_dec0_v1")
     args = ap.parse_args()
 
     os.makedirs(args.out_root, exist_ok=True)
