@@ -31,7 +31,8 @@ from ws_ss_fs3d.baselines.mine_u_pseudo_s1 import (
 
 def _norm_f32(x: np.ndarray) -> np.ndarray:
     f = x.astype(np.float32)
-    return f / np.maximum(np.linalg.norm(f, axis=1, keepdims=True), 1e-6)
+    n = np.sqrt((f * f).sum(axis=1, keepdims=True))
+    return f / np.maximum(n, 1e-6)
 
 
 def preload_fold_adapt_cache(cache_dir: str, scene_ids: list, novel_ids: list, workers: int = 8):
@@ -40,6 +41,8 @@ def preload_fold_adapt_cache(cache_dir: str, scene_ids: list, novel_ids: list, w
         v_dec0 = npz["voxel_dec0"]  # keep float16 in RAM (~8 GB for 709 scans)
         sp_dec0 = _norm_f32(npz["sp_dec0"])
         sp_sizes = npz["sp_sizes"].astype(np.int32)
+        edge_src = npz["edge_src"].astype(np.int32)
+        edge_dst = npz["edge_dst"].astype(np.int32)
         inv = npz["inverse_idx"].astype(np.int32)
         sp_ids = npz["sp_ids"].astype(np.int32)
         n_vox = int(v_dec0.shape[0])
@@ -54,6 +57,8 @@ def preload_fold_adapt_cache(cache_dir: str, scene_ids: list, novel_ids: list, w
             v_dec0=v_dec0,
             sp_feat=sp_dec0,
             sp_sizes=sp_sizes,
+            edge_src=edge_src,
+            edge_dst=edge_dst,
             inv=inv,
             v_sp_ids=v_sp_ids,
             n_vox=n_vox,
@@ -227,6 +232,8 @@ def main():
                     n_vox=mem[sc]["n_vox"],
                     sp_feat=mem[sc]["sp_feat"],
                     sp_sizes=mem[sc]["sp_sizes"],
+                    edge_src=mem[sc]["edge_src"],
+                    edge_dst=mem[sc]["edge_dst"],
                     v_sp_ids=mem[sc]["v_sp_ids"],
                     v_gt=mem[sc]["v_gt"],
                 )
