@@ -108,7 +108,10 @@ def save_bank(out_path: str, preds: dict):
     for sc, (p, w) in preds.items():
         payload[f"{sc}__p"] = p.astype(np.int8)
         payload[f"{sc}__w"] = np.clip(np.round(w * 255.0), 0, 255).astype(np.uint8)
-    np.savez(out_path, **payload)
+    tmp_path = out_path + ".tmp.npz"
+    np.savez(tmp_path, **payload)
+    os.chmod(tmp_path, 0o644)
+    os.replace(tmp_path, out_path)
 
 
 def mine_point_conf(head_s, cache_dir: str, u_items: list, layer: str, device, tau_nv: float = 0.75, tau_bg: float = 0.85):
@@ -211,7 +214,7 @@ def mine_gfsvl_3d(s_x, s_y, cache_dir: str, u_items: list, num_novel: int, layer
     bg_pts = s_x[s_y == 0]
     if bg_pts.shape[0] > 4000:
         bg_pts = bg_pts[np.random.default_rng(0).choice(bg_pts.shape[0], 4000, replace=False)]
-    bg_protos = fast_kmeans(bg_pts, min(8, bg_pts.shape[0]), seed=0)
+    bg_protos = fast_kmeans(bg_pts, min(16, bg_pts.shape[0]), seed=0)
 
     P_nv = torch.from_numpy(nv_protos).to(device)
     P_bg = torch.from_numpy(bg_protos).to(device)
@@ -255,19 +258,24 @@ def mine_gfsvl_3d(s_x, s_y, cache_dir: str, u_items: list, num_novel: int, layer
         V = torch.from_numpy(vf).to(device)
         s_nv1 = (V @ P_nv.T).cpu().numpy()
         s_bg = (V @ P_bg.T).max(dim=1).values.cpu().numpy()
-        ps_mask = ((s_nv1.max(axis=1) - s_bg) > 0.05) & (s_nv1.max(axis=1) > 0.55)
+        best_c1 = s_nv1.argmax(axis=1) + 1
+        best_v1 = s_nv1.max(axis=1)
+        ps_mask = ((best_v1 - s_bg) > 0.05) & (best_v1 > 0.55)
 
         s_nv2 = (V @ P_ref.T).cpu().numpy()
         best_c2 = s_nv2.argmax(axis=1) + 1
         best_v2 = s_nv2.max(axis=1)
         margin2 = best_v2 - s_bg
 
-        m_nv = ps_mask | ((margin2 > 0.02) & (best_v2 >= ai_cos))
-        m_bg = (~m_nv) & (margin2 < -0.05)
+        m_ai = (~ps_mask) & (margin2 > 0.02) & (best_v2 >= ai_cos)
+        m_nv = ps_mask | m_ai
+        m_bg = (~m_nv) & (s_bg >= 0.72) & (margin2 < -0.15)
         out_p = np.full(vf.shape[0], -1, dtype=np.int8)
         out_w = np.zeros(vf.shape[0], dtype=np.float32)
-        out_p[m_nv] = best_c2[m_nv].astype(np.int8)
-        out_w[m_nv] = np.where(ps_mask[m_nv], 1.0, 0.6)
+        out_p[m_ai] = best_c2[m_ai].astype(np.int8)
+        out_w[m_ai] = 0.6
+        out_p[ps_mask] = best_c1[ps_mask].astype(np.int8)
+        out_w[ps_mask] = 1.0
         out_p[m_bg] = 0
         out_w[m_bg] = 0.8
         preds[sc] = (out_p, out_w)
@@ -521,8 +529,8 @@ def main():
     ap.add_argument("--split-json", required=True)
     ap.add_argument("--cache-dir", required=True)
     ap.add_argument("--out-dir", required=True)
-    ap.add_argument("--layer", default="dec0_dec2")
-    ap.add_argument("--splits", type=int, nargs="+", default=[0, 1, 2])
+    ap.add_argument("--layer", default="dec0")
+    ap.add_argument("--splits", type=int, nargs="+", default=[0, 1, 2, 3, 4])
     args = ap.parse_args()
 
     cfg = json.load(open(args.split_json, "r", encoding="utf-8"))

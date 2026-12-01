@@ -111,7 +111,7 @@ def apply_strong_3d_aug(coord: np.ndarray, color: np.ndarray, normal: np.ndarray
 
     # Random point dropout (returns exact keep_idx for weak->strong pseudo-label alignment!)
     m = c.shape[0]
-    n_keep = max(1024, int(m * (1.0 - drop_ratio)))
+    n_keep = min(m, max(1024, int(m * (1.0 - drop_ratio))))
     keep_idx = np.sort(rng.choice(m, size=n_keep, replace=False)).astype(np.int64)
 
     c_k = c[keep_idx]

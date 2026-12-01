@@ -33,7 +33,7 @@ OFFLINE_METHODS = {"point_conf", "attmpti_3d", "gfsvl_3d", "scope_adapted", "dua
 
 def build_jobs(args):
     try:
-        active_ps = subprocess.check_output(["ps", "-u", "jh", "-o", "args"], text=True)
+        active_ps = subprocess.check_output(["ps", "-eo", "args"], text=True)
     except Exception:
         active_ps = ""
     jobs = []
@@ -78,10 +78,11 @@ def build_jobs(args):
                         "--rampup-steps", str(args.rampup_steps),
                         "--out-json", out_json,
                     ]
+                    p_npz = None
                     if m in OFFLINE_METHODS:
                         p_npz = os.path.join(args.pseudo_root, tag, f"sp{sp_id}", f"{m}.npz")
                         cmd += ["--pseudo-npz", p_npz]
-                    jobs.append(dict(name=f"{tag}/sp{sp_id}/{m}", cmd=cmd, log=log_path, out_json=out_json))
+                    jobs.append(dict(name=f"{tag}/sp{sp_id}/{m}", cmd=cmd, log=log_path, out_json=out_json, req_file=p_npz))
     return jobs
 
 
@@ -101,7 +102,7 @@ def main():
     ap.add_argument("--gpus", type=int, nargs="+", default=[0, 1, 2, 3, 4, 5, 6, 7])
     ap.add_argument("--folds", type=int, nargs="+", default=[0, 1])
     ap.add_argument("--shots", type=int, nargs="+", default=[1, 5])
-    ap.add_argument("--splits", type=int, nargs="+", default=[0, 1, 2])
+    ap.add_argument("--splits", type=int, nargs="+", default=[0, 1, 2, 3, 4])
     ap.add_argument("--methods", nargs="+", default=METHODS)
     ap.add_argument("--layer", default="dec0", choices=["dec0", "dec2", "dec0_dec2"])
     ap.add_argument("--u-loss-mode", default="pointwise", choices=["pointwise", "balanced"])
@@ -114,7 +115,7 @@ def main():
     ap.add_argument("--u-weight", type=float, default=0.5)
     ap.add_argument("--lovasz-w", type=float, default=0.5)
     ap.add_argument("--pseudo-lovasz-w", type=float, default=0.0)
-    ap.add_argument("--tau", type=float, default=0.95)
+    ap.add_argument("--tau", type=float, default=0.85)
     ap.add_argument("--burnin-steps", type=int, default=200)
     ap.add_argument("--rampup-steps", type=int, default=200)
     ap.add_argument("--oracle-steps", type=int, default=2000)
@@ -143,12 +144,21 @@ def main():
             if g not in running and queue:
                 if gpu_mem_used_mb(g) > 1000:
                     continue
-                # Skip jobs that completed while waiting
-                while queue and os.path.isfile(queue[0]["out_json"]):
-                    queue.popleft()
-                if not queue:
+                # Pick first ready job (if offline pseudo-label .npz is still being mined, defer it safely)
+                picked = None
+                for _ in range(len(queue)):
+                    cand = queue.popleft()
+                    if os.path.isfile(cand["out_json"]):
+                        continue
+                    req = cand.get("req_file")
+                    if req and not os.path.isfile(req):
+                        queue.append(cand)
+                        continue
+                    picked = cand
                     break
-                job = queue.popleft()
+                if picked is None:
+                    break
+                job = picked
                 os.makedirs(os.path.dirname(job["log"]), exist_ok=True)
                 env = os.environ.copy()
                 env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"

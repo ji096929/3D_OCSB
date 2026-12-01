@@ -326,7 +326,7 @@ def main():
     ap.add_argument("--u-loss-mode", default="pointwise", choices=["pointwise", "balanced"])
     ap.add_argument("--lovasz-w", type=float, default=0.5)
     ap.add_argument("--pseudo-lovasz-w", type=float, default=0.0)
-    ap.add_argument("--tau", type=float, default=0.95)
+    ap.add_argument("--tau", type=float, default=0.85)
     ap.add_argument("--burnin-steps", type=int, default=200)
     ap.add_argument("--rampup-steps", type=int, default=200)
     ap.add_argument("--ema-decay", type=float, default=0.99)
@@ -449,8 +449,10 @@ def main():
             loss_s = weighted_balanced_ce(lg_s, y_s, w_s, num_novel)
             if args.lovasz_w > 0 and (y_s > 0).any():
                 loss_s = loss_s + args.lovasz_w * lovasz_fn(lg_s, y_s)
+            (loss_s / float(args.grad_accum)).backward()
+            tot_loss_val += float(loss_s.item()) / float(args.grad_accum)
+            del lg_s, loss_s
 
-            loss_u = lg_s.sum() * 0.0
             if eff_u_scale > 0.0:
                 if u_ptr >= len(u_order):
                     u_order = rng.permutation(len(u_scenes))
@@ -463,6 +465,7 @@ def main():
                     c_u, col_u, nrm_u, lbl_u, wt_u, point_max=65536, rng=rng, center_on_fg=False,
                 )
 
+                loss_u = None
                 if is_online_ssl:
                     aug_w = apply_weak_3d_aug(cu_v, colu_v, noru_v, rng=rng)
                     teacher.eval()
@@ -494,8 +497,8 @@ def main():
                     kidx = torch.from_numpy(aug_st["keep_idx"]).long().to(device)
                     y_u = torch.where(mask_w[kidx], pred_w[kidx], torch.full_like(pred_w[kidx], -1))
                     w_u = conf_w[kidx].detach()
-                    lg_u = model(to_batch(aug_st, device))
                     if (y_u >= 0).any():
+                        lg_u = model(to_batch(aug_st, device))
                         if args.u_loss_mode == "pointwise":
                             loss_u = weighted_pointwise_ce(lg_u, y_u, w_u)
                         else:
@@ -508,8 +511,8 @@ def main():
                     kidx = aug_st["keep_idx"]
                     y_u = torch.from_numpy(lblu_v[kidx]).long().to(device)
                     w_u = torch.from_numpy(wu_v[kidx]).float().to(device)
-                    lg_u = model(to_batch(aug_st, device))
                     if ((y_u >= 0) & (w_u > 0)).any():
+                        lg_u = model(to_batch(aug_st, device))
                         if args.method == "oracle" or args.u_loss_mode == "balanced":
                             loss_u = weighted_balanced_ce(lg_u, y_u, w_u, num_novel)
                         else:
@@ -518,9 +521,10 @@ def main():
                         if lw > 0 and ((y_u > 0) & (w_u > 0)).any():
                             loss_u = loss_u + lw * lovasz_fn(lg_u, y_u)
 
-            step_loss = (loss_s + eff_u_scale * loss_u) / float(args.grad_accum)
-            step_loss.backward()
-            tot_loss_val += float(step_loss.item())
+                if loss_u is not None:
+                    ((eff_u_scale * loss_u) / float(args.grad_accum)).backward()
+                    tot_loss_val += float(eff_u_scale * loss_u.item()) / float(args.grad_accum)
+                    del lg_u, loss_u
 
         if not grad_checked:
             enc_gn = sum(float(p.grad.abs().sum().item()) for p in enc_params if p.grad is not None)
