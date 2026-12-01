@@ -14,6 +14,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 _BASE = os.environ.get("WS_BASE_DIR", "/data01/jh")
 sys.path.insert(0, os.path.join(_BASE, "code/3D_OCSB_v2"))
@@ -78,14 +79,13 @@ def preload_fold_adapt_cache(cache_dir: str, scene_ids: list, novel_ids: list, w
     return out
 
 
-def build_support_from_mem(mem: dict, split_obj: dict):
+def build_support_from_mem(mem: dict, split_obj: dict, device: torch.device):
     by_scene = {}
     for item in split_obj["support"]:
         by_scene.setdefault(item["scene_id"], []).append(item)
     xs, ys = [], []
     for sc, items in by_scene.items():
         rec = mem[sc]
-        v_feat = _norm_f32(rec["v_dec0"])
         inv = rec["inv"]
         raw_seg = rec["raw_seg"]
         raw_inst = rec["raw_inst"]
@@ -98,7 +98,7 @@ def build_support_from_mem(mem: dict, split_obj: dict):
             m = ((raw_seg == cid) & (raw_inst == iid)) if iid >= 0 else (raw_seg == cid)
             sup_full[m] = n_idx
 
-        v_lbl = np.full(v_feat.shape[0], -1, dtype=np.int32)
+        v_lbl = np.full(rec["n_vox"], -1, dtype=np.int32)
         bg_m = sup_full == 0
         v_lbl[inv[bg_m]] = 0
         nv_m = sup_full > 0
@@ -109,18 +109,21 @@ def build_support_from_mem(mem: dict, split_obj: dict):
         if idx_bg.size > 4000:
             idx_bg = np.random.default_rng(42).choice(idx_bg, 4000, replace=False)
         keep = np.concatenate([idx_nv, idx_bg])
-        xs.append(v_feat[keep])
+        sub_t = torch.from_numpy(rec["v_dec0"][keep]).to(device=device, dtype=torch.float32)
+        sub_n = F.normalize(sub_t, dim=-1).cpu().numpy()
+        xs.append(sub_n)
         ys.append(v_lbl[keep])
     return np.concatenate(xs, axis=0), np.concatenate(ys, axis=0)
 
 
+@torch.no_grad()
 def mine_gfsvl_3d_mem(s_x, s_y, mem: dict, u_items: list, num_novel: int, device, ps_q: float = 0.15, ai_cos: float = 0.55):
     nv_protos = np.zeros((num_novel, s_x.shape[1]), dtype=np.float32)
     for c in range(1, num_novel + 1):
         m = s_y == c
         if m.any():
             p = s_x[m].mean(axis=0)
-            nv_protos[c - 1] = p / max(np.linalg.norm(p), 1e-6)
+            nv_protos[c - 1] = p / max(float(np.sqrt((p * p).sum())), 1e-6)
     bg_pts = s_x[s_y == 0]
     if bg_pts.shape[0] > 4000:
         bg_pts = bg_pts[np.random.default_rng(0).choice(bg_pts.shape[0], 4000, replace=False)]
@@ -129,62 +132,59 @@ def mine_gfsvl_3d_mem(s_x, s_y, mem: dict, u_items: list, num_novel: int, device
     P_nv = torch.from_numpy(nv_protos).to(device)
     P_bg = torch.from_numpy(bg_protos).to(device)
 
-    refined_sum = np.zeros_like(nv_protos)
-    refined_cnt = np.zeros(num_novel, dtype=np.int64)
+    refined_sum = torch.zeros_like(P_nv)
+    refined_cnt = torch.zeros(num_novel, dtype=torch.long, device=device)
     for it in u_items:
         sc = it["scene_id"]
-        vf = _norm_f32(mem[sc]["v_dec0"])
-        V = torch.from_numpy(vf).to(device)
-        s_nv = (V @ P_nv.T).cpu().numpy()
-        s_bg = (V @ P_bg.T).max(dim=1).values.cpu().numpy()
-        best_c = s_nv.argmax(axis=1)
-        best_v = s_nv.max(axis=1)
+        V = F.normalize(torch.from_numpy(mem[sc]["v_dec0"]).to(device=device, dtype=torch.float32), dim=-1)
+        s_nv = V @ P_nv.T
+        s_bg = (V @ P_bg.T).max(dim=1).values
+        best_v, best_c = s_nv.max(dim=1)
         ps_mask = ((best_v - s_bg) > 0.05) & (best_v > 0.55)
         for c in range(num_novel):
             mc = ps_mask & (best_c == c)
             if mc.any():
-                thr = np.quantile(best_v[mc], max(0.0, 1.0 - ps_q))
+                vals = best_v[mc]
+                k_top = max(1, int(np.ceil(vals.numel() * ps_q)))
+                thr = torch.topk(vals, k_top).values[-1]
                 m_top = mc & (best_v >= thr)
-                refined_sum[c] += vf[m_top].sum(axis=0)
-                refined_cnt[c] += int(m_top.sum())
+                refined_sum[c] += V[m_top].sum(dim=0)
+                refined_cnt[c] += int(m_top.sum().item())
 
-    ref_protos = nv_protos.copy()
+    P_ref = P_nv.clone()
     for c in range(num_novel):
         if refined_cnt[c] > 0:
-            u_p = refined_sum[c] / refined_cnt[c]
-            u_p = u_p / max(np.linalg.norm(u_p), 1e-6)
-            blend = 0.5 * nv_protos[c] + 0.5 * u_p
-            ref_protos[c] = blend / max(np.linalg.norm(blend), 1e-6)
-    P_ref = torch.from_numpy(ref_protos).to(device)
+            u_p = F.normalize(refined_sum[c] / refined_cnt[c].float(), dim=-1)
+            P_ref[c] = F.normalize(0.5 * P_nv[c] + 0.5 * u_p, dim=-1)
 
     preds = {}
     for it in u_items:
         sc = it["scene_id"]
-        vf = _norm_f32(mem[sc]["v_dec0"])
-        V = torch.from_numpy(vf).to(device)
-        s_nv1 = (V @ P_nv.T).cpu().numpy()
-        s_bg = (V @ P_bg.T).max(dim=1).values.cpu().numpy()
-        best_c1 = s_nv1.argmax(axis=1) + 1
-        best_v1 = s_nv1.max(axis=1)
+        V = F.normalize(torch.from_numpy(mem[sc]["v_dec0"]).to(device=device, dtype=torch.float32), dim=-1)
+        s_nv1 = V @ P_nv.T
+        s_bg = (V @ P_bg.T).max(dim=1).values
+        best_v1, best_c1 = s_nv1.max(dim=1)
+        best_c1 = best_c1 + 1
         ps_mask = ((best_v1 - s_bg) > 0.05) & (best_v1 > 0.55)
 
-        s_nv2 = (V @ P_ref.T).cpu().numpy()
-        best_c2 = s_nv2.argmax(axis=1) + 1
-        best_v2 = s_nv2.max(axis=1)
+        s_nv2 = V @ P_ref.T
+        best_v2, best_c2 = s_nv2.max(dim=1)
+        best_c2 = best_c2 + 1
         margin2 = best_v2 - s_bg
 
         m_ai = (~ps_mask) & (margin2 > 0.02) & (best_v2 >= ai_cos)
         m_nv = ps_mask | m_ai
         m_bg = (~m_nv) & (s_bg >= 0.72) & (margin2 < -0.15)
-        out_p = np.full(vf.shape[0], -1, dtype=np.int8)
-        out_w = np.zeros(vf.shape[0], dtype=np.float32)
-        out_p[m_ai] = best_c2[m_ai].astype(np.int8)
+
+        out_p = torch.full((V.shape[0],), -1, dtype=torch.int8, device=device)
+        out_w = torch.zeros(V.shape[0], dtype=torch.float32, device=device)
+        out_p[m_ai] = best_c2[m_ai].to(torch.int8)
         out_w[m_ai] = 0.6
-        out_p[ps_mask] = best_c1[ps_mask].astype(np.int8)
+        out_p[ps_mask] = best_c1[ps_mask].to(torch.int8)
         out_w[ps_mask] = 1.0
         out_p[m_bg] = 0
         out_w[m_bg] = 0.8
-        preds[sc] = (out_p, out_w)
+        preds[sc] = (out_p.cpu().numpy(), out_w.cpu().numpy())
     return preds
 
 
@@ -225,7 +225,7 @@ def main():
             t_sp = time.time()
             sp_obj = cfg["splits"][sp_id]
             u_scenes = sp_obj["unlabeled_all_scans"]
-            s_x, s_y = build_support_from_mem(mem, sp_obj)
+            s_x, s_y = build_support_from_mem(mem, sp_obj, device)
             u_items = [
                 dict(
                     scene_id=sc,
