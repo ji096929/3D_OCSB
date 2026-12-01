@@ -51,6 +51,12 @@ def build_jobs(args):
                     log_path = os.path.join(args.out_root, tag, f"sp{sp_id}_{m}.log")
                     if os.path.isfile(out_json) or (out_json in active_ps):
                         continue
+                    if m == "oracle":
+                        m_steps = args.oracle_steps
+                        m_lr_enc, m_lr_dec, m_lr_head = args.oracle_lr_enc, args.oracle_lr_dec, args.oracle_lr_head
+                    else:
+                        m_steps = args.steps
+                        m_lr_enc, m_lr_dec, m_lr_head = args.lr_enc, args.lr_dec, args.lr_head
                     cmd = [
                         PY, TR,
                         "--split-json", split_json,
@@ -58,13 +64,17 @@ def build_jobs(args):
                         "--cache-dir", cache_dir,
                         "--method", m,
                         "--split-id", str(sp_id),
-                        "--steps", str(args.steps),
+                        "--steps", str(m_steps),
                         "--grad-accum", str(args.grad_accum),
-                        "--lr-enc", str(args.lr_enc),
-                        "--lr-dec", str(args.lr_dec),
-                        "--lr-head", str(args.lr_head),
+                        "--lr-enc", str(m_lr_enc),
+                        "--lr-dec", str(m_lr_dec),
+                        "--lr-head", str(m_lr_head),
                         "--u-weight", str(args.u_weight),
                         "--lovasz-w", str(args.lovasz_w),
+                        "--pseudo-lovasz-w", str(args.pseudo_lovasz_w),
+                        "--tau", str(args.tau),
+                        "--burnin-steps", str(args.burnin_steps),
+                        "--rampup-steps", str(args.rampup_steps),
                         "--out-json", out_json,
                     ]
                     if m in OFFLINE_METHODS:
@@ -92,14 +102,22 @@ def main():
     ap.add_argument("--shots", type=int, nargs="+", default=[1, 5])
     ap.add_argument("--splits", type=int, nargs="+", default=[0, 1, 2])
     ap.add_argument("--methods", nargs="+", default=METHODS)
-    ap.add_argument("--steps", type=int, default=1200)
+    ap.add_argument("--steps", type=int, default=1000)
     ap.add_argument("--grad-accum", type=int, default=2)
-    ap.add_argument("--lr-enc", type=float, default=3e-4)
-    ap.add_argument("--lr-dec", type=float, default=1e-3)
-    ap.add_argument("--lr-head", type=float, default=5e-3)
-    ap.add_argument("--u-weight", type=float, default=0.7)
+    ap.add_argument("--lr-enc", type=float, default=1e-4)
+    ap.add_argument("--lr-dec", type=float, default=3e-4)
+    ap.add_argument("--lr-head", type=float, default=3e-3)
+    ap.add_argument("--u-weight", type=float, default=0.5)
     ap.add_argument("--lovasz-w", type=float, default=0.5)
-    ap.add_argument("--out-root", default="/data01/jh/exp/ws_ss_fs3d_s1/matrix_v1")
+    ap.add_argument("--pseudo-lovasz-w", type=float, default=0.0)
+    ap.add_argument("--tau", type=float, default=0.95)
+    ap.add_argument("--burnin-steps", type=int, default=200)
+    ap.add_argument("--rampup-steps", type=int, default=200)
+    ap.add_argument("--oracle-steps", type=int, default=2000)
+    ap.add_argument("--oracle-lr-enc", type=float, default=3e-4)
+    ap.add_argument("--oracle-lr-dec", type=float, default=1e-3)
+    ap.add_argument("--oracle-lr-head", type=float, default=5e-3)
+    ap.add_argument("--out-root", default="/data01/jh/exp/ws_ss_fs3d_s1/matrix_v2")
     args = ap.parse_args()
 
     os.makedirs(args.out_root, exist_ok=True)
