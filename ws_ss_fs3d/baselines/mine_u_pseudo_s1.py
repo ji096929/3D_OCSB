@@ -531,6 +531,7 @@ def main():
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--layer", default="dec0")
     ap.add_argument("--splits", type=int, nargs="+", default=[0, 1, 2, 3, 4])
+    ap.add_argument("--only-baselines", action="store_true", help="Only mine attmpti_3d, gfsvl_3d, scope_adapted (skips point_conf & dual_bridge for 4x speedup)")
     args = ap.parse_args()
 
     cfg = json.load(open(args.split_json, "r", encoding="utf-8"))
@@ -561,19 +562,21 @@ def main():
 
         banks = {}
         t_m = time.time()
-        banks["point_conf"] = mine_point_conf(head_s, args.cache_dir, u_items, args.layer, device)
-        print(f"    point_conf {time.time()-t_m:.1f}s", flush=True); t_m = time.time()
+        if not args.only_baselines:
+            banks["point_conf"] = mine_point_conf(head_s, args.cache_dir, u_items, args.layer, device)
+            print(f"    point_conf {time.time()-t_m:.1f}s", flush=True); t_m = time.time()
         banks["attmpti_3d"] = mine_attmpti_3d(s_x, s_y, u_items, num_novel, device)
         print(f"    attmpti_3d {time.time()-t_m:.1f}s", flush=True); t_m = time.time()
         banks["gfsvl_3d"] = mine_gfsvl_3d(s_x, s_y, args.cache_dir, u_items, num_novel, args.layer, device)
         print(f"    gfsvl_3d {time.time()-t_m:.1f}s", flush=True); t_m = time.time()
         banks["scope_adapted"] = mine_scope_adapted(head_s, s_protos, u_items, num_novel, device)
         print(f"    scope_adapted {time.time()-t_m:.1f}s", flush=True); t_m = time.time()
-        p_feat, p_spat, p_dual = mine_dual_bridge(head_s, s_protos, u_items, num_novel, device)
-        print(f"    dual_bridge {time.time()-t_m:.1f}s", flush=True)
-        banks["feat_bridge"] = p_feat
-        banks["spat_bridge"] = p_spat
-        banks["dual_bridge"] = p_dual
+        if not args.only_baselines:
+            p_feat, p_spat, p_dual = mine_dual_bridge(head_s, s_protos, u_items, num_novel, device)
+            print(f"    dual_bridge {time.time()-t_m:.1f}s", flush=True)
+            banks["feat_bridge"] = p_feat
+            banks["spat_bridge"] = p_spat
+            banks["dual_bridge"] = p_dual
 
         sp_audit = {}
         for mname, preds in banks.items():
