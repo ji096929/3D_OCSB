@@ -12,11 +12,12 @@ import argparse
 import subprocess
 from collections import deque
 
-PY = "/data01/jh/conda_envs/gfs_vl/bin/python"
-TR = "/data01/jh/code/3D_OCSB_v2/ws_ss_fs3d/baselines/train_full_ptv3_s1.py"
-SPLIT_DIR = "/data01/jh/code/3D_OCSB_v2/ws_ss_fs3d/splits_s1"
-CACHE_ROOT = "/data01/jh/data/ws_ss_cache_s1"
-CKPT_ROOT = "/data01/jh/exp/ws_ss_fs3d_s1"
+_BASE = os.environ.get("WS_BASE_DIR", "/data01/jh")
+PY = os.environ.get("WS_PYTHON", sys.executable)
+TR = os.path.join(_BASE, "code/3D_OCSB_v2/ws_ss_fs3d/baselines/train_full_ptv3_s1.py")
+SPLIT_DIR = os.path.join(_BASE, "code/3D_OCSB_v2/ws_ss_fs3d/splits_s1")
+CACHE_ROOT = os.path.join(_BASE, "data/ws_ss_cache_s1")
+CKPT_ROOT = os.path.join(_BASE, "exp/ws_ss_fs3d_s1")
 
 METHODS = [
     "s_only",
@@ -104,7 +105,7 @@ def main():
     ap.add_argument("--methods", nargs="+", default=METHODS)
     ap.add_argument("--layer", default="dec0", choices=["dec0", "dec2", "dec0_dec2"])
     ap.add_argument("--u-loss-mode", default="pointwise", choices=["pointwise", "balanced"])
-    ap.add_argument("--pseudo-root", default="/data01/jh/data/ws_ss_pseudo_s1_dec0")
+    ap.add_argument("--pseudo-root", default=os.path.join(_BASE, "data/ws_ss_pseudo_s1_dec0"))
     ap.add_argument("--steps", type=int, default=1000)
     ap.add_argument("--grad-accum", type=int, default=2)
     ap.add_argument("--lr-enc", type=float, default=1e-4)
@@ -120,7 +121,7 @@ def main():
     ap.add_argument("--oracle-lr-enc", type=float, default=3e-4)
     ap.add_argument("--oracle-lr-dec", type=float, default=1e-3)
     ap.add_argument("--oracle-lr-head", type=float, default=5e-3)
-    ap.add_argument("--out-root", default="/data01/jh/exp/ws_ss_fs3d_s1/baselines_dec0_v1")
+    ap.add_argument("--out-root", default=os.path.join(_BASE, "exp/ws_ss_fs3d_s1/baselines_dec0_v1"))
     args = ap.parse_args()
 
     os.makedirs(args.out_root, exist_ok=True)

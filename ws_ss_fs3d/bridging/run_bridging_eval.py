@@ -23,17 +23,18 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-sys.path.insert(0, "/data01/jh/code/3D_OCSB_v2")
+_BASE = os.environ.get("WS_BASE_DIR", "/data01/jh")
+sys.path.insert(0, os.path.join(_BASE, "code/3D_OCSB_v2"))
 from ws_ss_fs3d.core.eval import FullResCumulEvaluator, map_raw_to_novel_labels, aggregate_splits
 
 
 def load_raw_labels(dataset: str, split_dir: str, scene_id: str):
     if dataset == "scannet20":
-        p = f"/data01/jh/data/scannet200_gfs/{split_dir}/{scene_id}"
+        p = os.path.join(_BASE, "data/scannet200_gfs", split_dir, scene_id)
         seg = np.load(os.path.join(p, "segment20.npy")).reshape(-1)
         inst = np.load(os.path.join(p, "instance.npy")).reshape(-1)
     else:
-        p = f"/data01/jh/data/ScanNetpp/{split_dir}/{scene_id}"
+        p = os.path.join(_BASE, "data/ScanNetpp", split_dir, scene_id)
         seg = np.load(os.path.join(p, "segment.npy"))
         if seg.ndim == 2:
             seg = seg[:, 0]

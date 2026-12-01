@@ -16,7 +16,7 @@ import numpy as np
 import torch
 from scipy.sparse import csr_matrix, diags
 
-sys.path.insert(0, "/data01/jh/code/3D_OCSB_v2")
+sys.path.insert(0, os.path.join(os.environ.get("WS_BASE_DIR", "/data01/jh"), "code/3D_OCSB_v2"))
 from ws_ss_fs3d.core.eval import aggregate_splits
 from ws_ss_fs3d.bridging.run_bridging_eval import (
     load_support_voxels,

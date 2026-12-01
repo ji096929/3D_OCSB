@@ -31,9 +31,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-sys.path.insert(0, "/data01/jh/code/3D_OCSB_v2")
-sys.path.insert(0, "/data01/jh/code/GFS-VL")
-sys.path.insert(0, "/data01/jh/code/GFS-VL/pointcept/models/PLA")
+_BASE = os.environ.get("WS_BASE_DIR", "/data01/jh")
+sys.path.insert(0, os.path.join(_BASE, "code/3D_OCSB_v2"))
+sys.path.insert(0, os.path.join(_BASE, "code/GFS-VL"))
+sys.path.insert(0, os.path.join(_BASE, "code/GFS-VL/pointcept/models/PLA"))
 
 from pointcept.datasets.transform import GridSample, CenterShift, NormalizeColor
 from pointcept.models.losses.lovasz import LovaszLoss
@@ -118,7 +119,7 @@ class FullBackbonePTv3(nn.Module):
 
 
 def load_raw_scene(split_dir: str, scene_id: str):
-    base = f"/data01/jh/data/scannet200_gfs/{split_dir}/{scene_id}"
+    base = os.path.join(_BASE, "data/scannet200_gfs", split_dir, scene_id)
     coord = np.load(os.path.join(base, "coord.npy")).astype(np.float32)
     color = np.load(os.path.join(base, "color.npy")).astype(np.float32)
     normal = np.load(os.path.join(base, "normal.npy")).astype(np.float32)

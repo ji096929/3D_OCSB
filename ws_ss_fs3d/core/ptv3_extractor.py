@@ -18,9 +18,10 @@ import time
 import numpy as np
 import torch
 
-sys.path.insert(0, "/data01/jh/code/3D_OCSB_v2")
-sys.path.insert(0, "/data01/jh/code/GFS-VL")
-sys.path.insert(0, "/data01/jh/code/GFS-VL/pointcept/models/PLA")
+_BASE = os.environ.get("WS_BASE_DIR", "/data01/jh")
+sys.path.insert(0, os.path.join(_BASE, "code/3D_OCSB_v2"))
+sys.path.insert(0, os.path.join(_BASE, "code/GFS-VL"))
+sys.path.insert(0, os.path.join(_BASE, "code/GFS-VL/pointcept/models/PLA"))
 
 from pointcept.models import build_model
 from pointcept.datasets.transform import GridSample, CenterShift, NormalizeColor

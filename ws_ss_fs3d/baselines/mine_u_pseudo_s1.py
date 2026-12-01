@@ -22,7 +22,8 @@ import torch
 from scipy.sparse import csr_matrix, diags
 from scipy.sparse.csgraph import connected_components
 
-sys.path.insert(0, "/data01/jh/code/3D_OCSB_v2")
+_BASE = os.environ.get("WS_BASE_DIR", "/data01/jh")
+sys.path.insert(0, os.path.join(_BASE, "code/3D_OCSB_v2"))
 from ws_ss_fs3d.core.eval import map_raw_to_novel_labels
 from ws_ss_fs3d.bridging.run_bridging_eval import (
     load_raw_labels,
@@ -529,7 +530,7 @@ def main():
     cfg = json.load(open(args.split_json, "r", encoding="utf-8"))
     novel_ids = cfg["novel_ids"]
     num_novel = len(novel_ids)
-    device = torch.device("cuda:0")
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
     audit_all = {}
     t0 = time.time()
