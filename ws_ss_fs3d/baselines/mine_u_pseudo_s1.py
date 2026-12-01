@@ -154,9 +154,7 @@ def mine_attmpti_3d(s_x, s_y, u_items: list, num_novel: int, device, n_sub_fg: i
 
     Y_p = torch.zeros((n_p, num_classes), dtype=torch.float32, device=device)
     for i in range(n_p):
-        Y_p[i, p_lbl[i]] = 1.0
-    col_sum = Y_p.sum(dim=0, keepdim=True).clamp_min(1.0)
-    Y_p = Y_p / col_sum
+        Y_p[i, p_lbl[i]] = 1.0  # Original attMPTI one-hot prototype initialization (16 bg vs 5 per novel)
 
     preds = {}
     for it in u_items:
@@ -193,7 +191,7 @@ def mine_attmpti_3d(s_x, s_y, u_items: list, num_novel: int, device, n_sub_fg: i
         vc = rc_np[v_sp]
         out_p = np.full(it["n_vox"], -1, dtype=np.int8)
         out_w = np.zeros(it["n_vox"], dtype=np.float32)
-        m_nv = (vp > 0) & (vc >= 0.45)
+        m_nv = (vp > 0) & (vc >= 0.65)
         m_bg = (vp == 0) & (vc >= 0.60)
         out_p[m_nv] = vp[m_nv].astype(np.int8)
         out_w[m_nv] = vc[m_nv]
