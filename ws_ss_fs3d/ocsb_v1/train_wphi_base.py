@@ -234,8 +234,8 @@ def main():
             sc = scenes[sc_i]
             h_t = torch.from_numpy(sc["h_vox"].astype(np.float32)).to(device)
             with torch.no_grad():
-                zf = F.normalize(h_t, dim=-1)
-            zp = proj(h_t)
+                zf = project_voxels(h_t, None)
+            zp = project_voxels(h_t, proj)
             y_s = make_support_1shot_labels(sc, b_idx, ep_c, fg_bases, rng)
             z_sup_f.append(zf)
             z_sup_p.append(zp)
@@ -258,9 +258,9 @@ def main():
             h_t = torch.from_numpy(sc["h_vox"].astype(np.float32)).to(device)
             v_sp_t = torch.from_numpy(sc["v_sp"].astype(np.int64)).to(device)
             with torch.no_grad():
-                zf = F.normalize(h_t, dim=-1)
+                zf = project_voxels(h_t, None)
                 zsf, val_sp, _ = pool_superpoints_eq1(zf, v_sp_t, sc["n_sp"])
-            zp = proj(h_t)
+            zp = project_voxels(h_t, proj)
             zsp, _, _ = pool_superpoints_eq1(zp, v_sp_t, sc["n_sp"])
             z_sp_f_list.append(zsf)
             z_sp_p_list.append(zsp)
@@ -338,7 +338,7 @@ def main():
             if h_q.shape[0] > 16384:
                 sel_q = torch.randperm(h_q.shape[0], device=device)[:16384]
                 h_q, y_q = h_q[sel_q], y_q[sel_q]
-            z_q = proj(h_q)
+            z_q = project_voxels(h_q, proj)
             lg_q = score_query_points_eq15(z_q, p_s, mem, tau=args.tau)
             q_ce_list.append(F.cross_entropy(lg_q, y_q))
         L_seg = torch.stack(q_ce_list).mean() if q_ce_list else (z_sp_p.sum() * 0.0)

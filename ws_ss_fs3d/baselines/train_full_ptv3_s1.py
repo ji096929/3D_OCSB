@@ -351,7 +351,7 @@ def main():
 
     # Load offline pseudo-label archive into memory (~80 MB) if applicable
     pseudo_npz = None
-    if args.method in ("point_conf", "attmpti_3d", "gfsvl_3d", "scope_adapted", "dual_bridge", "spat_bridge"):
+    if args.method in ("point_conf", "attmpti_3d", "gfsvl_3d", "scope_adapted", "dual_bridge", "spat_bridge", "ocsb_v1"):
         assert args.pseudo_npz and os.path.isfile(args.pseudo_npz), f"Missing --pseudo-npz {args.pseudo_npz}"
         pseudo_npz = np.load(args.pseudo_npz)
 

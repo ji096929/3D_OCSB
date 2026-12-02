@@ -36,26 +36,34 @@ class ResidualProjection(nn.Module):
 
 
 def extract_raw_voxel_feat(npz, layer: str) -> np.ndarray:
-    """Returns raw voxel-level features BEFORE Eq (1) projection."""
+    """Returns raw voxel-level features BEFORE Eq (1) projection (NO slow CPU np.linalg.norm!)."""
     if layer == "dec0":
-        return npz["voxel_dec0"].astype(np.float32)
+        return npz["voxel_dec0"].astype(np.float16)
     elif layer == "dec2":
-        return npz["voxel_dec2"].astype(np.float32)
+        return npz["voxel_dec2"].astype(np.float16)
     elif layer == "dec0_dec2":
-        f0 = npz["voxel_dec0"].astype(np.float32)
-        f2 = npz["voxel_dec2"].astype(np.float32)
-        f0 = f0 / np.maximum(np.linalg.norm(f0, axis=1, keepdims=True), 1e-6)
-        f2 = f2 / np.maximum(np.linalg.norm(f2, axis=1, keepdims=True), 1e-6)
+        f0 = npz["voxel_dec0"].astype(np.float16)
+        f2 = npz["voxel_dec2"].astype(np.float16)
         return np.concatenate([f0, f2], axis=1)
     else:
         raise ValueError(f"Unsupported layer: {layer}")
 
 
+def normalize_input_gpu(h_vox: torch.Tensor) -> torch.Tensor:
+    """Fast GPU normalization for dec0_dec2 (64+128) or single-layer features."""
+    if h_vox.shape[1] == 192:
+        f0 = F.normalize(h_vox[:, :64], dim=-1)
+        f2 = F.normalize(h_vox[:, 64:], dim=-1)
+        return torch.cat([f0, f2], dim=-1)
+    return h_vox
+
+
 def project_voxels(h_vox: torch.Tensor, proj: nn.Module = None) -> torch.Tensor:
-    """Eq (1) per-voxel projection + L2-Norm."""
+    """Eq (1) per-voxel projection + L2-Norm (with GPU-side layer normalization for dec0_dec2)."""
+    h_in = normalize_input_gpu(h_vox)
     if proj is None:
-        return F.normalize(h_vox, dim=-1)
-    return proj(h_vox)
+        return F.normalize(h_in, dim=-1)
+    return proj(h_in)
 
 
 def pool_superpoints_eq1(

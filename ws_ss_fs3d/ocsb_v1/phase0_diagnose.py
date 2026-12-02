@@ -170,24 +170,32 @@ def pool_all_u_superpoints(u_list: list, proj, device: torch.device):
     )
 
 
-def eval_option_b_val(val_scenes: list, cache_dir: str, novel_ids: list, novel_names: list,
-                      layer: str, proj, p_s: torch.Tensor, memory: dict, tau: float, device: torch.device):
-    """Exact Eq (15) full-resolution evaluation on 312 official ScanNet val scans (plus direct Eq 5 anchor)."""
+def preload_val_for_ocsb(val_scenes: list, cache_dir: str, novel_ids: list, layer: str, workers: int = 4):
+    def _one(sc):
+        npz = np.load(os.path.join(cache_dir, "val", f"{sc}.npz"))
+        h_vox = extract_raw_voxel_feat(npz, layer).astype(np.float16)
+        inv = npz["inverse_idx"].astype(np.int32)
+        raw_seg, _ = load_raw_labels("scannet20", "val", sc)
+        gt_full = map_raw_to_novel_labels(raw_seg, novel_ids).astype(np.int16)
+        return dict(scene_id=sc, h_vox=h_vox, inv=inv, gt_full=gt_full)
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        return list(ex.map(_one, val_scenes))
+
+
+def eval_option_b_val(val_cache: list, novel_names: list, proj, p_s: torch.Tensor,
+                      memory: dict, tau: float, device: torch.device):
+    """Exact Eq (15) full-resolution evaluation on preloaded 312 official ScanNet val scans."""
     ev_direct = FullResCumulEvaluator(novel_names)
     ev_ocsb = FullResCumulEvaluator(novel_names)
     with torch.no_grad():
-        for sc in val_scenes:
-            npz = np.load(os.path.join(cache_dir, "val", f"{sc}.npz"))
-            h_vox = extract_raw_voxel_feat(npz, layer)
-            inv = npz["inverse_idx"]
-            z_q = project_voxels(torch.from_numpy(h_vox).to(device), proj)
+        for it in val_cache:
+            z_q = project_voxels(torch.from_numpy(it["h_vox"].astype(np.float32)).to(device), proj)
             lg_direct = (z_q @ p_s.T) / tau
             lg_ocsb = score_query_points_eq15(z_q, p_s, memory, tau=tau)
             pd_vox = lg_direct.argmax(dim=-1).cpu().numpy()
             po_vox = lg_ocsb.argmax(dim=-1).cpu().numpy()
-
-            raw_seg, _ = load_raw_labels("scannet20", "val", sc)
-            gt_full = map_raw_to_novel_labels(raw_seg, novel_ids)
+            inv = it["inv"]
+            gt_full = it["gt_full"]
             ev_direct.update(pd_vox[inv], gt_full)
             ev_ocsb.update(po_vox[inv], gt_full)
     return ev_direct.summary(), ev_ocsb.summary()
@@ -358,7 +366,7 @@ def main():
     z_sup_frozen, z_sup_proj, y_sup_t, r_sup_t, vsp_sup_t, nsp_sup = [], [], [], [], [], []
     with torch.no_grad():
         for sc in sup_raw:
-            h_t = torch.from_numpy(sc["h_vox"]).to(device)
+            h_t = torch.from_numpy(sc["h_vox"].astype(np.float32)).to(device)
             zf = project_voxels(h_t, None)
             zp = project_voxels(h_t, proj) if proj is not None else zf
             z_sup_frozen.append(zf)
@@ -387,6 +395,13 @@ def main():
         q_R_head_np = predict_probs(head_s, z_sp_frozen.cpu().numpy(), device)
         q_R_head = torch.from_numpy(q_R_head_np).to(device)
 
+    # Preload val scenes once if --eval-val
+    val_cache = None
+    if args.eval_val:
+        tv = time.time()
+        val_cache = preload_val_for_ocsb(val_scenes, args.cache_dir, novel_ids, args.layer, workers=args.workers)
+        print(f"[LOADED_VAL] {len(val_cache)} val scenes in {time.time() - tv:.1f}s", flush=True)
+
     records = []
     with torch.no_grad():
         for p0_mode in args.p0_modes:
@@ -411,7 +426,7 @@ def main():
                 if args.eval_val:
                     mem = build_class_memory_eq14(z_sp, bridges, res["w_B"], res["w_C"], num_novel, top_m=64)
                     ev_dir, ev_oc = eval_option_b_val(
-                        val_scenes, args.cache_dir, novel_ids, novel_names, args.layer, proj, p_s, mem, tau, device
+                        val_cache, novel_names, proj, p_s, mem, tau, device
                     )
                     val_res = dict(direct_mIoU=round(ev_dir["mIoU"], 2), ocsb_eq15_mIoU=round(ev_oc["mIoU"], 2))
 
