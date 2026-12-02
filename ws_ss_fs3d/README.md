@@ -12,9 +12,10 @@
 | [SCANNET20_DEC0_5SPLIT_BASELINES.md](docs/SCANNET20_DEC0_5SPLIT_BASELINES.md) | ScanNet-20 全部 **140 组标准 `dec0` 基线主表**（2 折 × 5 组划分 × 7 行，含均值 ± 标准差） | 对齐主表对比口径时必读 |
 | [SPLIT_BALANCE_AUDIT.md](docs/SPLIT_BALANCE_AUDIT.md) | `40% : 60%` 四集合场景互斥切分及 ScanNet-20 / S3DIS 逐类均衡性核查 | 核查数据划分与协议细节时读 |
 | [FAITHFUL_3D_OCSB_V1_PLAN.md](docs/FAITHFUL_3D_OCSB_V1_PLAN.md) | `3D-OCSB` 第一版（式 1–19）精确实现说明与独立审查修订项 | 核对 `ocsb_v1` 公式与代码细节时读 |
-| [FAITHFUL_3D_OCSB_V1_RESULTS.md](docs/FAITHFUL_3D_OCSB_V1_RESULTS.md) | `3D-OCSB` 第一版在 ScanNet-20 `dec0` 全部 4 设定的实测对照与瓶颈定位 | 了解第一版基线锚点与逐类短板时必读 |
+| [FAITHFUL_3D_OCSB_V1_RESULTS.md](docs/FAITHFUL_3D_OCSB_V1_RESULTS.md) | `3D-OCSB` 第一版在 ScanNet-20 `dec0` 与跨层 `dec0_dec2` 全部 4 设定的实测对照与排查结论 | 了解第一版基线锚点、跨层结果与短板时必读 |
 | [LITERATURE_SURVEY_2024_2026.md](docs/LITERATURE_SURVEY_2024_2026.md) | **2023–2026 顶会文献与导师本地文献系统综述**（13 篇核心论文公式、优缺点及本地 PDF 路径） | 设计方法、写 Related Work 或避免重复调研时必读 |
-| [OCSB_V2_INNOVATION_ROADMAP.md](docs/OCSB_V2_INNOVATION_ROADMAP.md) | **LME 稀释数学成因 + 三大核心创新（5 原子模块 M1–M5）按成功概率排序的逐项消融路线图** | 开展 `3D-OCSB v2` 零训练探针与微调实验时必读 |
+| [OCSB_V2_INNOVATION_ROADMAP.md](docs/OCSB_V2_INNOVATION_ROADMAP.md) | **LME 稀释数学成因 + 精简定稿版 4 部件改进方案与按成功把握排序的验证路线图** | 开展 `3D-OCSB v2` 模块设计与实验时必读 |
+| [OCSB_V2_ZERO_TRAIN_ABLATION.md](docs/OCSB_V2_ZERO_TRAIN_ABLATION.md) | **`3D-OCSB v2` 第一轮 4 路零训练逐项消融实测表（`dec0` & `dec0_dec2`）与尺度校准结论** | 开展第二轮尺度校准与微调前必读 |
 
 ---
 
@@ -42,6 +43,7 @@ ws_ss_fs3d/
 ├── stage1/          # 第一阶段 40% D_base 仅基类预训练脚本
 ├── baselines/       # 140 组标准基线挖掘与统一全骨干 PTv3 微调引擎 (train_full_ptv3_s1.py)
 ├── ocsb_v1/         # 3D-OCSB 第一版完整式 (1)-(19) 实现 (ocsb_core.py, train_wphi_base.py, export_ocsb_banks.py)
+├── ocsb_v2/         # 3D-OCSB 第二版零训练逐项消融探针 (ablate_zero_train.py)
 ├── splits_s1/       # 冻结的 40:60 划分 JSON (ScanNet-20 & S3DIS)
 └── docs/            # 全部方案、实测报告、文献综述与 v2 路线图
 ```
@@ -51,14 +53,16 @@ ws_ss_fs3d/
 ## 四、计算节点与共享存储速查
 
 - **主力训练节点 `jh170`（8× RTX 3090 24 GB）**：
-  - Python 环境：`/6TB/jh/conda_envs/gfs_vl/bin/python`（运行前需在 `LD_LIBRARY_PATH` 中补全 `site-packages/nvidia/*/lib`、`gfs_vl/lib` 与 `/nas_data/jh_ws_ss/cudnn9_lib`）；
+  - Python 环境：`/6TB/jh/conda_envs/gfs_vl/bin/python`（运行前需在 `LD_LIBRARY_PATH` 中补全 `site-packages/nvidia/*/lib`、`gfs_vl/lib`、`/nas_data/jh_ws_ss/cudnn9_lib` 与 `/usr/local/cuda*/lib64`）；
   - 环境变量：`WS_BASE_DIR=/6TB/jh/ws_local`（代码目录软链至共享盘，`/6TB` 空间接近满载，大文件一律写入 `/nas_data`）。
 - **跨节点共享盘 `/nas_data/jh_ws_ss/`（68 TB 空闲，`jh` 与 `jh170` 互通）**：
   - 代码同步目录：`/nas_data/jh_ws_ss/code/3D_OCSB_v2/ws_ss_fs3d/`；
-  - 完整 92 GB 特征与超点缓存（`f0` 与 `f1` 各 1,201 个场景）：`/nas_data/jh_ws_ss/data/ws_ss_cache_s1_full/`；
+  - 完整 92 GB 体素级特征与超点缓存（`f0` 与 `f1` 各 1,201 个场景）：`/nas_data/jh_ws_ss/data/ws_ss_cache_s1_full/`；
+  - **2 秒级超点预计算 `.pt` 缓存（固定特征零训练筛选直接复用）**：`/nas_data/jh_ws_ss/exp/ocsb_v2_ablate/prep_f{0,1}_{dec0,dec0_dec2}.pt`（`dec0` 约 `630 MB`，`dec0_dec2` 约 `1.1 GB`）；
   - `3D-OCSB` 导出的伪标签库：`/nas_data/jh_ws_ss/data/ws_ss_pseudo_ocsb_v1/`；
   - 基类元训练权重 $W_\phi$：`/nas_data/jh_ws_ss/exp/ocsb_v1_wphi/{f0,f1}/`；
-  - 第一版训练结果：`dec0` 位于 `/nas_data/jh_ws_ss/exp/ocsb_v1_train/`，`dec0_dec2` 位于 `/nas_data/jh_ws_ss/exp/ocsb_v1_train_d2/`。
+  - 第一版训练结果：`dec0` 位于 `/nas_data/jh_ws_ss/exp/ocsb_v1_train/`，`dec0_dec2` 位于 `/nas_data/jh_ws_ss/exp/ocsb_v1_train_d2/`；
+  - 第二版零训练消融 JSON：`/nas_data/jh_ws_ss/exp/ocsb_v2_ablate/ablate_f{0,1}_{dec0,dec0_dec2}.json`。
 
 ---
 
