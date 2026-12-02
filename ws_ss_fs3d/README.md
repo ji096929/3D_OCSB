@@ -1,6 +1,6 @@
 # 纯 3D 整场景半监督小样本点云语义分割（WS-SS-FS3D / 3D-OCSB）项目导引
 
-> **最后更新**：2026-12-02（Git 分支：`feat/ws-ss-fs3d`）  
+> **最后更新**：2026-12-03（Git 分支：`feat/ws-ss-fs3d`）  
 > **用途**：供研究者与后续接手的 Agent 在 2 分钟内摸清当前实验协议、已完成结果、核心文献沉淀、服务器/共享盘路径及下一步路线图，避免重复查盘、重复跑实验或重读原始 PDF。
 
 ---
@@ -15,7 +15,8 @@
 | [FAITHFUL_3D_OCSB_V1_RESULTS.md](docs/FAITHFUL_3D_OCSB_V1_RESULTS.md) | `3D-OCSB` 第一版在 ScanNet-20 `dec0` 与跨层 `dec0_dec2` 全部 4 设定的实测对照与排查结论 | 了解第一版基线锚点、跨层结果与短板时必读 |
 | [LITERATURE_SURVEY_2024_2026.md](docs/LITERATURE_SURVEY_2024_2026.md) | **2023–2026 顶会文献与导师本地文献系统综述**（13 篇核心论文公式、优缺点及本地 PDF 路径） | 设计方法、写 Related Work 或避免重复调研时必读 |
 | [OCSB_V2_INNOVATION_ROADMAP.md](docs/OCSB_V2_INNOVATION_ROADMAP.md) | **LME 稀释数学成因 + 精简定稿版 4 部件改进方案与按成功把握排序的验证路线图** | 开展 `3D-OCSB v2` 模块设计与实验时必读 |
-| [OCSB_V2_ZERO_TRAIN_ABLATION.md](docs/OCSB_V2_ZERO_TRAIN_ABLATION.md) | **`3D-OCSB v2` 第一轮 4 路零训练逐项消融实测表（`dec0` & `dec0_dec2`）与尺度校准结论** | 开展第二轮尺度校准与微调前必读 |
+| [OCSB_V2_ZERO_TRAIN_ABLATION.md](docs/OCSB_V2_ZERO_TRAIN_ABLATION.md) | **`3D-OCSB v2` 零训练逐项消融实测表（`dec0` & `dec0_dec2`）与尺度校准结论** | 回溯零训练消融与 `.pt` 缓存时读 |
+| [OCSB_V2_STAGE1_RESULTS.md](docs/OCSB_V2_STAGE1_RESULTS.md) | **`3D-OCSB v2` 第一阶段全骨干微调实测报告（`dec0` & `dec0_dec2` 完整对照与消融）** | 查看最新 `v2` 下游实测结果与下一步攻坚目标时必读 |
 
 ---
 
@@ -31,7 +32,9 @@
 4. **第 0 组划分核心实测锚点（`dec0` 默认末层，312 验证场景 mIoU %）**：
    - 仅支持集微调：`F0 1s 12.41 / F0 5s 19.87 / F1 1s 4.14 / F1 5s 16.12`（两折均值 `8.28 / 18.00`）；
    - `SCOPE` 适配版（最强基线）：`F0 1s 17.97 / F0 5s 26.10 / F1 1s 7.93 / F1 5s 20.00`（两折均值 `12.95 / 23.05`）；
-   - `3D-OCSB` 第一版（式 1–19 含 $W_\phi$）：`F0 1s 16.16 / F0 5s 25.03 / F1 1s 7.59 / F1 5s 16.27`（两折均值 `11.88 / 20.65`；Fold-1 5-shot 全部 4 个稀有小类均高于 `SCOPE`，差距主要源于 `wall` 单类 `6.1% vs 36.1%` 欠召回）。
+   - `3D-OCSB` 第一版（式 1–19 含 $W_\phi$）：`F0 1s 16.16 / F0 5s 25.03 / F1 1s 7.59 / F1 5s 16.27`（两折均值 `11.88 / 20.65`）；
+   - `3D-OCSB v2`（无 $W_\phi$ 单轮，`dec0`）：`F0 1s 17.24 / F0 5s 25.23 / F1 1s 7.65 / F1 5s 15.54`（两折均值 `12.45 / 20.39`）；
+   - `3D-OCSB v2`（无 $W_\phi$ 单轮，跨层 `dec0_dec2`）：`F0 1s 20.83 / F0 5s 28.18 / F1 1s 9.76 / F1 5s 17.98`（两折均值 **`15.30 / 23.08`**，均已超过 `dec0 SCOPE`）。
 
 ---
 
@@ -43,7 +46,7 @@ ws_ss_fs3d/
 ├── stage1/          # 第一阶段 40% D_base 仅基类预训练脚本
 ├── baselines/       # 140 组标准基线挖掘与统一全骨干 PTv3 微调引擎 (train_full_ptv3_s1.py)
 ├── ocsb_v1/         # 3D-OCSB 第一版完整式 (1)-(19) 实现 (ocsb_core.py, train_wphi_base.py, export_ocsb_banks.py)
-├── ocsb_v2/         # 3D-OCSB 第二版零训练逐项消融探针 (ablate_zero_train.py)
+├── ocsb_v2/         # 3D-OCSB 第二版核心算法与导出脚本 (ocsb_v2_core.py, export_v2_banks.py, ablate_zero_train.py)
 ├── splits_s1/       # 冻结的 40:60 划分 JSON (ScanNet-20 & S3DIS)
 └── docs/            # 全部方案、实测报告、文献综述与 v2 路线图
 ```
@@ -62,6 +65,7 @@ ws_ss_fs3d/
   - `3D-OCSB` 导出的伪标签库：`/nas_data/jh_ws_ss/data/ws_ss_pseudo_ocsb_v1/`；
   - 基类元训练权重 $W_\phi$：`/nas_data/jh_ws_ss/exp/ocsb_v1_wphi/{f0,f1}/`；
   - 第一版训练结果：`dec0` 位于 `/nas_data/jh_ws_ss/exp/ocsb_v1_train/`，`dec0_dec2` 位于 `/nas_data/jh_ws_ss/exp/ocsb_v1_train_d2/`；
+  - 第二版伪标签库与训练结果：`/nas_data/jh_ws_ss/data/ws_ss_pseudo_ocsb_v2/`、`/nas_data/jh_ws_ss/exp/ocsb_v2_train_probq/`（含 `ocsb_v2_train/`、`ocsb_v2_train_wfix/` 消融归档）；
   - 第二版零训练消融 JSON：`/nas_data/jh_ws_ss/exp/ocsb_v2_ablate/ablate_f{0,1}_{dec0,dec0_dec2}.json`。
 
 ---
