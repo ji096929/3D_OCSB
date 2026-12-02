@@ -312,7 +312,7 @@ def main():
     ap.add_argument("--cache-dir", required=True)
     ap.add_argument("--method", required=True, choices=[
         "s_only", "fixmatch_3d", "freematch_3d",
-        "point_conf", "attmpti_3d", "gfsvl_3d", "scope_adapted", "dual_bridge", "spat_bridge", "oracle",
+        "point_conf", "attmpti_3d", "gfsvl_3d", "scope_adapted", "dual_bridge", "spat_bridge", "ocsb_v1", "oracle",
     ])
     ap.add_argument("--pseudo-npz", default="")
     ap.add_argument("--layer", default="dec0", choices=["dec0", "dec2", "dec0_dec2"])
