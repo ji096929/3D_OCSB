@@ -33,8 +33,8 @@
    - 仅支持集微调：`F0 1s 12.41 / F0 5s 19.87 / F1 1s 4.14 / F1 5s 16.12`（两折均值 `8.28 / 18.00`）；
    - `SCOPE` 适配版（最强基线）：`F0 1s 17.97 / F0 5s 26.10 / F1 1s 7.93 / F1 5s 20.00`（两折均值 `12.95 / 23.05`）；
    - `3D-OCSB` 第一版（式 1–19 含 $W_\phi$）：`F0 1s 16.16 / F0 5s 25.03 / F1 1s 7.59 / F1 5s 16.27`（两折均值 `11.88 / 20.65`）；
-   - `3D-OCSB v2`（无 $W_\phi$ 单轮，`dec0`）：`F0 1s 17.24 / F0 5s 25.23 / F1 1s 7.65 / F1 5s 15.54`（两折均值 `12.45 / 20.39`）；
-   - `3D-OCSB v2`（无 $W_\phi$ 单轮，跨层 `dec0_dec2`）：`F0 1s 20.83 / F0 5s 28.18 / F1 1s 9.76 / F1 5s 17.98`（两折均值 **`15.30 / 23.08`**，均已超过 `dec0 SCOPE`）。
+   - `3D-OCSB v2` 两轮渐进式迭代（统一前 10% 背景，无 $W_\phi$，`dec0`）：`F0 1s 17.99 / F0 5s 25.68 / F1 1s 8.00 / F1 5s 17.39`（两折均值 **`13.00 / 21.54`**，1-shot 两折均已超过同层 `SCOPE`；Fold-0 1-shot 叠加分块 $W_\phi$ 达 **`20.00%`**）；
+   - `3D-OCSB v2` 两轮渐进式迭代（跨层 `dec0_dec2`，对照同层 `SCOPE 15.98 / 23.33`）：统一前 10% 背景版 `F0 1s 21.05 / F1 1s 10.66`（1-shot 均值 **`15.86`**）、`F0 5s 27.02 / F1 5s 16.76`；高召回前景侧版 `F0 5s 29.03 / F1 5s 18.70`（5-shot 均值 **`23.87`**，超过跨层 `SCOPE`）。
 
 ---
 
@@ -46,7 +46,7 @@ ws_ss_fs3d/
 ├── stage1/          # 第一阶段 40% D_base 仅基类预训练脚本
 ├── baselines/       # 140 组标准基线挖掘与统一全骨干 PTv3 微调引擎 (train_full_ptv3_s1.py)
 ├── ocsb_v1/         # 3D-OCSB 第一版完整式 (1)-(19) 实现 (ocsb_core.py, train_wphi_base.py, export_ocsb_banks.py)
-├── ocsb_v2/         # 3D-OCSB 第二版核心算法与导出脚本 (ocsb_v2_core.py, export_v2_banks.py, ablate_zero_train.py)
+├── ocsb_v2/         # 3D-OCSB v2 核心算法、导出、两轮适应特征重提与分块 W_phi 元训练 (ocsb_v2_core.py, extract_round2_and_export.py, train_wphi_v2.py 等)
 ├── splits_s1/       # 冻结的 40:60 划分 JSON (ScanNet-20 & S3DIS)
 └── docs/            # 全部方案、实测报告、文献综述与 v2 路线图
 ```

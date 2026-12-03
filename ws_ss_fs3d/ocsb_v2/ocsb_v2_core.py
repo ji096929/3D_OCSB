@@ -256,13 +256,15 @@ def export_v2_sp_labels(
     valid_sp: torch.Tensor,
     num_novel: int,
     tau_bg: float = 0.75,
+    bg_top_frac: float = 0.0,
 ) -> tuple:
     """Scale-aligned Option-A superpoint pseudo-label exporter for 3D-OCSB v2.
 
     Preserves exact Eq (12) w_c(C) and Eq (13) w_c(B) intra-class reliability rankings
     and zero-filtering, while normalizing positive foreground weights per class via their
-    75th percentile into [0.5, 1.0] so foreground and background (P_bar[:, 0] >= tau_bg)
-    share the exact same [0.5, 1.0] loss-weight scale used by all unified-engine baselines.
+    75th percentile into [0.5, 1.0]. When bg_top_frac > 0, background selection uses the
+    top bg_top_frac purest candidate background superpoints by P_bar[:, 0] (scale-invariant
+    across folds, shots, layers, and iterative rounds, preventing 0% collapse or 58% flood).
     """
     c0_np = res["c0_hat"].detach().cpu().numpy()
     cb_np = res["c_bar_hat"].detach().cpu().numpy()
@@ -274,10 +276,19 @@ def export_v2_sp_labels(
     p_sp = np.full(R, -1, dtype=np.int8)
     w_sp = np.zeros(R, dtype=np.float32)
 
-    # 1. High-confidence background superpoints (weight in [tau_bg, 1.0])
-    m_bg = val_np & (c0_np == 0) & (cb_np == 0) & (P_bar[:, 0] >= tau_bg)
-    p_sp[m_bg] = 0
-    w_sp[m_bg] = P_bar[m_bg, 0].astype(np.float32)
+    # 1. High-confidence background superpoints
+    cand_bg = val_np & (c0_np == 0) & (cb_np == 0)
+    if bg_top_frac > 0.0:
+        bg_idx = np.nonzero(cand_bg)[0]
+        if bg_idx.size > 0:
+            n_keep = max(1, int(bg_top_frac * bg_idx.size))
+            top_bg = bg_idx[np.argsort(P_bar[bg_idx, 0])[-n_keep:]]
+            p_sp[top_bg] = 0
+            w_sp[top_bg] = np.clip(P_bar[top_bg, 0], 0.5, 1.0).astype(np.float32)
+    else:
+        m_bg = cand_bg & (P_bar[:, 0] >= tau_bg)
+        p_sp[m_bg] = 0
+        w_sp[m_bg] = P_bar[m_bg, 0].astype(np.float32)
 
     # 2. Recovered omitted foreground superpoints C (Eq 12, scale-aligned per class into [0.5, 1.0])
     w_C_nv = w_C_np[:, 1:]

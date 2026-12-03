@@ -332,6 +332,7 @@ def main():
     ap.add_argument("--ema-decay", type=float, default=0.99)
     ap.add_argument("--eval-every", type=int, default=0)
     ap.add_argument("--out-json", required=True)
+    ap.add_argument("--save-ckpt", default="")
     args = ap.parse_args()
 
     t0 = time.time()
@@ -579,6 +580,19 @@ def main():
     os.makedirs(os.path.dirname(args.out_json), exist_ok=True)
     with open(args.out_json, "w", encoding="utf-8") as f:
         json.dump(dict(args=vars(args), result=res_final, student_result=res_student, eval_history=eval_history, diag=diag), f, indent=2)
+    if args.save_ckpt:
+        os.makedirs(os.path.dirname(args.save_ckpt), exist_ok=True)
+        save_m = teacher if teacher is not None else model
+        torch.save(
+            dict(
+                backbone=save_m.backbone.state_dict(),
+                head=save_m.head.state_dict(),
+                layer=args.layer,
+                num_novel=num_novel,
+            ),
+            args.save_ckpt,
+        )
+        print(f"[SAVED_CKPT] {args.save_ckpt}", flush=True)
     print(f"[SAVED] {args.out_json}", flush=True)
 
 
