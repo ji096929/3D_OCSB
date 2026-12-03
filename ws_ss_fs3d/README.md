@@ -33,8 +33,8 @@
    - 仅支持集微调：`F0 1s 12.41 / F0 5s 19.87 / F1 1s 4.14 / F1 5s 16.12`（两折均值 `8.28 / 18.00`）；
    - `SCOPE` 适配版（最强基线）：`F0 1s 17.97 / F0 5s 26.10 / F1 1s 7.93 / F1 5s 20.00`（两折均值 `12.95 / 23.05`）；
    - `3D-OCSB` 第一版（式 1–19 含 $W_\phi$）：`F0 1s 16.16 / F0 5s 25.03 / F1 1s 7.59 / F1 5s 16.27`（两折均值 `11.88 / 20.65`）；
-   - `3D-OCSB v2` 两轮渐进式迭代（统一前 10% 背景，无 $W_\phi$，`dec0`）：`F0 1s 17.99 / F0 5s 25.68 / F1 1s 8.00 / F1 5s 17.39`（两折均值 **`13.00 / 21.54`**，1-shot 两折均已超过同层 `SCOPE`；Fold-0 1-shot 叠加分块 $W_\phi$ 达 **`20.00%`**）；
-   - `3D-OCSB v2` 两轮渐进式迭代（跨层 `dec0_dec2`，对照同层 `SCOPE 15.98 / 23.33`）：统一前 10% 背景版 `F0 1s 21.05 / F1 1s 10.66`（1-shot 均值 **`15.86`**）、`F0 5s 27.02 / F1 5s 16.76`；高召回前景侧版 `F0 5s 29.03 / F1 5s 18.70`（5-shot 均值 **`23.87`**，超过跨层 `SCOPE`）。
+   - `3D-OCSB v2` 两轮渐进式迭代（零超参 `1:1` 自平衡，无跨层消融）：`F0 1s 19.38 / F0 5s 27.42 / F1 1s 7.27 / F1 5s 19.02`（两折均值 **`13.33 / 23.22`**，在 1-shot 与 5-shot 两折均值上均已超过 `SCOPE`）；
+   - `3D-OCSB v2` 两轮渐进式迭代（零超参 `1:1` 自平衡，跨层 `dec0_dec2` 主线）：`F0 1s 21.12 / F1 1s 10.42`（1-shot 均值 **`15.77`**，`+2.82` vs `SCOPE`）、`F0 5s 28.66 / F1 5s 18.49`（5-shot 均值 **`23.58`**，`+0.53` vs `SCOPE`）。后续研发聚焦跨层 `dec0_dec2` 主线，重点突破第二轮离线前景召回率（当前 `5.2%–9.6%`）。
 
 ---
 
@@ -65,7 +65,7 @@ ws_ss_fs3d/
   - `3D-OCSB` 导出的伪标签库：`/nas_data/jh_ws_ss/data/ws_ss_pseudo_ocsb_v1/`；
   - 基类元训练权重 $W_\phi$：`/nas_data/jh_ws_ss/exp/ocsb_v1_wphi/{f0,f1}/`；
   - 第一版训练结果：`dec0` 位于 `/nas_data/jh_ws_ss/exp/ocsb_v1_train/`，`dec0_dec2` 位于 `/nas_data/jh_ws_ss/exp/ocsb_v1_train_d2/`；
-  - 第二版伪标签库与训练结果：`/nas_data/jh_ws_ss/data/ws_ss_pseudo_ocsb_v2/`、`/nas_data/jh_ws_ss/exp/ocsb_v2_train_probq/`（含 `ocsb_v2_train/`、`ocsb_v2_train_wfix/` 消融归档）；
+  - 第二版伪标签库与训练结果：`/nas_data/jh_ws_ss/data/ws_ss_pseudo_ocsb_v2_r2eq/`、`/nas_data/jh_ws_ss/exp/ocsb_v2_round2eq_train/`（最新零超参 `1:1` 第二轮定型）；`/nas_data/jh_ws_ss/data/ws_ss_pseudo_ocsb_v2_r2p/r2_feat_*.pt`（第二轮适应超点缓存）；`/nas_data/jh_ws_ss/exp/ocsb_v2_round1_ckpt/`（第一轮骨干权重与分类头）。
   - 第二版零训练消融 JSON：`/nas_data/jh_ws_ss/exp/ocsb_v2_ablate/ablate_f{0,1}_{dec0,dec0_dec2}.json`。
 
 ---

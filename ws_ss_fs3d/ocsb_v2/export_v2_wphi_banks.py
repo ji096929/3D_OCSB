@@ -130,7 +130,8 @@ def main():
         sp_gt = np.concatenate(gt_ul, axis=0)
 
         out = run_ocsb_v2(z_u, val_u, p_fg, P10, neg_ctrl, tau=args.tau, neg_quantile=0.999, top_k_neg=32, top_k_bridge=16)
-        p_sp, w_sp = export_v2_sp_labels(out, val_u, num_novel, tau_bg=args.tau_bg)
+        sp_vox_sizes = np.concatenate([np.bincount(it["v_sp"], minlength=int(it["n_sp"])) for it in u_list], axis=0)
+        p_sp, w_sp = export_v2_sp_labels(out, val_u, num_novel, sp_vox_sizes=sp_vox_sizes)
         aud = audit_bank(out, p_sp, sp_gt, u_list, offs, args.fold, num_novel)
 
         out_npz = os.path.join(args.out_dir, f"f{args.fold}_{args.layer}_k{k}_sp{args.split_id}_ocsb_v2_wphi.npz")

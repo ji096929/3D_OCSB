@@ -80,8 +80,6 @@ def main():
     ap.add_argument("--out-audit", required=True)
     ap.add_argument("--tau", type=float, default=0.15)
     ap.add_argument("--neg-quantile", type=float, default=0.999)
-    ap.add_argument("--tau-bg", type=float, default=0.75)
-    ap.add_argument("--bg-top-frac", type=float, default=0.0, help="If >0, keep top fraction of candidate bg superpoints")
     ap.add_argument("--r2-pt", default="", help="Optional path to cache/load extracted R2 superpoint tensors")
     args = ap.parse_args()
 
@@ -216,12 +214,15 @@ def main():
                 P10_r2=P10_r2.cpu(), neg_r2={c: v.cpu() for c, v in neg_r2.items()},
             ), args.r2_pt)
 
-    # 4. Run 3D-OCSB v2 bridging on adapted Round-1 features & export scale-aligned bank
+    # 4. Run 3D-OCSB v2 bridging on adapted Round-1 features & export zero-hyperparameter 1:1 balanced bank
     out = run_ocsb_v2(
         z_u, val_u, p_fg_r2, P10_r2, neg_r2,
         tau=args.tau, kappa=1.0, neg_quantile=args.neg_quantile, top_k_neg=32, top_k_bridge=16,
     )
-    p_sp, w_sp = export_v2_sp_labels(out, val_u, num_novel, tau_bg=args.tau_bg, bg_top_frac=args.bg_top_frac)
+    sp_vox_sizes = np.concatenate(
+        [np.bincount(it["v_sp"], minlength=int(it["n_sp"])) for it in u_list], axis=0
+    )
+    p_sp, w_sp = export_v2_sp_labels(out, val_u, num_novel, sp_vox_sizes=sp_vox_sizes)
     aud = audit_bank(out, p_sp, sp_gt_all, u_list, offsets, args.fold, num_novel)
 
     os.makedirs(os.path.dirname(args.out_npz), exist_ok=True)

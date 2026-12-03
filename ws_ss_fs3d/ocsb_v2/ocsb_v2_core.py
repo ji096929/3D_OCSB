@@ -255,16 +255,15 @@ def export_v2_sp_labels(
     res: dict,
     valid_sp: torch.Tensor,
     num_novel: int,
-    tau_bg: float = 0.75,
-    bg_top_frac: float = 0.0,
+    sp_vox_sizes: np.ndarray = None,
 ) -> tuple:
-    """Scale-aligned Option-A superpoint pseudo-label exporter for 3D-OCSB v2.
+    """Zero-hyperparameter scale-aligned Option-A superpoint pseudo-label exporter for 3D-OCSB v2.
 
     Preserves exact Eq (12) w_c(C) and Eq (13) w_c(B) intra-class reliability rankings
-    and zero-filtering, while normalizing positive foreground weights per class via their
-    75th percentile into [0.5, 1.0]. When bg_top_frac > 0, background selection uses the
-    top bg_top_frac purest candidate background superpoints by P_bar[:, 0] (scale-invariant
-    across folds, shots, layers, and iterative rounds, preventing 0% collapse or 58% flood).
+    and zero-filtering, normalizes positive foreground weights per class via their 75th
+    percentile into [0.5, 1.0], and selects top-confidence candidate background superpoints
+    (c0_hat == 0 & c_bar_hat == 0, ranked by P_bar[:, 0]) until background voxel volume
+    matches exported foreground voxel volume 1:1 (eliminating tau_bg and bg_top_frac).
     """
     c0_np = res["c0_hat"].detach().cpu().numpy()
     cb_np = res["c_bar_hat"].detach().cpu().numpy()
@@ -276,21 +275,7 @@ def export_v2_sp_labels(
     p_sp = np.full(R, -1, dtype=np.int8)
     w_sp = np.zeros(R, dtype=np.float32)
 
-    # 1. High-confidence background superpoints
-    cand_bg = val_np & (c0_np == 0) & (cb_np == 0)
-    if bg_top_frac > 0.0:
-        bg_idx = np.nonzero(cand_bg)[0]
-        if bg_idx.size > 0:
-            n_keep = max(1, int(bg_top_frac * bg_idx.size))
-            top_bg = bg_idx[np.argsort(P_bar[bg_idx, 0])[-n_keep:]]
-            p_sp[top_bg] = 0
-            w_sp[top_bg] = np.clip(P_bar[top_bg, 0], 0.5, 1.0).astype(np.float32)
-    else:
-        m_bg = cand_bg & (P_bar[:, 0] >= tau_bg)
-        p_sp[m_bg] = 0
-        w_sp[m_bg] = P_bar[m_bg, 0].astype(np.float32)
-
-    # 2. Recovered omitted foreground superpoints C (Eq 12, scale-aligned per class into [0.5, 1.0])
+    # 1. Recovered omitted foreground superpoints C (Eq 12, scale-aligned per class into [0.5, 1.0])
     w_C_nv = w_C_np[:, 1:]
     c_rec_val = w_C_nv.max(axis=1)
     c_rec_cls = w_C_nv.argmax(axis=1) + 1
@@ -304,7 +289,7 @@ def export_v2_sp_labels(
             p_sp[mc] = np.int8(c)
             w_sp[mc] = w_norm.astype(np.float32)
 
-    # 3. Validated bridges B (Eq 13, scale-aligned per class into [0.5, 1.0])
+    # 2. Validated bridges B (Eq 13, scale-aligned per class into [0.5, 1.0])
     for c in range(1, num_novel + 1):
         b_idx = res["bridges"][c].detach().cpu().numpy()
         if b_idx.size == 0:
@@ -318,5 +303,24 @@ def export_v2_sp_labels(
         w_norm_b = np.clip(wb_pos / max(ref_b, 1e-8), 0.5, 1.0)
         p_sp[b_idx[keep]] = np.int8(c)
         w_sp[b_idx[keep]] = w_norm_b.astype(np.float32)
+
+    # 3. Parameter-free 1:1 top-confidence background selection matching exported foreground volume
+    cand = np.nonzero(val_np & (c0_np == 0) & (cb_np == 0) & (p_sp < 0))[0]
+    if cand.size > 0:
+        order = cand[np.argsort(P_bar[cand, 0])[::-1]]
+        if sp_vox_sizes is not None:
+            n_fg_vox = int(sp_vox_sizes[p_sp > 0].sum())
+            if n_fg_vox > 0:
+                csum = np.cumsum(sp_vox_sizes[order])
+                k_match = int(np.searchsorted(csum, n_fg_vox)) + 1
+                sel_bg = order[:min(k_match, order.size)]
+            else:
+                sel_bg = order[:0]
+        else:
+            n_fg_sp = int((p_sp > 0).sum())
+            sel_bg = order[:min(n_fg_sp, order.size)]
+        if sel_bg.size > 0:
+            p_sp[sel_bg] = 0
+            w_sp[sel_bg] = np.clip(P_bar[sel_bg, 0], 0.5, 1.0).astype(np.float32)
 
     return p_sp, w_sp

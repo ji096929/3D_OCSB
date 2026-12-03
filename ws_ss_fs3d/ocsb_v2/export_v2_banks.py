@@ -103,7 +103,6 @@ def main():
     ap.add_argument("--neg-quantile", type=float, default=0.999)
     ap.add_argument("--top-k-neg", type=int, default=32)
     ap.add_argument("--top-k-bridge", type=int, default=16)
-    ap.add_argument("--tau-bg", type=float, default=0.75)
     args = ap.parse_args()
 
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
@@ -150,8 +149,11 @@ def main():
                     top_k_neg=args.top_k_neg,
                     top_k_bridge=args.top_k_bridge,
                 )
+                sp_vox_sizes = np.concatenate(
+                    [np.bincount(it["v_sp"], minlength=int(it["n_sp"])) for it in u_list], axis=0
+                )
                 p_sp, w_sp = export_v2_sp_labels(
-                    out, val_u, num_novel, tau_bg=args.tau_bg
+                    out, val_u, num_novel, sp_vox_sizes=sp_vox_sizes
                 )
                 aud = audit_bank(out, p_sp, sp_gt_all, u_list, offsets, fold, num_novel)
                 fg_m = p_sp > 0
