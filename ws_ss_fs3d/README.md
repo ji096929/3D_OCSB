@@ -16,7 +16,8 @@
 | [LITERATURE_SURVEY_2024_2026.md](docs/LITERATURE_SURVEY_2024_2026.md) | **2023–2026 顶会文献与导师本地文献系统综述**（13 篇核心论文公式、优缺点及本地 PDF 路径） | 设计方法、写 Related Work 或避免重复调研时必读 |
 | [OCSB_V2_INNOVATION_ROADMAP.md](docs/OCSB_V2_INNOVATION_ROADMAP.md) | **LME 稀释数学成因 + 精简定稿版 4 部件改进方案与按成功把握排序的验证路线图** | 开展 `3D-OCSB v2` 模块设计与实验时必读 |
 | [OCSB_V2_ZERO_TRAIN_ABLATION.md](docs/OCSB_V2_ZERO_TRAIN_ABLATION.md) | **`3D-OCSB v2` 零训练逐项消融实测表（`dec0` & `dec0_dec2`）与尺度校准结论** | 回溯零训练消融与 `.pt` 缓存时读 |
-| [OCSB_V2_STAGE1_RESULTS.md](docs/OCSB_V2_STAGE1_RESULTS.md) | **`3D-OCSB v2` 第一阶段全骨干微调实测报告（`dec0` & `dec0_dec2` 完整对照与消融）** | 查看最新 `v2` 下游实测结果与下一步攻坚目标时必读 |
+| [OCSB_V2_STAGE1_RESULTS.md](docs/OCSB_V2_STAGE1_RESULTS.md) | **`3D-OCSB v2` 全骨干微调实测报告（`dec0` & `dec0_dec2` 完整对照与消融）** | 查看当前 `v2` 下游实测结果时必读 |
+| [OCSB_V3_SINGLE_STAGE_DESIGN.md](docs/OCSB_V3_SINGLE_STAGE_DESIGN.md) | **`W_phi` 特征锥形收缩诊断、单阶段渐进训练与前景多原型重构方案** | 开展下一阶段单阶段训练与多原型验证时必读 |
 
 ---
 
@@ -33,8 +34,8 @@
    - 仅支持集微调：`F0 1s 12.41 / F0 5s 19.87 / F1 1s 4.14 / F1 5s 16.12`（两折均值 `8.28 / 18.00`）；
    - `SCOPE` 适配版（最强基线）：`F0 1s 17.97 / F0 5s 26.10 / F1 1s 7.93 / F1 5s 20.00`（两折均值 `12.95 / 23.05`）；
    - `3D-OCSB` 第一版（式 1–19 含 $W_\phi$）：`F0 1s 16.16 / F0 5s 25.03 / F1 1s 7.59 / F1 5s 16.27`（两折均值 `11.88 / 20.65`）；
-   - `3D-OCSB v2` 两轮渐进式迭代（零超参 `1:1` 自平衡，无跨层消融）：`F0 1s 19.38 / F0 5s 27.42 / F1 1s 7.27 / F1 5s 19.02`（两折均值 **`13.33 / 23.22`**，在 1-shot 与 5-shot 两折均值上均已超过 `SCOPE`）；
-   - `3D-OCSB v2` 两轮渐进式迭代（零超参 `1:1` 自平衡，跨层 `dec0_dec2` 主线）：`F0 1s 21.12 / F1 1s 10.42`（1-shot 均值 **`15.77`**，`+2.82` vs `SCOPE`）、`F0 5s 28.66 / F1 5s 18.49`（5-shot 均值 **`23.58`**，`+0.53` vs `SCOPE`）。后续研发聚焦跨层 `dec0_dec2` 主线，重点突破第二轮离线前景召回率（当前 `5.2%–9.6%`）。
+   - `3D-OCSB v2` 两轮渐进式迭代（免阈值背景等量采样，无跨层消融）：`F0 1s 19.38 / F0 5s 27.42 / F1 1s 7.27 / F1 5s 19.02`（两折均值 **`13.33 / 23.22`**，在 1-shot 与 5-shot 两折均值上均已超过 `SCOPE`）；
+   - `3D-OCSB v2` 两轮渐进式迭代（免阈值背景等量采样，跨层 `dec0_dec2` 主线）：`F0 1s 21.12 / F1 1s 10.42`（1-shot 均值 **`15.77`**，`+2.82` vs `SCOPE`）、`F0 5s 28.66 / F1 5s 18.49`（5-shot 均值 **`23.58`**，`+0.53` vs `SCOPE`）。后续聚焦跨层 `dec0_dec2` 主线，推进单阶段渐进式演化、前景多原型与 3D 物理表面补全（见 [OCSB_V3_SINGLE_STAGE_DESIGN.md](docs/OCSB_V3_SINGLE_STAGE_DESIGN.md)）。
 
 ---
 
@@ -65,7 +66,7 @@ ws_ss_fs3d/
   - `3D-OCSB` 导出的伪标签库：`/nas_data/jh_ws_ss/data/ws_ss_pseudo_ocsb_v1/`；
   - 基类元训练权重 $W_\phi$：`/nas_data/jh_ws_ss/exp/ocsb_v1_wphi/{f0,f1}/`；
   - 第一版训练结果：`dec0` 位于 `/nas_data/jh_ws_ss/exp/ocsb_v1_train/`，`dec0_dec2` 位于 `/nas_data/jh_ws_ss/exp/ocsb_v1_train_d2/`；
-  - 第二版伪标签库与训练结果：`/nas_data/jh_ws_ss/data/ws_ss_pseudo_ocsb_v2_r2eq/`、`/nas_data/jh_ws_ss/exp/ocsb_v2_round2eq_train/`（最新零超参 `1:1` 第二轮定型）；`/nas_data/jh_ws_ss/data/ws_ss_pseudo_ocsb_v2_r2p/r2_feat_*.pt`（第二轮适应超点缓存）；`/nas_data/jh_ws_ss/exp/ocsb_v2_round1_ckpt/`（第一轮骨干权重与分类头）。
+  - 第二版伪标签库与训练结果：`/nas_data/jh_ws_ss/data/ws_ss_pseudo_ocsb_v2_r2eq/`、`/nas_data/jh_ws_ss/exp/ocsb_v2_round2eq_train/`（最新免阈值背景等量采样第二轮定型）；`/nas_data/jh_ws_ss/data/ws_ss_pseudo_ocsb_v2_r2p/r2_feat_*.pt`（第二轮适应超点缓存）；`/nas_data/jh_ws_ss/exp/ocsb_v2_round1_ckpt/`（第一轮骨干权重与分类头）。
   - 第二版零训练消融 JSON：`/nas_data/jh_ws_ss/exp/ocsb_v2_ablate/ablate_f{0,1}_{dec0,dec0_dec2}.json`。
 
 ---
