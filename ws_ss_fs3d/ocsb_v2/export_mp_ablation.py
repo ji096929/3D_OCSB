@@ -282,7 +282,11 @@ def run_ocsb_nodz_atg(
                 num_B += (alp * w_rec[st:ed].unsqueeze(0)).sum(dim=1)
         w_B[c] = q_B * (num_B / denom_sum)
 
-    return dict(c0_hat=c0_hat, c_bar_hat=c_bar_hat, q_R=q_R, P_bar=P_bar, tau_b=tau_b, bridges=bridges, w_C=w_C, w_B=w_B)
+    return dict(
+        c0_hat=c0_hat, c_bar_hat=c_bar_hat, q_R=q_R, P_bar=P_bar, tau_b=tau_b,
+        bridges=bridges, eta=eta_dict, w_C=w_C, w_B=w_B,
+        alpha0_stats={c: 0.0 for c in range(1, N + 1)},
+    )
 
 
 def export_p0_raw_bank(res: dict, valid_sp: torch.Tensor, sp_vox_sizes: np.ndarray):
