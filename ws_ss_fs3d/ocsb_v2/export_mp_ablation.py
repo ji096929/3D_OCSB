@@ -86,11 +86,7 @@ def build_clean_support_multiprotos(sup_items: list, mem_map: dict, num_novel: i
         pg = F.normalize(torch.cat(cls_vox[c], dim=0).mean(dim=0), dim=-1)
         p_glob.append(pg)
         if k_shot > 1 and len(cls_inst[c]) > 1:
-            sub_banks.append(dedup_protos(cls_inst[c], cos_th=0.95))
-        elif len(cls_sp[c]) > 1:
-            sp_t = torch.stack(cls_sp[c], dim=0)
-            km = gpu_cosine_kmeans(sp_t, k=min(3, sp_t.shape[0]), n_iter=20, seed=42 + c)
-            sub_banks.append(dedup_protos([km[j] for j in range(km.shape[0])], cos_th=0.90))
+            sub_banks.append(torch.stack(cls_inst[c], dim=0))
         else:
             sub_banks.append(pg.unsqueeze(0))
     return torch.stack(p_glob, dim=0), sub_banks

@@ -1,6 +1,6 @@
 # 纯 3D 整场景半监督小样本点云语义分割（WS-SS-FS3D / 3D-OCSB）项目导引
 
-> **最后更新**：2026-12-04（Git 分支：`feat/ws-ss-fs3d`）  
+> **最后更新**：2026-12-05（Git 分支：`feat/ws-ss-fs3d`）  
 > **用途**：供研究者与后续接手的 Agent 在 2 分钟内摸清当前实验协议、已完成结果、核心文献沉淀、服务器/共享盘路径及下一步路线图，避免重复查盘、重复跑实验或重读原始 PDF。
 
 ---
@@ -18,7 +18,8 @@
 | [OCSB_V2_ZERO_TRAIN_ABLATION.md](docs/OCSB_V2_ZERO_TRAIN_ABLATION.md) | **`3D-OCSB v2` 零训练逐项消融实测表（`dec0` & `dec0_dec2`）与尺度校准结论** | 回溯零训练消融与 `.pt` 缓存时读 |
 | [OCSB_V2_STAGE1_RESULTS.md](docs/OCSB_V2_STAGE1_RESULTS.md) | **`3D-OCSB v2` 全骨干微调实测报告（`dec0` & `dec0_dec2` 完整对照与消融）** | 查看当前 `v2` 下游实测结果时必读 |
 | [OCSB_V3_SINGLE_STAGE_DESIGN.md](docs/OCSB_V3_SINGLE_STAGE_DESIGN.md) | **`W_phi` 特征锥形收缩诊断、单阶段渐进训练与前景多原型重构方案** | 了解下一阶段设计机理时必读 |
-| [OCSB_V3_SINGLE_STAGE_RESULTS.md](docs/OCSB_V3_SINGLE_STAGE_RESULTS.md) | **单阶段 1,000 步端到端 `3D-OCSB`（EMA 在线刷新 + $\mathcal{L}_{\text{omit}}$ + $\mathcal{L}_{\text{select}}$ + 支持集多原型与按类中位截断配额）实测与消融报告** | 查看最新单阶段成绩（1-shot 均值 `15.53%`、5-shot 均值 `25.61%`）与消融归因时必读 |
+| [OCSB_V3_SINGLE_STAGE_RESULTS.md](docs/OCSB_V3_SINGLE_STAGE_RESULTS.md) | **单阶段 1,000 步端到端 `3D-OCSB` 实测、双数据集 5 组划分主表与消融报告** | 查看 ScanNet-20（`16.25 / 23.70`）与 S3DIS（`23.23 / 36.09`）完整 5 组均值主表与消融归因时必读 |
+| [RESEARCH_DIARY_2026_1130_1204.md](docs/RESEARCH_DIARY_2026_1130_1204.md) | **2026-11-30 至 2026-12-04 研究日记** | 快速回溯从重启纯 3D 整场景设定至今的完整演进脉络时读 |
 
 ---
 
@@ -49,7 +50,8 @@ ws_ss_fs3d/
 ├── stage1/          # 第一阶段 40% D_base 仅基类预训练脚本
 ├── baselines/       # 140 组标准基线挖掘与统一全骨干 PTv3 微调引擎 (train_full_ptv3_s1.py)
 ├── ocsb_v1/         # 3D-OCSB 第一版完整式 (1)-(19) 实现 (ocsb_core.py, train_wphi_base.py, export_ocsb_banks.py)
-├── ocsb_v2/         # 3D-OCSB v2 核心算法、导出、两轮适应特征重提与分块 W_phi 元训练 (ocsb_v2_core.py, extract_round2_and_export.py, train_wphi_v2.py 等)
+├── ocsb_v2/         # 3D-OCSB v2/v3 核心算法、单阶段端到端训练与多原型消融 (train_ocsb_single_stage.py 等)
+├── s3dis/           # S3DIS 缓存提取、dec0 基线挖掘与 8 行主表统一训练脚本 (train_s3dis_all.py 等)
 ├── splits_s1/       # 冻结的 40:60 划分 JSON (ScanNet-20 & S3DIS)
 └── docs/            # 全部方案、实测报告、文献综述与 v2 路线图
 ```
