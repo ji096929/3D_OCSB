@@ -424,6 +424,20 @@ def main():
                 sem_scale_init[len(base_ids) + c_i] = 4.0
         if args.joint_head and not args.ctb_hard_labels:
             sp_prob_bank = {sc: P_joint0[offs[i]:offs[i + 1]].copy() for i, sc in enumerate(u_scenes)}
+        # Compute transductive P_ctb-weighted 3D novel centroids over U for clean DualHead 3D init
+        trans_p3_nv = None
+        if args.joint_head:
+            with torch.no_grad():
+                P_nv_t = torch.from_numpy(P_joint0[:, len(base_ids):].astype(np.float32)).to(device)
+                P_nv_t = P_nv_t * (P_nv_t >= 0.45).float() * val_u0.float().unsqueeze(1)
+                w_sum = P_nv_t.sum(dim=0)
+                z3_n = F.normalize(z_u0.float(), dim=-1)
+                cent = (P_nv_t.T @ z3_n)
+                trans_p3_nv = torch.stack([
+                    F.normalize(0.5 * F.normalize(p_fg0[c], dim=-1) + 0.5 * F.normalize(cent[c], dim=-1), dim=-1)
+                    if w_sum[c].item() > 5.0 else F.normalize(p_fg0[c], dim=-1)
+                    for c in range(num_novel)
+                ], dim=0).cpu()
         del zvl_u0, X3_sup0, Xvl_sup0, y_sup0, X3_neg0, Xvl_neg0, P_joint0
     elif args.vlm_mode == "gfsvl" and vlm_pack is not None:
         p_sp0, w_sp0, role_sp0 = load_gfsvl_standard(vlm_pack, args.fold, args.shot, u_scenes, base_ids, novel_ids, val_u0, sp_vox0, device, args.bg_ratio_init)
@@ -529,6 +543,9 @@ def main():
         num_novel, layer=args.layer, num_base=num_base_head, vlm_dim=vlm_dim_head, dual_head=(args.dual_head and args.joint_head),
     ).to(device)
     init_head_from_support(model, sup_scenes, num_novel, device, rng, p_base=P10_0 if args.joint_head else None)
+    if args.joint_head and 'trans_p3_nv' in locals() and trans_p3_nv is not None:
+        with torch.no_grad():
+            model.head.weight[num_base_head:num_base_head + num_novel].copy_(trans_p3_nv.to(device))
     if model.dual_head and z_u0_cpu is not None and zvl_u0_pw is not None and mu_vlm_dev is not None:
         T_joint_init = torch.cat([vlm_pack["T20"][base_ids], vlm_pack["T20"][novel_ids]], dim=0)
         pw_cos = init_dual_semantic_head(model, z_u0_cpu, zvl_u0_pw, val_u0_cpu, T_joint_init, mu_vlm_dev, device, sem_scale_init=sem_scale_init)
@@ -697,7 +714,8 @@ def main():
                         else:
                             u_loss = lg_u.sum() * 0.0
                         if args.u_lovasz_w > 0.0 and ((y_u > 0) & (w_u >= 0.5)).any():
-                            y_lov = torch.where((y_u >= 0) & (w_u >= 0.5), y_u, torch.full_like(y_u, -1))
+                            m_lov = ((y_u > 0) & (w_u >= 0.5)) | ((y_u == 0) & (w_u >= 0.80))
+                            y_lov = torch.where(m_lov, y_u, torch.full_like(y_u, -1))
                             u_loss = u_loss + args.u_lovasz_w * lovasz_fn(lg_u, y_lov)
                     else:
                         if args.u_balanced_ce:

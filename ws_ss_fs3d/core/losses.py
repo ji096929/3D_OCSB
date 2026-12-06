@@ -137,12 +137,15 @@ def soft_balanced_joint_distill_loss(
             nv_losses.append((ce[mc] * wc).sum() / wc.sum().clamp_min(1e-6))
     m_bg = pred11 == 0
     if m_bg.any() and nv_losses:
-        w_bg = q_bg[m_bg]
-        bg_l = (ce[m_bg] * w_bg).sum() / w_bg.sum().clamp_min(1e-6)
-        return 0.5 * bg_l + torch.stack(nv_losses).mean()
+        w_bg = (2.0 * q_bg[m_bg] - 1.0).clamp_min(0.0).pow(2)
+        if w_bg.sum() > 1e-4:
+            bg_l = (ce[m_bg] * w_bg).sum() / w_bg.sum().clamp_min(1e-6)
+            return 0.5 * bg_l + torch.stack(nv_losses).mean()
+        return torch.stack(nv_losses).mean()
     if nv_losses:
         return torch.stack(nv_losses).mean()
     if m_bg.any():
-        w_bg = q_bg[m_bg]
-        return (ce[m_bg] * w_bg).sum() / w_bg.sum().clamp_min(1e-6)
+        w_bg = (2.0 * q_bg[m_bg] - 1.0).clamp_min(0.0).pow(2)
+        if w_bg.sum() > 1e-4:
+            return (ce[m_bg] * w_bg).sum() / w_bg.sum().clamp_min(1e-6)
     return logits_joint.sum() * 0.0

@@ -187,13 +187,13 @@ def build_s3dis_step0_bank(
     sp_gt0 = np.concatenate(gt_l, axis=0)
     sp_vox0 = np.concatenate([np.bincount(it["v_sp"], minlength=int(it["n_sp"])) for it in u_l], axis=0)
 
-    out0, sp_prob_bank, clut_ctx = None, None, None
+    out0, sp_prob_bank, clut_ctx, trans_p3_nv = None, None, None, None
     eff_base_ids = list(base_ids)
     if args.method == "ctb3d" and vlm_pack is not None:
         zvl_u0 = torch.cat([vlm_pack["sp_vlm"][sc].float() for sc in u_scenes], dim=0).to(device)
         zvl_db, y_db = vlm_pack["dbase_vlm_sp"][args.fold]
         Pvl_bg = vlm_pack["P_vl_base"][args.fold].float().to(device)
-        if args.joint_head and d_base_rooms and (12 not in eff_base_ids) and (12 not in novel_ids):
+        if args.use_clutter_bg and args.joint_head and d_base_rooms and (12 not in eff_base_ids) and (12 not in novel_ids):
             p3_clut, pvl_clut, clut_vlm = build_s3dis_clutter_dbase(d_base_rooms, cache_dir, s3dis_root, vlm_pack, device)
             P_base = torch.cat([P_base, p3_clut], dim=0)
             Pvl_bg = torch.cat([Pvl_bg, pvl_clut], dim=0)
@@ -218,6 +218,16 @@ def build_s3dis_step0_bank(
         )
         if args.joint_head:
             sp_prob_bank = {sc: P_joint0[offs[i]:offs[i + 1]].copy() for i, sc in enumerate(u_scenes)}
+            P_nv_t = torch.from_numpy(P_joint0[:, len(eff_base_ids):].astype(np.float32)).to(device)
+            P_nv_t = P_nv_t * (P_nv_t >= 0.45).float() * val_u0.float().unsqueeze(1)
+            w_sum = P_nv_t.sum(dim=0)
+            z3_n = F.normalize(z_u0.float(), dim=-1)
+            cent = (P_nv_t.T @ z3_n)
+            trans_p3_nv = torch.stack([
+                F.normalize(0.5 * F.normalize(p_fg[c], dim=-1) + 0.5 * F.normalize(cent[c], dim=-1), dim=-1)
+                if w_sum[c].item() > 5.0 else F.normalize(p_fg[c], dim=-1)
+                for c in range(num_novel)
+            ], dim=0).cpu()
     elif args.method == "gfsvl" and vlm_pack is not None:
         p_sp0, w_sp0, role_sp0 = load_gfsvl_standard(vlm_pack, args.fold, args.shot, u_scenes, base_ids, novel_ids, val_u0, sp_vox0, device, args.bg_ratio)
     elif args.method == "gfsvl_plus" and vlm_pack is not None:
@@ -250,6 +260,7 @@ def build_s3dis_step0_bank(
     sp_bank = {sc: (p_sp0[offs[i]:offs[i + 1]].copy(), w_sp0[offs[i]:offs[i + 1]].copy(), role_sp0[offs[i]:offs[i + 1]].copy()) for i, sc in enumerate(u_scenes)}
     extra_s0 = dict(
         clut_ctx=clut_ctx,
+        trans_p3_nv=trans_p3_nv,
         z_u0=z_u0.cpu() if args.dual_head else None,
         val_u0=val_u0.cpu() if args.dual_head else None,
     )
@@ -420,6 +431,7 @@ def main():
     ap.add_argument("--joint-head", action="store_true")
     ap.add_argument("--dual-head", action="store_true")
     ap.add_argument("--mix-sup", action="store_true")
+    ap.add_argument("--use-clutter-bg", action="store_true")
     ap.add_argument("--vlm-align", type=float, default=0.0)
     ap.add_argument("--cb-u-sample", action="store_true")
     ap.add_argument("--ctb-temp", type=float, default=0.65)
@@ -493,6 +505,9 @@ def main():
         num_novel, layer=layer, num_base=num_base_head, vlm_dim=vlm_dim_head, dual_head=(args.dual_head and args.joint_head),
     ).to(device)
     init_head_from_support(model, sup_scenes, num_novel, device, rng, p_base=P_base_cpu if args.joint_head else None)
+    if args.joint_head and extra_s0.get("trans_p3_nv") is not None:
+        with torch.no_grad():
+            model.head.weight[num_base_head:num_base_head + num_novel].copy_(extra_s0["trans_p3_nv"].to(device))
     if model.dual_head and extra_s0.get("z_u0") is not None and zvl_u0_pw is not None and mu_vlm_dev is not None:
         T_joint_init = torch.cat([vlm_pack["T20"][eff_base_ids], vlm_pack["T20"][novel_ids]], dim=0)
         pw_cos = init_dual_semantic_head(model, extra_s0["z_u0"], zvl_u0_pw, extra_s0["val_u0"], T_joint_init, mu_vlm_dev, device, sem_scale_init=sem_scale_init)
@@ -683,7 +698,8 @@ def main():
                             else:
                                 u_loss = lg_u.sum() * 0.0
                             if args.u_lovasz_w > 0.0 and ((y_u > 0) & (w_u >= 0.5)).any():
-                                u_loss = u_loss + args.u_lovasz_w * lovasz_fn(lg_u, torch.where((y_u >= 0) & (w_u >= 0.5), y_u, torch.full_like(y_u, -1)))
+                                m_lov = ((y_u > 0) & (w_u >= 0.5)) | ((y_u == 0) & (w_u >= 0.80))
+                                u_loss = u_loss + args.u_lovasz_w * lovasz_fn(lg_u, torch.where(m_lov, y_u, torch.full_like(y_u, -1)))
                         else:
                             if args.u_balanced_ce:
                                 u_loss = fg_class_balanced_weighted_ce(lg_u, y_u, w_u, num_novel)
