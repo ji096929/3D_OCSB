@@ -45,6 +45,30 @@ def build_regionplc_s3dis(gfs_root: Path):
         sys.modules["pcseg.version"] = vm
     if "SharedArray" not in sys.modules:
         sys.modules["SharedArray"] = types.ModuleType("SharedArray")
+    # Pure-PyTorch drop-in for softgroup_ops voxelization (identical mean-pooling, avoids GLIBC 2.32 mismatch on jh170)
+    if "softgroup_ops" not in sys.modules:
+        sg_fn = types.ModuleType("pcseg.external_libs.softgroup_ops.ops.functions")
+        def _pt_voxelization_idx(coords_cpu, batch_size, mode=4):
+            uniq, inv = torch.unique(coords_cpu, dim=0, return_inverse=True)
+            return uniq.to(torch.int32), inv.to(torch.int32), inv.to(torch.int32)
+        def _pt_voxelization(feats, p2v_map, mode=4):
+            inv = p2v_map.long()
+            m = int(inv.max().item()) + 1
+            out = torch.zeros((m, feats.shape[1]), dtype=feats.dtype, device=feats.device)
+            cnt = torch.zeros((m, 1), dtype=feats.dtype, device=feats.device)
+            out.index_add_(0, inv, feats)
+            cnt.index_add_(0, inv, torch.ones((feats.shape[0], 1), dtype=feats.dtype, device=feats.device))
+            return out / cnt.clamp_min(1.0)
+        sg_fn.voxelization_idx = _pt_voxelization_idx
+        sg_fn.voxelization = _pt_voxelization
+        sg_ops_pkg = types.ModuleType("pcseg.external_libs.softgroup_ops.ops")
+        sg_ops_pkg.functions = sg_fn
+        sg_root_pkg = types.ModuleType("pcseg.external_libs.softgroup_ops")
+        sg_root_pkg.ops = sg_ops_pkg
+        sys.modules["softgroup_ops"] = types.ModuleType("softgroup_ops")
+        sys.modules["pcseg.external_libs.softgroup_ops"] = sg_root_pkg
+        sys.modules["pcseg.external_libs.softgroup_ops.ops"] = sg_ops_pkg
+        sys.modules["pcseg.external_libs.softgroup_ops.ops.functions"] = sg_fn
 
     from pcseg.config import cfg, cfg_from_yaml_file, cfg_from_list
     from pcseg.models import build_vision_network, build_text_network
