@@ -116,27 +116,32 @@ def soft_balanced_joint_distill_loss(
     target_probs: torch.Tensor,
     num_base: int,
     num_novel: int,
-    min_mass: float = 5.0,
 ) -> torch.Tensor:
     """Class-balanced soft cross-entropy over (B + N)-class calibrated posteriors on unlabeled U.
 
-    Preserves full base-class structure and boundary uncertainty while giving rare novel classes
-    equal per-class gradient weight against dominant background surfaces.
+    Groups voxels by their marginalized MAP class (zero-hyperparameter gating) so vast background
+    softmax tails never dilute rare novel classes, while preserving full (B + N)-class soft targets.
     """
     log_p = F.log_softmax(logits_joint, dim=-1)
     ce = -(target_probs * log_p).sum(dim=-1)
     q_bg = target_probs[:, :num_base].sum(dim=-1)
-    bg_mass = q_bg.sum()
+    p_marg = torch.cat([q_bg.unsqueeze(-1), target_probs[:, num_base:]], dim=-1)
+    pred11 = p_marg.argmax(dim=-1)
+
     nv_losses = []
     for c in range(num_novel):
-        qc = target_probs[:, num_base + c]
-        mc = qc.sum()
-        if mc >= min_mass:
-            nv_losses.append((ce * qc).sum() / mc.clamp_min(1e-6))
-    if bg_mass >= min_mass and nv_losses:
-        return 0.5 * ((ce * q_bg).sum() / bg_mass.clamp_min(1e-6)) + torch.stack(nv_losses).mean()
+        mc = pred11 == (c + 1)
+        if mc.any():
+            wc = target_probs[mc, num_base + c]
+            nv_losses.append((ce[mc] * wc).sum() / wc.sum().clamp_min(1e-6))
+    m_bg = pred11 == 0
+    if m_bg.any() and nv_losses:
+        w_bg = q_bg[m_bg]
+        bg_l = (ce[m_bg] * w_bg).sum() / w_bg.sum().clamp_min(1e-6)
+        return 0.5 * bg_l + torch.stack(nv_losses).mean()
     if nv_losses:
         return torch.stack(nv_losses).mean()
-    if bg_mass >= 1e-6:
-        return (ce * q_bg).sum() / bg_mass.clamp_min(1e-6)
+    if m_bg.any():
+        w_bg = q_bg[m_bg]
+        return (ce[m_bg] * w_bg).sum() / w_bg.sum().clamp_min(1e-6)
     return logits_joint.sum() * 0.0

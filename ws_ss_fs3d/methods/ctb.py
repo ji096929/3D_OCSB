@@ -86,7 +86,7 @@ def collect_support_sp_samples(
     num_novel: int,
     device: torch.device,
 ) -> tuple:
-    """Pools support novel superpoints and guaranteed support BG superpoints in joint [3D, VLM] space."""
+    """Pools pure support novel superpoints and strictly uncontaminated BG superpoints (excluding y==-1 ignored novel!)."""
     s3_x, svl_x, s_y, n3_x, nvl_x = [], [], [], [], []
     for sc, zv, yv, vsp, n_sp in zip(sup_scenes_ordered, z_sup_l, y_sup_l, vsp_sup_l, nsp_sup_l):
         z3_sp, val_sp, _ = pool_superpoints_eq1(zv, vsp, n_sp)
@@ -94,21 +94,29 @@ def collect_support_sp_samples(
         y_np = yv.detach().cpu().numpy()
         vsp_np = vsp.detach().cpu().numpy()
         val_np = val_sp.detach().cpu().numpy()
-        for n_idx in range(1, num_novel + 1):
-            sp_c = np.unique(vsp_np[y_np == n_idx])
-            sp_c = sp_c[(sp_c >= 0) & (sp_c < n_sp)]
-            if sp_c.size > 0:
-                idx_t = torch.from_numpy(sp_c).long().to(device)
-                s3_x.append(z3_sp[idx_t])
-                svl_x.append(zvl_sp[idx_t])
-                s_y.append(torch.full((sp_c.size,), num_base + n_idx - 1, dtype=torch.long, device=device))
-        bg_sps = np.unique(vsp_np[y_np == 0])
-        fg_sps = set(np.unique(vsp_np[y_np > 0]).tolist())
-        pure_bg = np.array([i for i in bg_sps if 0 <= i < n_sp and i not in fg_sps and val_np[i]], dtype=np.int64)
+        valid = (vsp_np >= 0) & (vsp_np < n_sp)
+        tot = np.bincount(vsp_np[valid], minlength=n_sp)
+        cnt_bg = np.bincount(vsp_np[valid & (y_np == 0)], minlength=n_sp)
+        cnt_ign = np.bincount(vsp_np[valid & (y_np < 0)], minlength=n_sp)
+        cnt_fg = np.bincount(vsp_np[valid & (y_np > 0)], minlength=n_sp)
+
+        # Strictly guaranteed BG: >=95% labeled BG (0), ZERO foreground (>0), ZERO ignored unselected novel (-1)!
+        pure_bg = np.nonzero(val_np & (tot >= 5) & (cnt_ign == 0) & (cnt_fg == 0) & (cnt_bg >= 0.95 * tot))[0]
         if pure_bg.size > 0:
             idx_b = torch.from_numpy(pure_bg).long().to(device)
             n3_x.append(z3_sp[idx_b])
             nvl_x.append(zvl_sp[idx_b])
+
+        for n_idx in range(1, num_novel + 1):
+            cnt_c = np.bincount(vsp_np[valid & (y_np == n_idx)], minlength=n_sp)
+            pure_c = np.nonzero(val_np & (cnt_c >= 3) & (cnt_c >= 0.5 * tot))[0]
+            if pure_c.size == 0:
+                pure_c = np.nonzero(val_np & (cnt_c > 0))[0]
+            if pure_c.size > 0:
+                idx_t = torch.from_numpy(pure_c).long().to(device)
+                s3_x.append(z3_sp[idx_t])
+                svl_x.append(zvl_sp[idx_t])
+                s_y.append(torch.full((pure_c.size,), num_base + n_idx - 1, dtype=torch.long, device=device))
 
     d3 = z_sup_l[0].shape[1]
     dvl = next(iter(vlm_sp_map.values())).shape[1]
