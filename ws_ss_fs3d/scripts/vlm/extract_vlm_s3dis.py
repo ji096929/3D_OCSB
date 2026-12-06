@@ -43,6 +43,8 @@ def build_regionplc_s3dis(gfs_root: Path):
         vm = types.ModuleType("pcseg.version")
         vm.__version__ = "0.2.0+local"
         sys.modules["pcseg.version"] = vm
+    if "SharedArray" not in sys.modules:
+        sys.modules["SharedArray"] = types.ModuleType("SharedArray")
 
     from pcseg.config import cfg, cfg_from_yaml_file, cfg_from_list
     from pcseg.models import build_vision_network, build_text_network
