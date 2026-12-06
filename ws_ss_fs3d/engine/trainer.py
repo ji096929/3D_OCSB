@@ -513,6 +513,14 @@ def main():
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda st: (st + 1) / warmup if st < warmup else 0.05 + 0.95 * 0.5 * (1.0 + np.cos(np.pi * (st - warmup) / max(1, args.steps - warmup))))
     lovasz_fn = LovaszLoss(mode="multiclass", ignore_index=-1)
 
+    # Precompute unsupervised VLM cone mean mu_vlm over U to remove CLIP anisotropy during cross-modal alignment
+    mu_vlm_dev = None
+    if args.vlm_align > 0.0 and vlm_pack is not None:
+        u_vl_stack = torch.cat([vlm_pack["sp_vlm"][sc].float() for sc in u_scenes], dim=0)
+        m_nz_all = u_vl_stack.norm(dim=-1) > 0.1
+        mu_vlm_dev = F.normalize(u_vl_stack[m_nz_all], dim=-1).mean(dim=0, keepdim=True).to(device)
+        del u_vl_stack, m_nz_all
+
     # 3. Asynchronous U scene prefetching & single-stage training loop
     def _build_cls_pools(bank: dict) -> list:
         pools = [[] for _ in range(num_novel)]
@@ -647,7 +655,7 @@ def main():
                     uv = float(loss_u.item()) / float(args.grad_accum)
                     u_loss_val += uv; tot_loss_val += uv
 
-                    # Training-only cross-modal feature alignment to frozen 3D-VLM (discarded at test time)
+                    # Training-only centered cross-modal feature alignment (removes CLIP cone mean; discarded at test time)
                     if args.vlm_align > 0.0 and model.vlm_proj is not None and spu_k is not None:
                         zvl_sc = vlm_pack["sp_vlm"][sc_u_id]
                         sp_t = torch.from_numpy(spu_k).long()
@@ -657,7 +665,8 @@ def main():
                             m_nz = zvl_k.norm(dim=-1) > 0.1
                             if m_nz.any():
                                 z3_p = F.normalize(model.vlm_proj(feat_u[m_in.to(device)][m_nz]), dim=-1)
-                                zv_t = F.normalize(zvl_k[m_nz], dim=-1)
+                                zv_raw = F.normalize(zvl_k[m_nz], dim=-1)
+                                zv_t = F.normalize(zv_raw - mu_vlm_dev, dim=-1) if mu_vlm_dev is not None else zv_raw
                                 loss_al = (args.vlm_align * min(1.0, float(step) / 100.0)) * (1.0 - (z3_p * zv_t).sum(dim=-1)).mean()
                                 av = float(loss_al.item()) / float(args.grad_accum)
                                 elr_loss_val += av; tot_loss_val += av
@@ -674,15 +683,23 @@ def main():
                     (loss_u / float(args.grad_accum)).backward()
                     del lg_u_joint, feat_u, lg_u, loss_u
 
-        # Clean 40% D_base base-class supervision
+        # Clean 40% D_base base-class supervision (+ centered VLM alignment when enabled)
         if args.base_replay > 0.0 and all_base_scans:
-            cb, colb, nrmb, raw_b, _ = load_raw_scene("train", all_base_scans[int(rng.integers(0, len(all_base_scans)))])
+            sc_b = all_base_scans[int(rng.integers(0, len(all_base_scans)))]
+            cb, colb, nrmb, raw_b, _ = load_raw_scene("train", sc_b)
             yb = np.full(raw_b.shape[0], -1, dtype=np.int32)
             for orig_id, b_idx in base_id_lut.items():
                 yb[raw_b == orig_id] = b_idx
-            cb_v, colb_v, norb_v, yb_v = base_voxelize_and_crop(cb, colb, nrmb, yb, point_max=65536, rng=rng, center_on_fg=False)
+            use_b_al = (args.vlm_align > 0.0 and model.vlm_proj is not None and vlm_pack is not None and sc_b in vlm_pack["sp_vlm"])
+            if use_b_al:
+                sp_b_full = np.load(os.path.join(args.full_cache_dir, "train", f"{sc_b}.npz"))["sp_ids"].astype(np.int32)
+                cb_v, colb_v, norb_v, yb_v, _, spb_v = voxelize_crop_with_weights(cb, colb, nrmb, yb, point_max=65536, rng=rng, center_on_fg=False, extra_ids=sp_b_full)
+            else:
+                cb_v, colb_v, norb_v, yb_v = base_voxelize_and_crop(cb, colb, nrmb, yb, point_max=65536, rng=rng, center_on_fg=False)
+                spb_v = None
             aug_b = apply_strong_3d_aug(cb_v, colb_v, norb_v, rng=rng)
-            yb_t = torch.from_numpy(yb_v[aug_b["keep_idx"]]).long().to(device)
+            kidx_b = aug_b["keep_idx"]
+            yb_t = torch.from_numpy(yb_v[kidx_b]).long().to(device)
             mb = yb_t >= 0
             if mb.any():
                 z_b = model.extract_feat(to_batch(aug_b, device))
@@ -690,6 +707,18 @@ def main():
                     loss_rep = args.base_replay * F.cross_entropy(model.head(z_b[mb]), yb_t[mb])
                 else:
                     loss_rep = base_bg_supervision_loss(model.head(z_b[mb]), base_aux_head(z_b[mb]), yb_t[mb], args.base_replay, focal=args.focal_base_replay)
+                if use_b_al and spb_v is not None:
+                    zvl_sc_b = vlm_pack["sp_vlm"][sc_b]
+                    sp_bt = torch.from_numpy(spb_v[kidx_b]).long()
+                    m_in_b = (sp_bt >= 0) & (sp_bt < zvl_sc_b.shape[0])
+                    if m_in_b.any():
+                        zvl_kb = zvl_sc_b[sp_bt[m_in_b]].float().to(device)
+                        m_nzb = zvl_kb.norm(dim=-1) > 0.1
+                        if m_nzb.any():
+                            z3_pb = F.normalize(model.vlm_proj(z_b[m_in_b.to(device)][m_nzb]), dim=-1)
+                            zv_rb = F.normalize(zvl_kb[m_nzb], dim=-1)
+                            zv_tb = F.normalize(zv_rb - mu_vlm_dev, dim=-1) if mu_vlm_dev is not None else zv_rb
+                            loss_rep = loss_rep + (0.5 * args.vlm_align * min(1.0, float(step) / 100.0)) * (1.0 - (z3_pb * zv_tb).sum(dim=-1)).mean()
                 loss_rep.backward()
                 bv = float(loss_rep.item())
                 bg_loss_val += bv; tot_loss_val += bv

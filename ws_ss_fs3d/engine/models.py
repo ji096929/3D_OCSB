@@ -82,7 +82,15 @@ class FullBackbonePTv3(nn.Module):
         self.hooks = PTv3TrainHooks(backbone, layer=layer)
         head_classes = (self.num_base + self.num_novel) if self.num_base > 0 else (self.num_novel + 1)
         self.head = BalancedCosineHead(self.feat_dim, head_classes, scale=12.0)
-        self.vlm_proj = nn.Linear(self.feat_dim, vlm_dim, bias=False) if vlm_dim > 0 else None
+        if vlm_dim > 0:
+            self.vlm_proj = nn.Sequential(
+                nn.Linear(self.feat_dim, vlm_dim),
+                nn.LayerNorm(vlm_dim),
+                nn.GELU(),
+                nn.Linear(vlm_dim, vlm_dim, bias=False),
+            )
+        else:
+            self.vlm_proj = None
 
     def extract_feat(self, batch: dict) -> torch.Tensor:
         _ = self.backbone(batch)

@@ -282,10 +282,12 @@ def run_ctb_bridging(
         st_m = (st_raw - st_raw.mean(dim=1, keepdim=True)) * sc_t + s_init.mean(dim=1, keepdim=True)
         sim_3d_base = (p3_fg @ P3_bg.T).max(dim=1).values
         s_cal = s_init.clone()
+        sup_cls_weights = []
         for c in range(N):
-            w_t = float(torch.clamp((sim_3d_base[c] - 0.58) / 0.22, 0.0, 0.85).item())
+            w_t = float(torch.clamp((sim_3d_base[c] - 0.55) / 0.18, 0.0, 1.0).item())
             if w_t > 0.0:
                 s_cal[:, B + c] = (1.0 - w_t) * s_init[:, B + c] + w_t * st_m[:, B + c]
+            sup_cls_weights.append(max(0.15, 1.0 - w_t))
 
         P_tgt = F.softmax(s_cal / temp_init, dim=1)
         top2 = torch.topk(P_tgt, k=2, dim=1).values
@@ -301,8 +303,11 @@ def run_ctb_bridging(
                 sim_j = 0.5 * (z3_u[sub] @ db3_s.T + zvl_u_n[sub] @ dbv_s.T)
                 hn = torch.topk(sim_j, k=min(16, dbv_s.shape[0]), dim=1).values.mean(dim=1)
                 w_u[sub] = w_u[sub] * torch.exp(-5.0 * F.relu(hn - 0.62))
-        sup_cls_idx = [torch.nonzero(y_sup == c, as_tuple=False).squeeze(-1) for c in range(B, C)]
-        sup_cls_idx = [x for x in sup_cls_idx if x.numel() > 0]
+        sup_cls_pairs = []
+        for c_i in range(N):
+            ci = torch.nonzero(y_sup == (B + c_i), as_tuple=False).squeeze(-1)
+            if ci.numel() > 0:
+                sup_cls_pairs.append((ci, sup_cls_weights[c_i]))
         idx_val = torch.nonzero(val_u, as_tuple=False).squeeze(-1)
 
     # Scale transductive optimization steps to dataset superpoint count (~4 epochs max -> prevents small-dataset overfit)
@@ -334,9 +339,10 @@ def run_ctb_bridging(
             loss_u = loss_u + 1.5 * F.relu(0.004 - p_bar_nv).sum()
 
             loss_s = torch.tensor(0.0, device=device)
-            if sup_cls_idx:
+            if sup_cls_pairs:
                 lg_s = model(X3_sup, Xvl_sup)
-                loss_s = sum(F.cross_entropy(lg_s[ci], y_sup[ci]) for ci in sup_cls_idx) / float(len(sup_cls_idx))
+                w_tot = sum(wc for _, wc in sup_cls_pairs)
+                loss_s = sum(wc * F.cross_entropy(lg_s[ci], y_sup[ci]) for ci, wc in sup_cls_pairs) / max(1e-6, w_tot)
             if X3_neg.shape[0] > 0:
                 idx_sn = torch.randint(0, X3_neg.shape[0], (min(2048, X3_neg.shape[0]),), device=device)
                 lg_sn = model(X3_neg[idx_sn], Xvl_neg[idx_sn])
@@ -365,6 +371,8 @@ def run_ctb_bridging(
         P_joint = F.softmax(lg_all, dim=1)
         if use_diff:
             P_joint = intra_scene_diffusion(P_joint, z3_u, zvl_u_n, offs)
+        # Mild temperature sharpening (T=0.75) sharpens interior posteriors while preserving boundary uncertainty
+        P_joint = F.softmax(torch.log(P_joint.clamp_min(1e-6)) / 0.75, dim=1)
         P11 = torch.cat([P_joint[:, :B].sum(dim=1, keepdim=True), P_joint[:, B:]], dim=1)
         conf, pred = P11.max(dim=1)
         val_np = val_u.detach().cpu().numpy()
