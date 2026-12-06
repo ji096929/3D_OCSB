@@ -40,7 +40,14 @@ from pointcept.datasets.transform import GridSample, CenterShift, NormalizeColor
 from pointcept.models.losses.lovasz import LovaszLoss
 from ws_ss_fs3d.core.ptv3_extractor import build_ptv3_model
 from ws_ss_fs3d.core.eval import map_raw_to_novel_labels
-from ws_ss_fs3d.core.aug3d import base_voxelize_and_crop, apply_strong_3d_aug
+from ws_ss_fs3d.core.superpoints import apply_spatial_adj_completion
+from ws_ss_fs3d.core.aug3d import (
+    base_voxelize_and_crop,
+    apply_weak_3d_aug,
+    apply_strong_3d_aug,
+    build_support_instance_bank,
+    paste_support_instances,
+)
 from ws_ss_fs3d.baselines.train_full_ptv3_s1 import (
     FullBackbonePTv3,
     load_raw_scene,
@@ -65,17 +72,22 @@ from ws_ss_fs3d.ocsb_v2.ablate_zero_train import load_adapt_scene, gpu_cosine_km
 from ws_ss_fs3d.ocsb_v2.export_mp_ablation import (
     dedup_protos,
     build_clean_support_multiprotos,
+    expand_sub_banks_from_bridges,
     run_ocsb_nodz_atg,
 )
 
 
-def fg_bg_decoupled_weighted_ce(logits: torch.Tensor, target: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+def fg_bg_decoupled_weighted_ce(logits: torch.Tensor, target: torch.Tensor, weight: torch.Tensor, gce_q: float = 0.0) -> torch.Tensor:
     """Separately normalizes foreground and background weighted CE so high-prob BG cannot overwhelm lower-prob FG."""
     m_fg = (target > 0) & (weight > 0)
     m_bg = (target == 0) & (weight > 0)
     terms = []
     if m_fg.any():
-        ce_fg = F.cross_entropy(logits[m_fg], target[m_fg], reduction="none")
+        if gce_q > 0.0:
+            p_t = F.softmax(logits[m_fg], dim=-1).gather(1, target[m_fg].unsqueeze(1)).squeeze(1).clamp_min(1e-6)
+            ce_fg = (1.0 - p_t.pow(gce_q)) / gce_q
+        else:
+            ce_fg = F.cross_entropy(logits[m_fg], target[m_fg], reduction="none")
         w_fg = weight[m_fg]
         terms.append((ce_fg * w_fg).sum() / w_fg.sum().clamp_min(1e-6))
     if m_bg.any():
@@ -85,6 +97,41 @@ def fg_bg_decoupled_weighted_ce(logits: torch.Tensor, target: torch.Tensor, weig
     if not terms:
         return logits.sum() * 0.0
     return sum(terms) / float(len(terms))
+
+
+def build_neg_bitmask(p_sp: np.ndarray, P_bar: torch.Tensor, num_novel: int, th: float = 0.005) -> np.ndarray:
+    """Packs per-superpoint negative learning class bitmask (bit c-1 = 1 iff ignored & P_bar[:, c] < th)."""
+    pb = P_bar.detach().cpu().numpy()
+    ign = p_sp < 0
+    mask = np.zeros(p_sp.shape[0], dtype=np.int32)
+    for c in range(1, num_novel + 1):
+        m = ign & (pb[:, c] < th)
+        mask[m] |= (1 << (c - 1))
+    return mask
+
+
+def apply_dual_space_filter(p_sp: np.ndarray, w_sp: np.ndarray, role_sp: np.ndarray, out_raw: dict, out_zca: dict, num_novel: int):
+    """Prunes severe Raw-vs-ZCAu disagreements and replaces coin-flip P_bar_raw weight with sqrt(P_raw * P_zca)."""
+    pr = out_raw["P_bar"].detach().cpu().numpy()
+    pz = out_zca["P_bar"].detach().cpu().numpy()
+    cz = out_zca["c_bar_hat"].detach().cpu().numpy()
+    p_new, w_new, r_new = p_sp.copy(), w_sp.copy(), role_sp.copy()
+    for c in range(1, num_novel + 1):
+        mc = p_new == c
+        if not mc.any():
+            continue
+        drop = mc & (cz != c) & (pz[:, c] < 0.10)
+        keep = mc & (~drop)
+        if drop.any():
+            p_new[drop] = -1
+            w_new[drop] = 0.0
+            r_new[drop] = -1
+        if keep.any():
+            gm = np.sqrt(np.clip(pr[keep, c] * pz[keep, c], 0.0, 1.0)).astype(np.float32)
+            # Preserve existing relative scale factor (e.g. fg_damp / beta_omit) while swapping P_raw -> sqrt(P_raw*P_zca)
+            ratio = gm / np.maximum(pr[keep, c], 1e-4)
+            w_new[keep] = np.clip(w_new[keep] * ratio, 0.01, 1.0).astype(np.float32)
+    return p_new, w_new, r_new
 
 
 def export_sp_labels_with_roles(
@@ -321,6 +368,11 @@ def refresh_ocsb_from_teacher(
     use_mp: bool = False,
     abs_prob_weight: bool = False,
     fg_damp: bool = True,
+    bridge_mp_expand: bool = False,
+    wb_all_pos: bool = False,
+    zcau_eps: float = 0.0,
+    dual_csls_w: bool = False,
+    edge_map: dict = None,
     tau: float = 0.15,
     neg_quantile: float = 0.999,
 ):
@@ -432,7 +484,15 @@ def refresh_ocsb_from_teacher(
         out = run_ocsb_nodz_atg(
             z_u, val_u, p_fg, sub_banks_r, P10, neg_ctrl,
             tau=tau, kappa=1.0, neg_quantile=neg_quantile, top_k_neg=32, top_k_bridge=16,
+            wb_all_pos=wb_all_pos, zcau_eps=zcau_eps,
         )
+        if bridge_mp_expand and k_shot == 1:
+            sub_banks_exp = expand_sub_banks_from_bridges(z_u, out, p_fg, k_clusters=3, min_cluster_sz=3)
+            out = run_ocsb_nodz_atg(
+                z_u, val_u, p_fg, sub_banks_exp, P10, neg_ctrl,
+                tau=tau, kappa=1.0, neg_quantile=neg_quantile, top_k_neg=32, top_k_bridge=16,
+                wb_all_pos=wb_all_pos, zcau_eps=zcau_eps,
+            )
     else:
         out = run_ocsb_v2(
             z_u, val_u, p_fg, P10, neg_ctrl,
@@ -442,18 +502,32 @@ def refresh_ocsb_from_teacher(
         out, val_u, num_novel, sp_vox,
         beta_omit=beta_omit, bg_ratio=bg_ratio, use_mp_tiered=use_mp, abs_prob_weight=abs_prob_weight, fg_damp=fg_damp,
     )
+    if dual_csls_w and use_mp:
+        out_z = run_ocsb_nodz_atg(
+            z_u, val_u, p_fg, sub_banks_r, P10, neg_ctrl,
+            tau=tau, kappa=1.0, neg_quantile=neg_quantile, top_k_neg=32, top_k_bridge=16,
+            wb_all_pos=wb_all_pos, zcau_eps=0.15,
+        )
+        p_sp, w_sp, role_sp = apply_dual_space_filter(p_sp, w_sp, role_sp, out, out_z, num_novel)
+        del out_z
+    neg_bits = build_neg_bitmask(p_sp, out["P_bar"], num_novel, th=0.005)
     aud = audit_bank(out, p_sp, sp_gt_all, u_list, offsets, fold, num_novel)
 
     sp_bank = {}
+    neg_bank = {}
     for i, sc in enumerate(u_scans):
         off, ed = offsets[i], offsets[i + 1]
         sp_bank[sc] = (p_sp[off:ed].copy(), w_sp[off:ed].copy(), role_sp[off:ed].copy())
+        neg_bank[sc] = neg_bits[off:ed].copy()
+    if edge_map:
+        z_sp_map_r = {sc: z_u_l[i].numpy() for i, sc in enumerate(u_scans)}
+        sp_bank = apply_spatial_adj_completion(sp_bank, z_sp_map_r, edge_map, num_novel)
 
     hard_negs = build_hard_neg_bank(p_fg, neg_ctrl, top_k=32)
     del z_u, val_u, out
     torch.cuda.empty_cache()
     aud["refresh_sec"] = round(time.time() - t0, 1)
-    return sp_bank, P10.detach(), p_fg.detach(), hard_negs, aud
+    return sp_bank, neg_bank, P10.detach(), p_fg.detach(), hard_negs, aud
 
 
 def main():
@@ -487,6 +561,23 @@ def main():
     ap.add_argument("--abs-prob-weight", action="store_true", help="Use raw post-bridge probability P_bar as pointwise loss weight (no q75/clip)")
     ap.add_argument("--decoupled-u-ce", action="store_true", help="Use FG/BG separately normalized weighted CE on unlabeled scenes")
     ap.add_argument("--no-fg-damp", action="store_true", help="Disable sqrt(median/N_c) damping on oversized foreground classes")
+    ap.add_argument("--bridge-mp-expand", action="store_true", help="Expand 1-shot sub-prototypes with K-means centroids of validated bridges")
+    ap.add_argument("--wb-all-pos", action="store_true", help="Compute bridge weight w_B over all non-bridge superpoints with positive counterfactual gain")
+    ap.add_argument("--zcau-eps", type=float, default=0.0, help="Uncentered second-moment ZCA shrinkage whitening eps before bridging (0=off, e.g. 0.15)")
+    ap.add_argument("--zcau-step0-only", action="store_true", help="Apply ZCAu whitening only at Step-0 frozen base backbone (not at Step-350 adapted EMA teacher)")
+    ap.add_argument("--online-fill-after", type=int, default=0, help="After this step, fill ignored (-1) unlabeled points with high-conf EMA teacher predictions (0=off)")
+    ap.add_argument("--online-fill-tau", type=float, default=0.90, help="Confidence threshold for EMA teacher online fill on ignored (-1) points")
+    ap.add_argument("--copy-paste", type=int, default=0, help="Number of clean support novel instances to paste into each unlabeled scene (0=off)")
+    ap.add_argument("--cp-prob", type=float, default=1.0, help="Probability of applying copy-paste per unlabeled scene")
+    ap.add_argument("--cp-max-pts", type=int, default=4096, help="Max voxelized points per pasted support instance")
+    ap.add_argument("--spatial-adj", action="store_true", help="Enable 2-hop intra-scene 3D superpoint physical adjacency completion on ignored (-1) superpoints")
+    ap.add_argument("--edge-dir", default="", help="Dir containing precomputed {scene_id}.npz spatial adjacency edges")
+    ap.add_argument("--oracle-ub", default="none", choices=["none", "clean_covered", "all_sp"], help="Diagnostic upper-bound mode only")
+    ap.add_argument("--base-replay", type=float, default=0.0, help="Clean 40% D_base base-as-BG replay + aux base head weight (0=off, e.g. 0.25)")
+    ap.add_argument("--focal-base-replay", action="store_true", help="Use Focal (1-p_bg)^2 * (-log p_bg) for base-as-BG replay so easy BG does not shift global BG bias")
+    ap.add_argument("--u-gce", type=float, default=0.0, help="Generalized Cross-Entropy q on unlabeled foreground (0=standard CE, e.g. 0.7)")
+    ap.add_argument("--neg-learn", type=float, default=0.0, help="U2PL/LASS3D negative learning weight on ignored (-1) points (0=off, e.g. 0.2)")
+    ap.add_argument("--dual-csls-w", action="store_true", help="Prune Raw-vs-ZCAu disagreements and weight FG by sqrt(P_raw * P_zca)")
     ap.add_argument("--dbase-sample", type=int, default=120, help="Stratified D_base scans per EMA refresh")
     ap.add_argument("--eval-every", type=int, default=0)
     ap.add_argument("--out-json", required=True)
@@ -603,7 +694,10 @@ def main():
     sp_vox0 = np.concatenate([np.bincount(it["v_sp"], minlength=int(it["n_sp"])) for it in u_l], axis=0)
 
     if args.use_mp:
-        out0 = run_ocsb_nodz_atg(z_u0, val_u0, p_fg_ema, sub_banks0, P10_ema, neg_0, tau=0.15, kappa=1.0, neg_quantile=0.999, top_k_neg=32, top_k_bridge=16)
+        out0 = run_ocsb_nodz_atg(z_u0, val_u0, p_fg_ema, sub_banks0, P10_ema, neg_0, tau=0.15, kappa=1.0, neg_quantile=0.999, top_k_neg=32, top_k_bridge=16, wb_all_pos=args.wb_all_pos, zcau_eps=args.zcau_eps)
+        if args.bridge_mp_expand and args.shot == 1:
+            sub_banks0_exp = expand_sub_banks_from_bridges(z_u0, out0, p_fg_ema, k_clusters=3, min_cluster_sz=3)
+            out0 = run_ocsb_nodz_atg(z_u0, val_u0, p_fg_ema, sub_banks0_exp, P10_ema, neg_0, tau=0.15, kappa=1.0, neg_quantile=0.999, top_k_neg=32, top_k_bridge=16, wb_all_pos=args.wb_all_pos, zcau_eps=args.zcau_eps)
     else:
         out0 = run_ocsb_v2(z_u0, val_u0, p_fg_ema, P10_ema, neg_0, tau=0.15, kappa=1.0, neg_quantile=0.999, top_k_neg=32, top_k_bridge=16)
     p_sp0, w_sp0, role_sp0 = export_sp_labels_with_roles(
@@ -611,11 +705,45 @@ def main():
         beta_omit=args.beta_omit, bg_ratio=args.bg_ratio_init,
         use_mp_tiered=args.use_mp, abs_prob_weight=args.abs_prob_weight, fg_damp=(not args.no_fg_damp),
     )
+    if args.dual_csls_w and args.use_mp:
+        out0_z = run_ocsb_nodz_atg(z_u0, val_u0, p_fg_ema, sub_banks0, P10_ema, neg_0, tau=0.15, kappa=1.0, neg_quantile=0.999, top_k_neg=32, top_k_bridge=16, wb_all_pos=args.wb_all_pos, zcau_eps=0.15)
+        p_sp0, w_sp0, role_sp0 = apply_dual_space_filter(p_sp0, w_sp0, role_sp0, out0, out0_z, num_novel)
+        del out0_z
+    neg_bits0 = build_neg_bitmask(p_sp0, out0["P_bar"], num_novel, th=0.005)
     aud0 = audit_bank(out0, p_sp0, sp_gt0, u_l, offs, args.fold, num_novel)
     sp_bank = {}
+    neg_bank = {}
     for i, sc in enumerate(u_scenes):
         off, ed = offs[i], offs[i + 1]
-        sp_bank[sc] = (p_sp0[off:ed].copy(), w_sp0[off:ed].copy(), role_sp0[off:ed].copy())
+        p_c, w_c, r_c = p_sp0[off:ed].copy(), w_sp0[off:ed].copy(), role_sp0[off:ed].copy()
+        if args.oracle_ub != "none":
+            gt_sc = u_map[sc]["sp_gt"].astype(np.int8)
+            if args.oracle_ub == "clean_covered":
+                cov = (p_c >= 0) & (gt_sc >= 0)
+                p_c = np.where(cov, gt_sc, np.int8(-1))
+                w_c = np.where(cov, np.float32(1.0), np.float32(0.0))
+                r_c = np.where(cov & (gt_sc > 0), np.int8(1), np.where(cov, np.int8(0), np.int8(-1)))
+            elif args.oracle_ub == "all_sp":
+                cov = gt_sc >= 0
+                p_c = np.where(cov, gt_sc, np.int8(-1))
+                w_c = np.where(cov, np.float32(1.0), np.float32(0.0))
+                r_c = np.where(cov & (gt_sc > 0), np.int8(1), np.where(cov, np.int8(0), np.int8(-1)))
+        sp_bank[sc] = (p_c, w_c, r_c)
+        neg_bank[sc] = neg_bits0[off:ed].copy()
+    edge_map = {}
+    if args.spatial_adj and args.edge_dir:
+        for sc in u_scenes:
+            ep = os.path.join(args.edge_dir, f"{sc}.npz")
+            if os.path.exists(ep):
+                ez = np.load(ep)
+                edge_map[sc] = dict(
+                    edge_src=ez["edge_src"].astype(np.int32),
+                    edge_dst=ez["edge_dst"].astype(np.int32),
+                    edge_contact=ez["edge_contact"].astype(np.int32),
+                    edge_normal_cos=ez["edge_normal_cos"].astype(np.float32),
+                )
+        z_sp_map0 = {sc: z_l[i].numpy() for i, sc in enumerate(u_scenes)}
+        sp_bank = apply_spatial_adj_completion(sp_bank, z_sp_map0, edge_map, num_novel)
     hard_neg_ema = build_hard_neg_bank(p_fg_ema, neg_0, top_k=32)
     del ck_prep, z_u0, val_u0, out0, neg_0
     torch.cuda.empty_cache()
@@ -644,6 +772,11 @@ def main():
     teacher.eval()
 
     enc_params, dec_params, head_params = [], [], list(model.head.parameters())
+    base_aux_head = None
+    base_id_lut = {int(b): idx for idx, b in enumerate(base_ids)}
+    if args.base_replay > 0.0:
+        base_aux_head = torch.nn.Linear(model.feat_dim, len(base_ids)).to(device)
+        head_params.extend(list(base_aux_head.parameters()))
     for name, p in model.backbone.named_parameters():
         p.requires_grad = True
         if name.startswith("dec."):
@@ -677,23 +810,34 @@ def main():
     print(
         f"[START_SINGLE_STAGE] F{args.fold} k{args.shot} {args.layer} steps={args.steps}x{args.grad_accum} "
         f"refresh={sorted(refresh_set)} beta_omit={args.beta_omit} sel_w={args.sel_weight} "
-        f"bg={args.bg_ratio_init}->{args.bg_ratio_refresh} mp={args.use_mp} absP={args.abs_prob_weight} preload={time.time()-t0:.1f}s",
+        f"bg={args.bg_ratio_init}->{args.bg_ratio_refresh} mp={args.use_mp} absP={args.abs_prob_weight} "
+        f"online_fill={args.online_fill_after}@{args.online_fill_tau} preload={time.time()-t0:.1f}s",
         flush=True,
     )
 
-    def _prep_u_sample(sc_u_id, p_sp_sc, w_sp_sc, role_sp_sc, vsp_arr, inv_path, sub_seed):
+    sup_inst_bank = build_support_instance_bank(sup_scenes, num_novel, grid_size=0.02, max_pts=args.cp_max_pts) if args.copy_paste > 0 else {}
+
+    def _prep_u_sample(sc_u_id, p_sp_sc, w_sp_sc, role_sp_sc, neg_sp_sc, vsp_arr, inv_path, sub_seed):
         sub_rng = np.random.default_rng(sub_seed)
         c_u, col_u, nrm_u, _, _ = load_raw_scene("train", sc_u_id)
         inv = np.load(inv_path)["inverse_idx"]
         p_enc = np.where((p_sp_sc > 0) & (role_sp_sc == 2), p_sp_sc.astype(np.int32) + 100, p_sp_sc.astype(np.int32))
+        if args.neg_learn > 0.0:
+            # Encode negative bitmask into negative label values: -(bitmask + 10) for ignored points with mask > 0
+            p_enc = np.where((p_sp_sc < 0) & (neg_sp_sc > 0), -(neg_sp_sc.astype(np.int32) + 10), p_enc)
         lbl_u = p_enc[vsp_arr][inv]
         wt_u = w_sp_sc[vsp_arr][inv].astype(np.float32)
         cu_v, colu_v, noru_v, lblu_v, wu_v = voxelize_crop_with_weights(
             c_u, col_u, nrm_u, lbl_u, wt_u, point_max=65536, rng=sub_rng, center_on_fg=False,
         )
+        if args.copy_paste > 0 and sup_inst_bank and sub_rng.random() < args.cp_prob:
+            cu_v, colu_v, noru_v, lblu_v, wu_v = paste_support_instances(
+                cu_v, colu_v, noru_v, lblu_v, wu_v, sup_inst_bank, n_paste=args.copy_paste, rng=sub_rng,
+            )
         aug_st = apply_strong_3d_aug(cu_v, colu_v, noru_v, rng=sub_rng)
+        aug_w = apply_weak_3d_aug(cu_v, colu_v, noru_v, rng=sub_rng) if args.online_fill_after > 0 else None
         kidx = aug_st["keep_idx"]
-        return aug_st, lblu_v[kidx], wu_v[kidx]
+        return aug_st, aug_w, kidx, lblu_v[kidx], wu_v[kidx]
 
     u_pool = ThreadPoolExecutor(max_workers=2)
     u_prefetch_q = deque()
@@ -708,9 +852,10 @@ def main():
         u_ptr += 1
         u_seed_ctr += 1
         p_sp_sc, w_sp_sc, role_sp_sc = sp_bank[sc_u_id]
+        neg_sp_sc = neg_bank[sc_u_id]
         inv_path = os.path.join(args.cache_dir, "train", f"{sc_u_id}.npz")
         u_prefetch_q.append(
-            u_pool.submit(_prep_u_sample, sc_u_id, p_sp_sc, w_sp_sc, role_sp_sc, u_map[sc_u_id]["v_sp"], inv_path, u_seed_ctr)
+            u_pool.submit(_prep_u_sample, sc_u_id, p_sp_sc, w_sp_sc, role_sp_sc, neg_sp_sc, u_map[sc_u_id]["v_sp"], inv_path, u_seed_ctr)
         )
 
     for _ in range(4):
@@ -718,15 +863,28 @@ def main():
 
     for step in range(1, args.steps + 1):
         # Periodic in-memory EMA teacher refresh (NO restart, NO optimizer reset!)
-        if step in refresh_set:
+        if step in refresh_set and args.oracle_ub != "all_sp":
             while u_prefetch_q:
                 u_prefetch_q.popleft().cancel()
-            sp_bank, P10_ema, p_fg_ema, hard_neg_ema, aud_r = refresh_ocsb_from_teacher(
+            sp_bank, neg_bank, P10_ema, p_fg_ema, hard_neg_ema, aud_r = refresh_ocsb_from_teacher(
                 teacher, base_scans_refresh, base_ids, sp_obj, novel_ids,
                 u_scenes, u_map, args.full_cache_dir, args.fold, num_novel, args.shot,
                 device, beta_omit=args.beta_omit, bg_ratio=args.bg_ratio_refresh,
-                use_mp=args.use_mp, abs_prob_weight=args.abs_prob_weight, fg_damp=(not args.no_fg_damp), tau=0.15, neg_quantile=0.999,
+                use_mp=args.use_mp, abs_prob_weight=args.abs_prob_weight, fg_damp=(not args.no_fg_damp),
+                bridge_mp_expand=args.bridge_mp_expand, wb_all_pos=args.wb_all_pos,
+                zcau_eps=(0.0 if args.zcau_step0_only else args.zcau_eps), dual_csls_w=args.dual_csls_w,
+                edge_map=(edge_map if args.spatial_adj else None), tau=0.15, neg_quantile=0.999,
             )
+            if args.oracle_ub == "clean_covered":
+                for sc in u_scenes:
+                    p_c, w_c, r_c = sp_bank[sc]
+                    gt_sc = u_map[sc]["sp_gt"].astype(np.int8)
+                    cov = (p_c >= 0) & (gt_sc >= 0)
+                    sp_bank[sc] = (
+                        np.where(cov, gt_sc, np.int8(-1)),
+                        np.where(cov, np.float32(1.0), np.float32(0.0)),
+                        np.where(cov & (gt_sc > 0), np.int8(1), np.where(cov, np.int8(0), np.int8(-1))),
+                    )
             for _ in range(4):
                 _submit_next_u()
             refresh_audits.append(dict(step=step, **aud_r))
@@ -771,18 +929,43 @@ def main():
 
             # 2. Unlabeled U branch (L_omit + unlabeled L_select, async prefetched)
             if eff_u_scale > 0.0:
-                aug_st, lblu_k, wu_k = u_prefetch_q.popleft().result()
+                aug_st, aug_w, kidx_u, lblu_k, wu_k = u_prefetch_q.popleft().result()
                 _submit_next_u()
                 y_u_raw = torch.from_numpy(lblu_k).long().to(device)
                 is_role1 = (y_u_raw > 0) & (y_u_raw < 100)
-                y_u = torch.where(y_u_raw >= 100, y_u_raw - 100, y_u_raw)
+                neg_mask_u = torch.where(y_u_raw <= -10, -(y_u_raw + 10), torch.zeros_like(y_u_raw))
+                y_u = torch.where(y_u_raw >= 100, y_u_raw - 100, torch.where(y_u_raw < 0, torch.full_like(y_u_raw, -1), y_u_raw))
                 w_u = torch.from_numpy(wu_k).float().to(device)
 
-                if ((y_u >= 0) & (w_u > 0)).any():
+                if args.online_fill_after > 0 and step > args.online_fill_after and aug_w is not None:
+                    teacher.eval()
+                    with torch.no_grad():
+                        pw = F.softmax(teacher(to_batch(aug_w, device)), dim=-1)
+                        conf_w, pred_w = pw.max(dim=-1)
+                    kidx_t = torch.from_numpy(kidx_u).long().to(device)
+                    conf_w_k = conf_w[kidx_t].detach()
+                    pred_w_k = pred_w[kidx_t].detach()
+                    fill_m = (y_u < 0) & (conf_w_k >= args.online_fill_tau)
+                    if fill_m.any():
+                        y_u = torch.where(fill_m, pred_w_k, y_u)
+                        w_u = torch.where(fill_m, conf_w_k, w_u)
+                    del pw, conf_w, pred_w, kidx_t, conf_w_k, pred_w_k, fill_m
+
+                has_pos = ((y_u >= 0) & (w_u > 0)).any()
+                has_nl = (args.neg_learn > 0.0) and (neg_mask_u > 0).any()
+                if has_pos or has_nl:
                     z_u = model.extract_feat(to_batch(aug_st, device))
                     lg_u = model.head(z_u)
-                    u_ce = fg_bg_decoupled_weighted_ce(lg_u, y_u, w_u) if args.decoupled_u_ce else weighted_pointwise_ce(lg_u, y_u, w_u)
-                    loss_u = eff_u_scale * u_ce
+                    loss_u = lg_u.sum() * 0.0
+                    if has_pos:
+                        u_ce = fg_bg_decoupled_weighted_ce(lg_u, y_u, w_u, gce_q=args.u_gce) if args.decoupled_u_ce else weighted_pointwise_ce(lg_u, y_u, w_u)
+                        loss_u = loss_u + eff_u_scale * u_ce
+                    if has_nl:
+                        nl_idx = neg_mask_u > 0
+                        bits = (neg_mask_u[nl_idx].unsqueeze(1) & (1 << torch.arange(num_novel, device=device)).unsqueeze(0)) > 0
+                        p_nl = F.softmax(lg_u[nl_idx], dim=-1)[:, 1:]
+                        nl_loss = -(torch.log((1.0 - p_nl).clamp_min(1e-6)) * bits.float()).sum() / bits.float().sum().clamp_min(1.0)
+                        loss_u = loss_u + (args.neg_learn * eff_u_scale) * nl_loss
                     if args.sel_weight > 0 and (is_role1 & (w_u > 0)).any():
                         w_sel_u = torch.where(is_role1, w_u, torch.zeros_like(w_u))
                         l_sel_u = selective_feature_loss(z_u, y_u, w_sel_u, p_fg_ema, P10_ema, hard_neg_ema, tau_con=args.tau_con)
@@ -791,6 +974,35 @@ def main():
                     (loss_u / float(args.grad_accum)).backward()
                     tot_loss_val += float(loss_u.item()) / float(args.grad_accum)
                     del z_u, lg_u, loss_u
+
+        # 3. Optional Clean 40% D_base Base-as-BG Replay + Auxiliary Base Head (STRICTLY base_ids only, ZERO novel labels!)
+        if args.base_replay > 0.0 and len(all_base_scans) > 0:
+            sc_b = all_base_scans[int(rng.integers(0, len(all_base_scans)))]
+            cb, colb, nrmb, raw_b, _ = load_raw_scene("train", sc_b)
+            yb = np.full(raw_b.shape[0], -1, dtype=np.int32)
+            for orig_id, b_idx in base_id_lut.items():
+                yb[raw_b == orig_id] = b_idx
+            cb_v, colb_v, norb_v, yb_v = base_voxelize_and_crop(
+                cb, colb, nrmb, yb, point_max=65536, rng=rng, center_on_fg=False,
+            )
+            aug_b = apply_strong_3d_aug(cb_v, colb_v, norb_v, rng=rng)
+            yb_t = torch.from_numpy(yb_v[aug_b["keep_idx"]]).long().to(device)
+            mb = yb_t >= 0
+            if mb.any():
+                z_b = model.extract_feat(to_batch(aug_b, device))
+                lg_b_nov = model.head(z_b[mb])
+                if args.focal_base_replay:
+                    p_bg = F.softmax(lg_b_nov, dim=-1)[:, 0].clamp_min(1e-6)
+                    loss_bg0 = (((1.0 - p_bg) ** 2) * (-torch.log(p_bg))).mean()
+                    loss_baux = F.cross_entropy(base_aux_head(z_b[mb]), yb_t[mb])
+                    loss_rep = args.base_replay * loss_bg0 + 0.25 * loss_baux
+                else:
+                    loss_bg0 = F.cross_entropy(lg_b_nov, torch.zeros_like(yb_t[mb]))
+                    loss_baux = F.cross_entropy(base_aux_head(z_b[mb]), yb_t[mb])
+                    loss_rep = args.base_replay * (loss_bg0 + 0.5 * loss_baux)
+                loss_rep.backward()
+                tot_loss_val += float(loss_rep.item())
+                del z_b, lg_b_nov, loss_bg0, loss_baux, loss_rep
 
         if not grad_checked:
             enc_gn = sum(float(p.grad.abs().sum().item()) for p in enc_params if p.grad is not None)

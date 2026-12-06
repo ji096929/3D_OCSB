@@ -169,3 +169,65 @@ def build_spatial_adjacency(
         edge_contact=cnt,
         edge_normal_cos=ncos,
     )
+
+
+def apply_spatial_adj_completion(
+    sp_bank: dict,
+    z_sp_map: dict,
+    edge_map: dict,
+    num_novel: int,
+    min_score: float = 0.35,
+    min_fsim: float = 0.55,
+) -> dict:
+    """2-hop intra-scene 3D superpoint physical adjacency completion on ignored (-1) superpoints only.
+
+    Seeds strictly from bridge-verified (role == 1) foreground superpoints; never overwrites
+    existing foreground or background labels; marks newly completed superpoints as role == 2.
+    """
+    out = {}
+    for sc, (p_sp, w_sp, role_sp) in sp_bank.items():
+        p_new = p_sp.copy()
+        w_new = w_sp.copy()
+        r_new = role_sp.copy()
+        ed = edge_map.get(sc, None)
+        zf = z_sp_map.get(sc, None)
+        if ed is None or zf is None or ed["edge_src"].size == 0:
+            out[sc] = (p_new, w_new, r_new)
+            continue
+        n_sp = p_new.shape[0]
+        src, dst = ed["edge_src"], ed["edge_dst"]
+        valid_e = (src < n_sp) & (dst < n_sp)
+        if not valid_e.any():
+            out[sc] = (p_new, w_new, r_new)
+            continue
+        src, dst = src[valid_e], dst[valid_e]
+        ncos = np.clip(ed["edge_normal_cos"][valid_e], 0.0, 1.0)
+        cnt_w = np.minimum(ed["edge_contact"][valid_e].astype(np.float32) / 10.0, 1.0)
+        f_sim = np.clip((zf[src] * zf[dst]).sum(axis=1), 0.0, 1.0)
+        edge_w = np.where(f_sim >= min_fsim, f_sim * (0.4 + 0.6 * ncos) * (0.5 + 0.5 * cnt_w), 0.0).astype(np.float32)
+        if not (edge_w > 0).any():
+            out[sc] = (p_new, w_new, r_new)
+            continue
+
+        cur = np.zeros((n_sp, num_novel), dtype=np.float32)
+        for c in range(1, num_novel + 1):
+            m = (p_new == c) & (r_new == 1)
+            if m.any():
+                cur[m, c - 1] = w_new[m]
+        if not (cur > 0).any():
+            out[sc] = (p_new, w_new, r_new)
+            continue
+        for hop in range(2):
+            decay = 0.85 if hop == 0 else 0.60
+            prop = np.zeros_like(cur)
+            np.maximum.at(prop, dst, cur[src] * (edge_w[:, None] * decay))
+            cur = np.maximum(cur, prop)
+        best_v = cur.max(axis=1)
+        best_c = cur.argmax(axis=1) + 1
+        fill = (p_new < 0) & (best_v >= min_score)
+        if fill.any():
+            p_new[fill] = best_c[fill].astype(np.int8)
+            w_new[fill] = best_v[fill].astype(np.float32)
+            r_new[fill] = 2
+        out[sc] = (p_new, w_new, r_new)
+    return out

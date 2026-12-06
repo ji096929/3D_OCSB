@@ -93,6 +93,47 @@ def build_clean_support_multiprotos(sup_items: list, mem_map: dict, num_novel: i
 
 
 @torch.no_grad()
+def expand_sub_banks_from_bridges(
+    z_sp: torch.Tensor,
+    res0: dict,
+    p_glob: torch.Tensor,
+    k_clusters: int = 3,
+    min_cluster_sz: int = 3,
+) -> list:
+    """Expands 1-shot prototypes with w_B-weighted K-means centroids of top-50% validated bridges."""
+    N = p_glob.shape[0]
+    banks = []
+    for c in range(1, N + 1):
+        pg = p_glob[c - 1]
+        b_idx = res0["bridges"][c]
+        wb = res0["w_B"][c]
+        keep = wb > 0
+        if b_idx.numel() == 0 or int(keep.sum().item()) < min_cluster_sz:
+            banks.append(pg.unsqueeze(0))
+            continue
+        b_valid, wb_valid = b_idx[keep], wb[keep]
+        k_top = max(min_cluster_sz, (wb_valid.numel() + 1) // 2)
+        ord_i = torch.argsort(wb_valid, descending=True)[:k_top]
+        cand_z = z_sp[b_valid[ord_i]]
+        cand_w = wb_valid[ord_i]
+        k_eff = min(k_clusters, max(1, cand_z.shape[0] // min_cluster_sz))
+        if k_eff <= 1:
+            c_mean = F.normalize((cand_z * cand_w.unsqueeze(1)).sum(dim=0), dim=-1)
+            banks.append(torch.stack([pg, c_mean], dim=0))
+            continue
+        km = gpu_cosine_kmeans(cand_z, k=k_eff, n_iter=20, seed=42 + c)
+        assign = (cand_z @ km.T).argmax(dim=1)
+        chosen = [pg]
+        for j in range(k_eff):
+            mj = assign == j
+            if int(mj.sum().item()) >= min_cluster_sz:
+                cj = F.normalize((cand_z[mj] * cand_w[mj].unsqueeze(1)).sum(dim=0), dim=-1)
+                chosen.append(cj)
+        banks.append(torch.stack(chosen, dim=0))
+    return banks
+
+
+@torch.no_grad()
 def score_fg_attn_glob(z: torch.Tensor, p_glob: torch.Tensor, sub_banks: list, tau: float = 0.15, tau_p: float = 0.15):
     cols = []
     for c in range(p_glob.shape[0]):
@@ -122,10 +163,28 @@ def run_ocsb_nodz_atg(
     top_k_bridge: int = 16,
     max_bridges: int = 2048,
     chunk_size: int = 4096,
+    wb_all_pos: bool = False,
+    zcau_eps: float = 0.0,
 ) -> dict:
     R = z_sp.shape[0]
     N = p_glob.shape[0]
     device = z_sp.device
+
+    if zcau_eps > 0.0:
+        z_ref = z_sp[valid_sp]
+        if z_ref.shape[0] > 1:
+            cov = (z_ref.T @ z_ref) / float(z_ref.shape[0] - 1)
+            ev, V = torch.linalg.eigh(cov)
+            ev = ev.clamp_min(0.0)
+            W_zca = (V * (ev + zcau_eps * ev.mean()).pow(-0.5).unsqueeze(0)) @ V.T
+            z_sp = F.normalize(z_sp @ W_zca, dim=-1)
+            p_glob = F.normalize(p_glob @ W_zca, dim=-1)
+            sub_banks = [F.normalize(sb @ W_zca, dim=-1) for sb in sub_banks]
+            p_bg_bank = F.normalize(p_bg_bank @ W_zca, dim=-1)
+            neg_controls = {
+                c: (F.normalize(v @ W_zca, dim=-1) if v.shape[0] > 0 else v)
+                for c, v in neg_controls.items()
+            }
 
     s0_bg = torch.logsumexp((z_sp @ p_bg_bank.T) / tau, dim=1)
     s_fg = score_fg_attn_glob(z_sp, p_glob, sub_banks, tau=tau, tau_p=tau)
@@ -159,6 +218,7 @@ def run_ocsb_nodz_atg(
     s_bar_cols = [s0[:, 0]]
     g_cols = [torch.zeros((R,), dtype=z_sp.dtype, device=device)]
     eta_dict = {}
+    sum_ag_dict = {}
 
     for c in range(1, N + 1):
         b_idx = bridges[c]
@@ -167,6 +227,7 @@ def run_ocsb_nodz_atg(
             s_bar_cols.append(s0[:, c])
             g_cols.append(torch.zeros((R,), dtype=z_sp.dtype, device=device))
             eta_dict[c] = torch.zeros((0,), dtype=z_sp.dtype, device=device)
+            sum_ag_dict[c] = torch.zeros((0,), dtype=z_sp.dtype, device=device)
             continue
 
         z_B = z_sp[b_idx]
@@ -203,6 +264,7 @@ def run_ocsb_nodz_atg(
         sp_to_b[b_idx] = torch.arange(Mb, device=device)
         s_bar_c = torch.empty((R,), dtype=z_sp.dtype, device=device)
         g_c = torch.empty((R,), dtype=z_sp.dtype, device=device)
+        sum_ag = torch.zeros((Mb,), dtype=z_sp.dtype, device=device)
         for st in range(0, R, chunk_size):
             ed = min(st + chunk_size, R)
             s0_Cr = s0[st:ed, c]
@@ -214,18 +276,26 @@ def run_ocsb_nodz_atg(
             if hs.any():
                 cols = torch.nonzero(hs, as_tuple=False).squeeze(-1)
                 V_pos[b_loc[cols], cols] = 0.0
+            non_b = (~is_bridge[st:ed, c]).to(z_sp.dtype)
             if top_k_bridge > 0 and Mb > top_k_bridge:
                 tk_v, tk_i = torch.topk(V_pos, k=top_k_bridge, dim=0)
                 tk_d = torch.gather(dBC, 0, tk_i)
                 alp = tk_v / (kappa + tk_v.sum(dim=0, keepdim=True))
                 s_bar_c[st:ed] = s0_Cr + (alp * tk_d).sum(dim=0)
-                g_c[st:ed] = (alp * tk_v).sum(dim=0)
+                g_ci = (alp * tk_v).sum(dim=0)
+                g_c[st:ed] = g_ci
+                if wb_all_pos:
+                    sum_ag.scatter_add_(0, tk_i.reshape(-1), (alp * (g_ci * non_b).unsqueeze(0)).reshape(-1))
             else:
                 alp = V_pos / (kappa + V_pos.sum(dim=0, keepdim=True))
                 s_bar_c[st:ed] = s0_Cr + (alp * dBC).sum(dim=0)
-                g_c[st:ed] = (alp * V_pos).sum(dim=0)
+                g_ci = (alp * V_pos).sum(dim=0)
+                g_c[st:ed] = g_ci
+                if wb_all_pos:
+                    sum_ag += (alp * (g_ci * non_b).unsqueeze(0)).sum(dim=1)
         s_bar_cols.append(s_bar_c)
         g_cols.append(g_c)
+        sum_ag_dict[c] = sum_ag
 
     s_bar = torch.stack(s_bar_cols, dim=1)
     g_mat = torch.stack(g_cols, dim=1)
@@ -240,13 +310,17 @@ def run_ocsb_nodz_atg(
             gc = g_mat[mr, c]
             w_C[mr, c] = P_bar[mr, c] * (gc / (1.0 + gc))
 
-    # Exact Eq (13) bridge contribution weight w_c(B)
+    # Bridge contribution weight w_c(B)
     w_B = {}
     for c in range(1, N + 1):
         b_idx = bridges[c]
         Mb = b_idx.numel()
         if Mb == 0:
             w_B[c] = torch.zeros((0,), dtype=z_sp.dtype, device=device)
+            continue
+        if wb_all_pos:
+            q_B = q_R[b_idx, c].clamp_min(1e-6)
+            w_B[c] = q_B * (sum_ag_dict[c] / (1.0 + sum_ag_dict[c]))
             continue
         rec_idx = torch.nonzero(w_C[:, c] > 0, as_tuple=False).squeeze(-1)
         if rec_idx.numel() == 0:

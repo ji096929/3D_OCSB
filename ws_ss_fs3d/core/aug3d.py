@@ -117,3 +117,76 @@ def apply_strong_3d_aug(coord: np.ndarray, color: np.ndarray, normal: np.ndarray
     c_k = c[keep_idx]
     feat_k = np.concatenate([col_norm[keep_idx], n[keep_idx]], axis=1).astype(np.float32)
     return dict(coord=c_k, grid_coord=_compute_grid_coord(c_k, grid_size), feat=feat_k, keep_idx=keep_idx)
+
+
+def build_support_instance_bank(sup_scenes: list, num_novel: int, grid_size: float = 0.02, max_pts: int = 4096) -> dict:
+    """Extracts voxelized, XY-centered, floor-relative clean novel instances from Support S."""
+    bank = {}
+    for sc in sup_scenes:
+        coord = sc["coord"].astype(np.float32)
+        color = sc["color"].astype(np.float32)
+        normal = sc["normal"].astype(np.float32)
+        lbl = sc["lbl"]
+        z_floor = float(np.percentile(coord[:, 2], 5))
+        for c in range(1, num_novel + 1):
+            m = lbl == c
+            if int(m.sum()) < 20:
+                continue
+            ci, coli, nori = coord[m], color[m], normal[m]
+            vc = np.floor((ci - ci.min(axis=0)) / grid_size).astype(np.int64)
+            dims = vc.max(axis=0) + 2
+            keys = vc[:, 0] * (dims[1] * dims[2]) + vc[:, 1] * dims[2] + vc[:, 2]
+            _, uidx = np.unique(keys, return_index=True)
+            ci, coli, nori = ci[uidx], coli[uidx], nori[uidx]
+            if ci.shape[0] > max_pts:
+                sel = np.linspace(0, ci.shape[0] - 1, max_pts).astype(np.int64)
+                ci, coli, nori = ci[sel], coli[sel], nori[sel]
+            ci_rel = ci.copy()
+            ci_rel[:, :2] -= ci_rel[:, :2].mean(axis=0, keepdims=True)
+            ci_rel[:, 2] -= z_floor
+            bank.setdefault(c, []).append(dict(coord=ci_rel, color=coli, normal=nori, cls=c))
+    return bank
+
+
+def paste_support_instances(
+    cu_v: np.ndarray,
+    colu_v: np.ndarray,
+    noru_v: np.ndarray,
+    lblu_v: np.ndarray,
+    wu_v: np.ndarray,
+    inst_bank: dict,
+    n_paste: int = 2,
+    rng: np.random.Generator = None,
+):
+    """Pastes n_paste clean support novel instances (distinct classes) into a voxelized unlabeled scene."""
+    if n_paste <= 0 or not inst_bank or cu_v.shape[0] == 0:
+        return cu_v, colu_v, noru_v, lblu_v, wu_v
+    if rng is None:
+        rng = np.random.default_rng()
+    avail = list(inst_bank.keys())
+    k = min(n_paste, len(avail))
+    chosen_cls = rng.choice(avail, size=k, replace=False)
+    z_floor_u = float(np.percentile(cu_v[:, 2], 5))
+    xy_mean = cu_v[:, :2].mean(axis=0)
+
+    cs, cols, nors, lbls, wts = [cu_v], [colu_v], [noru_v], [lblu_v], [wu_v]
+    for c in chosen_cls:
+        pool = inst_bank[int(c)]
+        inst = pool[int(rng.integers(0, len(pool)))]
+        cp, np_i = _rotate_z(inst["coord"].copy(), inst["normal"].copy(), float(rng.uniform(-np.pi, np.pi)))
+        anchor_xy = 0.8 * cu_v[int(rng.integers(0, cu_v.shape[0])), :2] + 0.2 * xy_mean
+        cp[:, 0] += anchor_xy[0]
+        cp[:, 1] += anchor_xy[1]
+        cp[:, 2] += z_floor_u
+        cs.append(cp)
+        cols.append(inst["color"])
+        nors.append(np_i)
+        lbls.append(np.full(cp.shape[0], int(c), dtype=lblu_v.dtype))
+        wts.append(np.ones(cp.shape[0], dtype=wu_v.dtype))
+    return (
+        np.concatenate(cs, axis=0),
+        np.concatenate(cols, axis=0),
+        np.concatenate(nors, axis=0),
+        np.concatenate(lbls, axis=0),
+        np.concatenate(wts, axis=0),
+    )
