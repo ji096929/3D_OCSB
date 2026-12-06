@@ -272,7 +272,22 @@ def run_ctb_bridging(
         s_init = compute_dual_init_scores(
             z3_u, zvl_u_n, val_u, p3_fg, sb3, P3_bg, pvl_fg, sbvl, Pvl_bg, T_b, T_n, alpha_txt=alpha_txt,
         )
-        P_tgt = F.softmax(s_init / temp_init, dim=1)
+        # Stage-1 base-collision adaptive text gate: if a 1-shot 3D visual prototype collapses onto a Stage-1 base
+        # class (cos > 0.60, e.g., tiny table -> desk), smoothly lean on its CLIP text prior to avoid class starvation.
+        st_raw = zvl_u_n @ T_ord.T
+        sc_t = float(
+            (s_init - s_init.mean(dim=1, keepdim=True))[val_u].std().item()
+            / max(1e-6, (st_raw - st_raw.mean(dim=1, keepdim=True))[val_u].std().item())
+        )
+        st_m = (st_raw - st_raw.mean(dim=1, keepdim=True)) * sc_t + s_init.mean(dim=1, keepdim=True)
+        sim_3d_base = (p3_fg @ P3_bg.T).max(dim=1).values
+        s_cal = s_init.clone()
+        for c in range(N):
+            w_t = float(torch.clamp((sim_3d_base[c] - 0.58) / 0.22, 0.0, 0.85).item())
+            if w_t > 0.0:
+                s_cal[:, B + c] = (1.0 - w_t) * s_init[:, B + c] + w_t * st_m[:, B + c]
+
+        P_tgt = F.softmax(s_cal / temp_init, dim=1)
         top2 = torch.topk(P_tgt, k=2, dim=1).values
         w_u = (top2[:, 0] - top2[:, 1]).clamp(0.05, 1.0)
         z3_db = P3_bg[y_db]
@@ -290,27 +305,33 @@ def run_ctb_bridging(
         sup_cls_idx = [x for x in sup_cls_idx if x.numel() > 0]
         idx_val = torch.nonzero(val_u, as_tuple=False).squeeze(-1)
 
+    # Scale transductive optimization steps to dataset superpoint count (~4 epochs max -> prevents small-dataset overfit)
+    eff_steps = min(steps, max(60, int(idx_val.numel() // 1500)))
     model = CTBHead(z3_u.shape[1], zvl_u_n.shape[1], C, T_init=T_ord, use_mlp=use_mlp).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=2e-3)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=lr * 0.05)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=eff_steps, eta_min=lr * 0.05)
 
     with torch.enable_grad():
         model.train()
-        for st in range(steps):
+        for st in range(eff_steps):
             opt.zero_grad()
             sub = idx_val[torch.randint(0, idx_val.numel(), (min(8192, idx_val.numel()),), device=device)]
             lg_u = model(z3_u[sub], zvl_u_n[sub])
             log_p = F.log_softmax(lg_u, dim=1)
+            p_u = log_p.exp()
             ce_u = -(P_tgt[sub] * log_p).sum(dim=1)
             wu = w_u[sub]
             loss_u = (ce_u * wu).sum() / wu.sum().clamp_min(1e-6)
 
-            if w_ent > 0.0 and st >= steps // 3:
-                p_u = log_p.exp()
+            if w_ent > 0.0 and st >= eff_steps // 3:
                 ent = -(p_u * log_p).sum(dim=1)
                 m_conf = p_u.max(dim=1).values > 0.55
                 if m_conf.any():
                     loss_u = loss_u + w_ent * ent[m_conf].mean()
+
+            # One-sided collapse guard: zero penalty on healthy classes; prevents extreme 1-shot starvation (<0.4% mass)
+            p_bar_nv = p_u[:, B:].mean(dim=0).clamp_min(1e-6)
+            loss_u = loss_u + 1.5 * F.relu(0.004 - p_bar_nv).sum()
 
             loss_s = torch.tensor(0.0, device=device)
             if sup_cls_idx:
