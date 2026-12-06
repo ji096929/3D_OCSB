@@ -76,6 +76,7 @@ from ws_ss_fs3d.ocsb_v2.export_mp_ablation import (
     run_ocsb_nodz_atg,
     apply_paddle_20_cap_export,
     run_mm_ocsb_raw_eq8_export,
+    run_gfsvl_plus_export,
 )
 
 
@@ -402,6 +403,7 @@ def refresh_ocsb_from_teacher(
     paddle_lam: float = 0.0,
     vlm_pack: dict = None,
     vlm_alpha_txt: float = 0.6,
+    mm_no_bridge: bool = False,
     edge_map: dict = None,
     tau: float = 0.15,
     neg_quantile: float = 0.999,
@@ -521,7 +523,7 @@ def refresh_ocsb_from_teacher(
         p_sp, w_sp, role_sp, out = run_mm_ocsb_raw_eq8_export(
             z_u, zvl_u, val_u, p_fg, sub_banks_r, P10,
             pvl_fg, sb_vl, Pvl_b, T_b, T_n, neg_ctrl, neg_vl, sp_vox,
-            alpha_txt=vlm_alpha_txt, tau_vis=tau, neg_quantile=neg_quantile, fg_damp=fg_damp, bg_ratio=bg_ratio,
+            alpha_txt=vlm_alpha_txt, tau_vis=tau, neg_quantile=neg_quantile, fg_damp=fg_damp, bg_ratio=bg_ratio, no_bridge=mm_no_bridge,
         )
         del zvl_u, T_b, T_n, Pvl_b, pvl_fg, sb_vl, neg_vl
     else:
@@ -637,7 +639,7 @@ def main():
     ap.add_argument("--orth-head", type=float, default=0.0, help="Novel classifier weight orthogonality penalty (0=off, e.g. 0.2)")
     ap.add_argument("--refresh-fallback", action="store_true", help="Preserve Step-0 FG pseudo-labels for any class whose EMA refresh drops to 0 FG superpoints")
     ap.add_argument("--vlm-pack", default="", help="Path to precomputed RegionPLC VLM pack .pt for multimodal mode")
-    ap.add_argument("--vlm-mode", default="none", choices=["none", "gfsvl", "mm_ocsb"], help="Multimodal pseudo-label mode")
+    ap.add_argument("--vlm-mode", default="none", choices=["none", "gfsvl", "gfsvl_plus", "mm_nobridge", "mm_ocsb"], help="Multimodal pseudo-label mode")
     ap.add_argument("--vlm-alpha-txt", type=float, default=0.6, help="Text logit weight in variance-matched dual-modal scoring")
     ap.add_argument("--live-step0", action="store_true", help="Extract Step-0 3D-OCSB features live from loaded --ckpt instead of prep-cache features (for adapted SSL ckpts)")
     ap.add_argument("--dbase-sample", type=int, default=120, help="Stratified D_base scans per EMA refresh")
@@ -797,7 +799,31 @@ def main():
         bg_p_u = 100.0 * bg_tp.sum() / max(1, bg_m.sum()) if bg_m.any() else 0.0
         bg_r_u = 100.0 * bg_m.sum() / max(1, (sp_gt0 == 0).sum()) if bg_m.any() else 0.0
         aud0 = dict(auroc=0.0, all_prec=float(p_u), all_rec=float(r_u), all_f1=float(f1_u), c_prec=0.0, c_rec=0.0, bg_prec=float(bg_p_u), bg_pass=float(bg_r_u), active_nv=int(sum(1 for c in range(1, num_novel + 1) if (p_sp0 == c).any())))
-    elif args.vlm_mode == "mm_ocsb" and vlm_pack is not None:
+    elif args.vlm_mode == "gfsvl_plus" and vlm_pack is not None:
+        zvl_u0 = torch.cat([vlm_pack["sp_vlm"][sc].float() for sc in u_scenes], dim=0).to(device)
+        T_b0 = vlm_pack["T20"][base_ids].to(device)
+        T_n0 = vlm_pack["T20"][novel_ids].to(device)
+        Pvl_b0 = vlm_pack["P_vl_base"][args.fold].to(device)
+        pvl_fg0 = vlm_pack["sup_glob_vl"][(args.fold, args.shot)].to(device)
+        sb_vl0 = [t.to(device) for t in vlm_pack["sup_inst_vl"][(args.fold, args.shot)]]
+        p_sp0, w_sp0, role_sp0 = run_gfsvl_plus_export(
+            z_u0, zvl_u0, val_u0, p_fg_ema, sub_banks0, P10_ema,
+            pvl_fg0, sb_vl0, Pvl_b0, T_b0, T_n0, offs, sp_vox0,
+            alpha_txt=args.vlm_alpha_txt, tau_vis=0.15, ps_th=0.60, ai_th=0.90, bg_ratio=args.bg_ratio_init,
+        )
+        del zvl_u0, T_b0, T_n0, Pvl_b0, pvl_fg0, sb_vl0
+        neg_bits0 = np.zeros(p_sp0.shape[0], dtype=np.int32)
+        fg_m = p_sp0 > 0
+        tp_m = fg_m & (p_sp0 == sp_gt0)
+        bg_m = p_sp0 == 0
+        bg_tp = bg_m & (sp_gt0 == 0)
+        p_u = 100.0 * tp_m.sum() / max(1, fg_m.sum())
+        r_u = 100.0 * tp_m.sum() / max(1, (sp_gt0 > 0).sum())
+        f1_u = 2.0 * p_u * r_u / max(1e-6, p_u + r_u)
+        bg_p_u = 100.0 * bg_tp.sum() / max(1, bg_m.sum()) if bg_m.any() else 0.0
+        bg_r_u = 100.0 * bg_m.sum() / max(1, (sp_gt0 == 0).sum()) if bg_m.any() else 0.0
+        aud0 = dict(auroc=0.0, all_prec=float(p_u), all_rec=float(r_u), all_f1=float(f1_u), c_prec=0.0, c_rec=0.0, bg_prec=float(bg_p_u), bg_pass=float(bg_r_u), active_nv=int(sum(1 for c in range(1, num_novel + 1) if (p_sp0 == c).any())))
+    elif args.vlm_mode in ("mm_ocsb", "mm_nobridge") and vlm_pack is not None:
         zvl_u0 = torch.cat([vlm_pack["sp_vlm"][sc].float() for sc in u_scenes], dim=0).to(device)
         T_b0 = vlm_pack["T20"][base_ids].to(device)
         T_n0 = vlm_pack["T20"][novel_ids].to(device)
@@ -808,7 +834,7 @@ def main():
         p_sp0, w_sp0, role_sp0, out0 = run_mm_ocsb_raw_eq8_export(
             z_u0, zvl_u0, val_u0, p_fg_ema, sub_banks0, P10_ema,
             pvl_fg0, sb_vl0, Pvl_b0, T_b0, T_n0, neg_0, neg_vl0, sp_vox0,
-            alpha_txt=args.vlm_alpha_txt, tau_vis=0.15, neg_quantile=0.999, fg_damp=(not args.no_fg_damp), bg_ratio=args.bg_ratio_init,
+            alpha_txt=args.vlm_alpha_txt, tau_vis=0.15, neg_quantile=0.999, fg_damp=(not args.no_fg_damp), bg_ratio=args.bg_ratio_init, no_bridge=(args.vlm_mode == "mm_nobridge"),
         )
         del zvl_u0, T_b0, T_n0, Pvl_b0, pvl_fg0, sb_vl0, neg_vl0
         neg_bits0 = build_neg_bitmask(p_sp0, out0["P_bar"], num_novel, th=0.005)
@@ -1020,7 +1046,7 @@ def main():
                 bridge_mp_expand=args.bridge_mp_expand, wb_all_pos=args.wb_all_pos,
                 zcau_eps=(0.0 if args.zcau_step0_only else args.zcau_eps), zcau_power=args.zcau_power, dual_csls_w=args.dual_csls_w,
                 k_recip=args.k_recip, paddle_lam=args.paddle_lam,
-                vlm_pack=(vlm_pack if args.vlm_mode == "mm_ocsb" else None), vlm_alpha_txt=args.vlm_alpha_txt,
+                vlm_pack=(vlm_pack if args.vlm_mode in ("mm_ocsb", "mm_nobridge") else None), vlm_alpha_txt=args.vlm_alpha_txt, mm_no_bridge=(args.vlm_mode == "mm_nobridge"),
                 edge_map=(edge_map if args.spatial_adj else None), tau=0.15, neg_quantile=0.999,
             )
             if args.refresh_fallback and prev_sp_bank is not None:
