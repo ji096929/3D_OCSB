@@ -165,6 +165,8 @@ def run_ocsb_nodz_atg(
     chunk_size: int = 4096,
     wb_all_pos: bool = False,
     zcau_eps: float = 0.0,
+    zcau_power: float = 0.5,
+    k_recip: int = 0,
 ) -> dict:
     R = z_sp.shape[0]
     N = p_glob.shape[0]
@@ -176,7 +178,7 @@ def run_ocsb_nodz_atg(
             cov = (z_ref.T @ z_ref) / float(z_ref.shape[0] - 1)
             ev, V = torch.linalg.eigh(cov)
             ev = ev.clamp_min(0.0)
-            W_zca = (V * (ev + zcau_eps * ev.mean()).pow(-0.5).unsqueeze(0)) @ V.T
+            W_zca = (V * (ev + zcau_eps * ev.mean()).pow(-zcau_power).unsqueeze(0)) @ V.T
             z_sp = F.normalize(z_sp @ W_zca, dim=-1)
             p_glob = F.normalize(p_glob @ W_zca, dim=-1)
             sub_banks = [F.normalize(sb @ W_zca, dim=-1) for sb in sub_banks]
@@ -219,6 +221,21 @@ def run_ocsb_nodz_atg(
     g_cols = [torch.zeros((R,), dtype=z_sp.dtype, device=device)]
     eta_dict = {}
     sum_ag_dict = {}
+    b_thr_dict = {}
+    r_thr = None
+    z_ref_k = None
+    k_ref = 0
+    if k_recip > 0:
+        vidx_k = torch.nonzero(valid_sp, as_tuple=False).squeeze(-1)
+        n_ref_k = min(8192, vidx_k.numel())
+        if n_ref_k > 0:
+            z_ref_k = z_sp[vidx_k[torch.linspace(0, vidx_k.numel() - 1, steps=n_ref_k, device=device).long()]]
+            k_ref = max(4, int(round(k_recip * (n_ref_k / float(max(1, vidx_k.numel()))))))
+            k_ref = min(k_ref, n_ref_k)
+            r_thr = torch.full((R,), -2.0, dtype=z_sp.dtype, device=device)
+            for st in range(0, R, chunk_size):
+                ed = min(st + chunk_size, R)
+                r_thr[st:ed] = torch.topk(z_sp[st:ed] @ z_ref_k.T, k=k_ref, dim=1).values[:, -1]
 
     for c in range(1, N + 1):
         b_idx = bridges[c]
@@ -233,6 +250,10 @@ def run_ocsb_nodz_atg(
         z_B = z_sp[b_idx]
         q_B = q_R[b_idx, c].clamp_min(1e-6)
         log_qB, log_1pqB = torch.log(q_B), torch.log1p(q_B)
+        b_thr_c = None
+        if r_thr is not None:
+            b_thr_c = torch.topk(z_B @ z_ref_k.T, k=k_ref, dim=1).values[:, -1]
+            b_thr_dict[c] = b_thr_c
 
         z_D = neg_controls[c]
         Md = z_D.shape[0]
@@ -268,9 +289,13 @@ def run_ocsb_nodz_atg(
         for st in range(0, R, chunk_size):
             ed = min(st + chunk_size, R)
             s0_Cr = s0[st:ed, c]
-            sim_BC = (z_B @ z_sp[st:ed].T) / tau
+            cos_BC = z_B @ z_sp[st:ed].T
+            sim_BC = cos_BC / tau
             dBC = (torch.logaddexp(s0_Cr.unsqueeze(0), log_qB.unsqueeze(1) + sim_BC) - log_1pqB.unsqueeze(1)) - s0_Cr.unsqueeze(0)
             V_pos = F.relu(dBC - eta_B.unsqueeze(1))
+            if b_thr_c is not None:
+                recip = (cos_BC >= b_thr_c.unsqueeze(1)) & (cos_BC >= r_thr[st:ed].unsqueeze(0))
+                V_pos = V_pos * recip.to(z_sp.dtype)
             b_loc = sp_to_b[st:ed]
             hs = b_loc >= 0
             if hs.any():
@@ -333,16 +358,21 @@ def run_ocsb_nodz_atg(
         w_rec = w_C[rec_idx, c]
         denom_sum = w_rec.sum() + 1e-6
         num_B = torch.zeros((Mb,), dtype=z_sp.dtype, device=device)
+        b_thr_c = b_thr_dict.get(c, None)
         for st in range(0, rec_idx.numel(), chunk_size):
             ed = min(st + chunk_size, rec_idx.numel())
             sub_idx = rec_idx[st:ed]
             s0_Cr = s0[sub_idx, c]
-            sim_BC = (z_B @ z_sp[sub_idx].T) / tau
+            cos_BC = z_B @ z_sp[sub_idx].T
+            sim_BC = cos_BC / tau
             V_pos = F.relu(
                 (torch.logaddexp(s0_Cr.unsqueeze(0), log_qB.unsqueeze(1) + sim_BC) - log_1pqB.unsqueeze(1))
                 - s0_Cr.unsqueeze(0)
                 - eta_B.unsqueeze(1)
             )
+            if b_thr_c is not None:
+                recip = (cos_BC >= b_thr_c.unsqueeze(1)) & (cos_BC >= r_thr[sub_idx].unsqueeze(0))
+                V_pos = V_pos * recip.to(z_sp.dtype)
             if top_k_bridge > 0 and Mb > top_k_bridge:
                 tk_v, tk_i = torch.topk(V_pos, k=top_k_bridge, dim=0)
                 alp = tk_v / (kappa + tk_v.sum(dim=0, keepdim=True))
@@ -357,6 +387,72 @@ def run_ocsb_nodz_atg(
         bridges=bridges, eta=eta_dict, w_C=w_C, w_B=w_B,
         alpha0_stats={c: 0.0 for c in range(1, N + 1)},
     )
+
+
+@torch.no_grad()
+def apply_paddle_20_cap_export(
+    res: dict,
+    z_sp: torch.Tensor,
+    valid_sp: torch.Tensor,
+    p_bg_bank: torch.Tensor,
+    offs: list,
+    sp_vox_sizes: np.ndarray,
+    num_novel: int,
+    lam_mdl: float = 0.5,
+    tau: float = 0.15,
+    fg_damp: bool = True,
+    n_iter: int = 15,
+):
+    """Per-scene scale-exact (B+N)-class capped MDL sparse prior refinement on 3D-OCSB post-bridge logits."""
+    device = z_sp.device
+    R = z_sp.shape[0]
+    B = p_bg_bank.shape[0]
+    K = B + num_novel
+    pi_cap = 1.0 / float(K)
+
+    s_base = (z_sp @ p_bg_bank.T) / tau
+    s0_bg = torch.logsumexp(s_base, dim=1, keepdim=True)
+    log_pb = torch.log(res["P_bar"].clamp_min(1e-7))
+    s_bar_fg = log_pb[:, 1:] - log_pb[:, :1] + s0_bg
+    s_all = torch.cat([s_base, s_bar_fg], dim=1)
+
+    p_sp = np.full(R, -1, dtype=np.int8)
+    w_sp = np.zeros(R, dtype=np.float32)
+    role_sp = np.full(R, -1, dtype=np.int8)
+    c0_np = res["c0_hat"].detach().cpu().numpy()
+
+    for i in range(len(offs) - 1):
+        st, ed = offs[i], offs[i + 1]
+        vm = valid_sp[st:ed]
+        if int(vm.sum().item()) < 4:
+            continue
+        su = s_all[st:ed][vm]
+        U = F.softmax(su, dim=1)
+        for _ in range(n_iter):
+            pi = U.mean(dim=0).clamp_min(1e-5)
+            prior_bias = lam_mdl * torch.log(pi.clamp_max(pi_cap) / pi_cap)
+            U = F.softmax(su + prior_bias.unsqueeze(0), dim=1)
+        p_bg_u = U[:, :B].sum(dim=1, keepdim=True)
+        p_1n = torch.cat([p_bg_u, U[:, B:]], dim=1)
+        conf, pred = p_1n.max(dim=1)
+        keep = pred > 0
+        if keep.any():
+            iv = torch.nonzero(vm, as_tuple=False).squeeze(-1)[keep].cpu().numpy() + st
+            pr_k = pred[keep].cpu().numpy().astype(np.int8)
+            cf_k = conf[keep].cpu().numpy().astype(np.float32)
+            p_sp[iv] = pr_k
+            w_sp[iv] = cf_k
+            role_sp[iv] = np.where(c0_np[iv] == pr_k, np.int8(1), np.int8(2))
+
+    if fg_damp:
+        cls_vols = [int(sp_vox_sizes[p_sp == c].sum()) for c in range(1, num_novel + 1)]
+        pos_vols = [v for v in cls_vols if v > 0]
+        med_v = float(np.median(pos_vols)) if pos_vols else 0.0
+        for c, v in enumerate(cls_vols, start=1):
+            if med_v > 0 and v > med_v:
+                w_sp[p_sp == c] = w_sp[p_sp == c] * float(np.sqrt(med_v / float(v)))
+
+    return p_sp, w_sp, role_sp
 
 
 def export_p0_raw_bank(res: dict, valid_sp: torch.Tensor, sp_vox_sizes: np.ndarray):
