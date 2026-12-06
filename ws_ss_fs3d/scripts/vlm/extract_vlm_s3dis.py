@@ -135,8 +135,8 @@ def _vlm_forward_chunk(model, cfg, xyz_c: np.ndarray, color_u8: np.ndarray, devi
 
 
 @torch.no_grad()
-def vlm_forward_s3dis(model, cfg, coord: np.ndarray, color_u8: np.ndarray, device: torch.device, max_vox: int = 180000) -> tuple:
-    """Runs RegionPLC on 2cm-voxelized, centered S3DIS room with automatic spatial tiling for huge rooms."""
+def vlm_forward_s3dis(model, cfg, coord: np.ndarray, color_u8: np.ndarray, device: torch.device, max_vox: int = 100000) -> tuple:
+    """Runs RegionPLC on 2cm-voxelized, centered S3DIS room with CPU-accumulated spatial tiling (<2 GB VRAM)."""
     xyz_c = coord.astype(np.float32) - coord.astype(np.float32).mean(axis=0, keepdims=True)
     vc = np.floor((xyz_c - xyz_c.min(axis=0)) * 50.0).astype(np.int64)
     dims = vc.max(axis=0) + 2
@@ -146,14 +146,13 @@ def vlm_forward_s3dis(model, cfg, coord: np.ndarray, color_u8: np.ndarray, devic
     xyz_u = xyz_c[uniq_idx]
     col_u = color_u8[uniq_idx]
     if xyz_u.shape[0] <= max_vox:
-        feats_v = _vlm_forward_chunk(model, cfg, xyz_u, col_u, device)
+        feats_v = _vlm_forward_chunk(model, cfg, xyz_u, col_u, device).cpu()
     else:
-        # Tile along longest XY axis with 0.5m overlap so huge auditorium/hallway rooms stay <2.5 GB VRAM
         axis = int(np.argmax(xyz_u[:, :2].max(0) - xyz_u[:, :2].min(0)))
         n_tiles = int(np.ceil(xyz_u.shape[0] / float(max_vox))) + 1
         qs = np.linspace(0.0, 1.0, n_tiles + 1)
         edges = np.quantile(xyz_u[:, axis], qs)
-        feats_v = torch.zeros((xyz_u.shape[0], 512), dtype=torch.float32, device=device)
+        feats_v = torch.zeros((xyz_u.shape[0], 512), dtype=torch.float32)
         for ti in range(n_tiles):
             lo, hi = edges[ti], edges[ti + 1]
             in_core = (xyz_u[:, axis] >= lo) & (xyz_u[:, axis] <= hi if ti == n_tiles - 1 else xyz_u[:, axis] < hi)
@@ -161,11 +160,12 @@ def vlm_forward_s3dis(model, cfg, coord: np.ndarray, color_u8: np.ndarray, devic
             pad_idx = np.nonzero(in_pad)[0]
             if pad_idx.size == 0:
                 continue
-            f_pad = _vlm_forward_chunk(model, cfg, xyz_u[pad_idx], col_u[pad_idx], device)
+            f_pad = _vlm_forward_chunk(model, cfg, xyz_u[pad_idx], col_u[pad_idx], device).cpu()
             core_in_pad = in_core[pad_idx]
-            feats_v[torch.from_numpy(pad_idx[core_in_pad]).long().to(device)] = f_pad[torch.from_numpy(core_in_pad).to(device)]
+            feats_v[torch.from_numpy(pad_idx[core_in_pad]).long()] = f_pad[torch.from_numpy(core_in_pad)]
             del f_pad
             torch.cuda.empty_cache()
+    torch.cuda.empty_cache()
     return feats_v, inv_idx
 
 
@@ -232,24 +232,22 @@ def main():
         sp_ids = npz["sp_ids"].astype(np.int64)
         n_sp = int(npz["sp_sizes"].shape[0])
 
-        # Pool 2cm VLM features onto geometric superpoints via exact point-to-voxel map
-        sp_t = torch.from_numpy(sp_ids).to(device)
-        inv_t = torch.from_numpy(inv2cm).long().to(device)
-        sp_sum = torch.zeros((n_sp, 512), dtype=torch.float32, device=device)
-        sp_cnt = torch.zeros((n_sp,), dtype=torch.float32, device=device)
+        # Pool 2cm VLM features onto geometric superpoints on CPU (zero extra GPU VRAM!)
+        sp_sum = torch.zeros((n_sp, 512), dtype=torch.float32)
+        sp_cnt = torch.zeros((n_sp,), dtype=torch.float32)
         chunk = 200000
         for st in range(0, sp_ids.shape[0], chunk):
             ed = min(st + chunk, sp_ids.shape[0])
-            s_c = sp_t[st:ed]
-            f_c = feats_v[inv_t[st:ed]]
+            s_c = torch.from_numpy(sp_ids[st:ed])
+            f_c = feats_v[inv2cm[st:ed]]
             sp_sum.index_add_(0, s_c, f_c)
-            sp_cnt.index_add_(0, s_c, torch.ones((ed - st,), dtype=torch.float32, device=device))
+            sp_cnt.index_add_(0, s_c, torch.ones((ed - st,), dtype=torch.float32))
         zvl_sp = F.normalize(sp_sum / sp_cnt.clamp_min(1.0).unsqueeze(1), dim=-1)
         zvl_sp[sp_cnt <= 0] = 0.0
-        sp_vlm[sc] = zvl_sp.half().cpu()
+        sp_vlm[sc] = zvl_sp.half()
 
         if sc in sup_rooms_all:
-            room_vlm_vox[sc] = (feats_v.half().cpu(), inv2cm)
+            room_vlm_vox[sc] = (feats_v.half(), inv2cm)
 
         # Accumulate strictly zero-leakage 40% D_base prototypes & D_base superpoints
         for fold_i, db_set, b_ids, b_lut, s_acc, c_acc in [
@@ -257,24 +255,22 @@ def main():
             (1, dbase_f1, base_ids_f1, base_lut_f1, sum_f1, cnt_f1),
         ]:
             if sc in db_set:
-                # Point-level prototypes from 2cm voxels
                 fidx2 = np.zeros(feats_v.shape[0], dtype=np.int32)
                 fidx2[inv2cm] = np.arange(inv2cm.shape[0], dtype=np.int32)
                 v_seg = raw_seg[fidx2]
                 for bi, bid in enumerate(b_ids):
                     m = v_seg == bid
                     if m.any():
-                        mi = torch.from_numpy(np.nonzero(m)[0]).to(device)
-                        s_acc[bi] += feats_v[mi].double().sum(dim=0)
+                        mi = torch.from_numpy(np.nonzero(m)[0])
+                        s_acc[bi] += feats_v[mi].double().sum(dim=0).to(device)
                         c_acc[bi] += float(mi.numel())
-                # Pure base superpoints for CTB counterfactual negative controls
                 vp = (sp_ids >= 0) & (sp_ids < n_sp) & (raw_seg >= 0) & (raw_seg < 13)
                 cnts = np.zeros((n_sp, 13), dtype=np.int32)
                 np.add.at(cnts, (sp_ids[vp], raw_seg[vp]), 1)
                 tot = cnts.sum(1); maj = cnts.argmax(1); pur = cnts.max(1) / np.maximum(1, tot)
-                is_b = np.isin(maj, b_ids) & (tot >= 15) & (pur >= 0.85) & (sp_cnt.cpu().numpy() >= 1)
+                is_b = np.isin(maj, b_ids) & (tot >= 15) & (pur >= 0.85) & (sp_cnt.numpy() >= 1)
                 if is_b.any():
-                    db_vlm_list[fold_i].append(zvl_sp[is_b].half().cpu())
+                    db_vlm_list[fold_i].append(zvl_sp[is_b].half())
                     db_y_list[fold_i].append(torch.tensor([b_lut[int(c)] for c in maj[is_b]], dtype=torch.long))
 
         if (idx + 1) % 40 == 0 or (idx + 1) == len(all_train_rooms):
