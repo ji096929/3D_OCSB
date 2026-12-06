@@ -48,7 +48,7 @@ from ws_ss_fs3d.data.datasets import (
     prepare_support_scenes,
     preload_val_scenes,
 )
-from ws_ss_fs3d.engine.models import FullBackbonePTv3, init_head_from_support, evaluate_full_res
+from ws_ss_fs3d.engine.models import FullBackbonePTv3, init_head_from_support, init_dual_semantic_head, evaluate_full_res
 from ws_ss_fs3d.methods.prototypes import (
     project_voxels,
     pool_superpoints_eq1,
@@ -200,6 +200,7 @@ def refresh_pseudo_bank_from_teacher(
             ctb_ctx["zvl_db"].to(device), ctb_ctx["y_db"].to(device),
             alpha_txt=args.vlm_alpha_txt, temp_init=args.ctb_temp,
             use_mlp=(not args.ctb_no_mlp), use_diff=(not args.ctb_no_diff),
+            fixed_sim_3d_base=ctb_ctx.get("sim_3d_base_s0"),
         )
         if args.joint_head and not args.ctb_hard_labels:
             sp_prob_bank = {sc: P_joint[offsets[i]:offsets[i + 1]].copy() for i, sc in enumerate(u_scans)}
@@ -274,6 +275,7 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--vlm-mode", default="none", choices=["none", "gfsvl", "gfsvl_plus", "mm_nobridge", "mm_ocsb", "ctb3d"])
     ap.add_argument("--vlm-alpha-txt", type=float, default=0.6)
     ap.add_argument("--joint-head", action="store_true", help="Use unified (B + N)-class semantic head instead of collapsed (N + 1) head.")
+    ap.add_argument("--dual-head", action="store_true", help="Enable pure-3D dual-space hallucinated semantic mirror head at train & test time.")
     ap.add_argument("--vlm-align", type=float, default=0.0, help="Training-only cross-modal feature alignment weight to frozen 3D-VLM.")
     ap.add_argument("--sup-weight", type=float, default=1.0, help="Support S branch loss multiplier.")
     ap.add_argument("--cb-u-sample", action="store_true", help="50/50 natural + rare-novel class-balanced U scene sampling.")
@@ -374,11 +376,15 @@ def main():
     out0 = None
     sp_prob_bank = None
     ctb_ctx = None
+    sup_cls_w = None
     if args.vlm_mode == "ctb3d" and vlm_pack is not None:
         zvl_db_cpu, y_db_cpu = load_dbase_vlm_superpoints(
             d_base_rooms, base_ids, args.full_cache_dir, vlm_pack, scannet_train_dir, max_scans=160,
         )
-        ctb_ctx = dict(zvl_db=zvl_db_cpu, y_db=y_db_cpu)
+        sim_3d_base_s0 = (F.normalize(p_fg0, dim=-1) @ F.normalize(P10_0, dim=-1).T).max(dim=1).values.detach()
+        w_t_s0 = torch.clamp((sim_3d_base_s0 - 0.55) / 0.18, 0.0, 1.0)
+        sup_cls_w = torch.clamp(1.0 - w_t_s0, min=0.20).detach()
+        ctb_ctx = dict(zvl_db=zvl_db_cpu, y_db=y_db_cpu, sim_3d_base_s0=sim_3d_base_s0.cpu())
         zvl_u0 = torch.cat([vlm_pack["sp_vlm"][sc].float() for sc in u_scenes], dim=0).to(device)
         X3_sup0, Xvl_sup0, y_sup0, X3_neg0, Xvl_neg0 = collect_support_sp_samples(
             sup_sc_set, z_sl, y_sl, vsp_sl, nsp_sl, vlm_pack["sp_vlm"], len(base_ids), num_novel, device,
@@ -393,6 +399,7 @@ def main():
             zvl_db_cpu.to(device), y_db_cpu.to(device),
             alpha_txt=args.vlm_alpha_txt, temp_init=args.ctb_temp,
             use_mlp=(not args.ctb_no_mlp), use_diff=(not args.ctb_no_diff),
+            fixed_sim_3d_base=sim_3d_base_s0,
         )
         if args.joint_head and not args.ctb_hard_labels:
             sp_prob_bank = {sc: P_joint0[offs[i]:offs[i + 1]].copy() for i, sc in enumerate(u_scenes)}
@@ -457,6 +464,8 @@ def main():
 
     aud0 = audit_pseudo_bank(out0, p_sp0, sp_gt0, u_l, offs, num_novel)
     sp_bank = {sc: (p_sp0[offs[i]:offs[i + 1]].copy(), w_sp0[offs[i]:offs[i + 1]].copy(), role_sp0[offs[i]:offs[i + 1]].copy()) for i, sc in enumerate(u_scenes)}
+    z_u0_cpu = z_u0.cpu() if (args.dual_head and vlm_pack is not None) else None
+    val_u0_cpu = val_u0.cpu() if (args.dual_head and vlm_pack is not None) else None
     del ck_prep, z_u0, val_u0, out0, neg_0
     torch.cuda.empty_cache()
 
@@ -477,25 +486,44 @@ def main():
     sup_scenes = prepare_support_scenes(sp_obj, novel_ids)
     val_cache = preload_val_scenes(val_scenes, novel_ids)
 
+    # Precompute unsupervised VLM cone mean mu_vlm over U to remove CLIP anisotropy during cross-modal alignment
+    mu_vlm_dev = None
+    if (args.vlm_align > 0.0 or args.dual_head) and vlm_pack is not None:
+        u_vl_stack = torch.cat([vlm_pack["sp_vlm"][sc].float() for sc in u_scenes], dim=0)
+        m_nz_all = u_vl_stack.norm(dim=-1) > 0.1
+        mu_vlm_dev = F.normalize(u_vl_stack[m_nz_all], dim=-1).mean(dim=0, keepdim=True).to(device)
+        if args.dual_head and z_u0_cpu is not None:
+            zvl_u0_pw = u_vl_stack
+        else:
+            zvl_u0_pw = None
+            del u_vl_stack
+        del m_nz_all
+    else:
+        zvl_u0_pw = None
+
     num_base_head = len(base_ids) if args.joint_head else 0
-    vlm_dim_head = 512 if (args.vlm_align > 0.0 and vlm_pack is not None) else 0
+    vlm_dim_head = 512 if ((args.vlm_align > 0.0 or args.dual_head) and vlm_pack is not None) else 0
     model = FullBackbonePTv3(
         build_ptv3_model(args.ckpt, num_classes=10, device=device).backbone,
-        num_novel, layer=args.layer, num_base=num_base_head, vlm_dim=vlm_dim_head,
+        num_novel, layer=args.layer, num_base=num_base_head, vlm_dim=vlm_dim_head, dual_head=(args.dual_head and args.joint_head),
     ).to(device)
     init_head_from_support(model, sup_scenes, num_novel, device, rng, p_base=P10_0 if args.joint_head else None)
+    if model.dual_head and z_u0_cpu is not None and zvl_u0_pw is not None and mu_vlm_dev is not None:
+        T_joint_init = torch.cat([vlm_pack["T20"][base_ids], vlm_pack["T20"][novel_ids]], dim=0)
+        pw_cos = init_dual_semantic_head(model, z_u0_cpu, zvl_u0_pw, val_u0_cpu, T_joint_init, mu_vlm_dev, device)
+        print(f"  [DUAL_HEAD_INIT] Pre-warmed vlm_proj unsupervisedly on U: cos={pw_cos:.3f}", flush=True)
+    del z_u0_cpu, val_u0_cpu, zvl_u0_pw
+    torch.cuda.empty_cache()
     teacher = FullBackbonePTv3(
         build_ptv3_model(args.ckpt, num_classes=10, device=device).backbone,
-        num_novel, layer=args.layer, num_base=num_base_head, vlm_dim=vlm_dim_head,
+        num_novel, layer=args.layer, num_base=num_base_head, vlm_dim=vlm_dim_head, dual_head=(args.dual_head and args.joint_head),
     ).to(device)
     teacher.load_state_dict(model.state_dict())
     for p in teacher.parameters():
         p.requires_grad = False
     teacher.eval()
 
-    enc_params, dec_params, head_params = [], [], list(model.head.parameters())
-    if model.vlm_proj is not None:
-        head_params.extend(list(model.vlm_proj.parameters()))
+    enc_params, dec_params, head_params = [], [], model.head_parameters()
     base_aux_head = torch.nn.Linear(model.feat_dim, len(base_ids)).to(device) if (args.base_replay > 0.0 and not args.joint_head) else None
     if base_aux_head is not None:
         head_params.extend(list(base_aux_head.parameters()))
@@ -512,14 +540,6 @@ def main():
     warmup = max(10, int(0.05 * args.steps))
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda st: (st + 1) / warmup if st < warmup else 0.05 + 0.95 * 0.5 * (1.0 + np.cos(np.pi * (st - warmup) / max(1, args.steps - warmup))))
     lovasz_fn = LovaszLoss(mode="multiclass", ignore_index=-1)
-
-    # Precompute unsupervised VLM cone mean mu_vlm over U to remove CLIP anisotropy during cross-modal alignment
-    mu_vlm_dev = None
-    if args.vlm_align > 0.0 and vlm_pack is not None:
-        u_vl_stack = torch.cat([vlm_pack["sp_vlm"][sc].float() for sc in u_scenes], dim=0)
-        m_nz_all = u_vl_stack.norm(dim=-1) > 0.1
-        mu_vlm_dev = F.normalize(u_vl_stack[m_nz_all], dim=-1).mean(dim=0, keepdim=True).to(device)
-        del u_vl_stack, m_nz_all
 
     # 3. Asynchronous U scene prefetching & single-stage training loop
     def _build_cls_pools(bank: dict) -> list:
@@ -610,7 +630,7 @@ def main():
             aug_s = apply_strong_3d_aug(cs_v, cols_v, nors_v, rng=rng)
             y_s = torch.from_numpy(lbls_v[aug_s["keep_idx"]]).long().to(device)
             lg_s = model(to_batch(aug_s, device))
-            loss_s = weighted_balanced_ce(lg_s, y_s, torch.ones_like(y_s, dtype=torch.float32), num_novel)
+            loss_s = weighted_balanced_ce(lg_s, y_s, torch.ones_like(y_s, dtype=torch.float32), num_novel, cls_weights=sup_cls_w)
             if args.lovasz_w > 0 and (y_s > 0).any():
                 loss_s = loss_s + args.lovasz_w * lovasz_fn(lg_s, y_s)
             loss_s = args.sup_weight * loss_s
@@ -704,7 +724,7 @@ def main():
             if mb.any():
                 z_b = model.extract_feat(to_batch(aug_b, device))
                 if args.joint_head:
-                    loss_rep = args.base_replay * F.cross_entropy(model.head(z_b[mb]), yb_t[mb])
+                    loss_rep = args.base_replay * F.cross_entropy(model.forward_head(z_b[mb]), yb_t[mb])
                 else:
                     loss_rep = base_bg_supervision_loss(model.head(z_b[mb]), base_aux_head(z_b[mb]), yb_t[mb], args.base_replay, focal=args.focal_base_replay)
                 if use_b_al and spb_v is not None:

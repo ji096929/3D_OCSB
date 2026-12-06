@@ -71,13 +71,14 @@ class PTv3TrainHooks:
 class FullBackbonePTv3(nn.Module):
     LAYER_DIMS = {"dec0": 64, "dec2": 128, "dec0_dec2": 192}
 
-    def __init__(self, backbone: nn.Module, num_novel: int, layer: str = "dec0", num_base: int = 0, vlm_dim: int = 0):
+    def __init__(self, backbone: nn.Module, num_novel: int, layer: str = "dec0", num_base: int = 0, vlm_dim: int = 0, dual_head: bool = False):
         super().__init__()
         assert layer in self.LAYER_DIMS, f"Unsupported layer: {layer}"
         self.layer = layer
         self.feat_dim = self.LAYER_DIMS[layer]
         self.num_base = int(num_base)
         self.num_novel = int(num_novel)
+        self.dual_head = bool(dual_head and vlm_dim > 0)
         self.backbone = backbone
         self.hooks = PTv3TrainHooks(backbone, layer=layer)
         head_classes = (self.num_base + self.num_novel) if self.num_base > 0 else (self.num_novel + 1)
@@ -91,6 +92,30 @@ class FullBackbonePTv3(nn.Module):
             )
         else:
             self.vlm_proj = None
+        if self.dual_head:
+            self.register_buffer("sem_text", torch.zeros(head_classes, vlm_dim))
+            self.sem_delta = nn.Parameter(torch.zeros(head_classes, vlm_dim))
+            self.sem_scale = nn.Parameter(torch.full((head_classes,), 8.0))
+        else:
+            self.sem_text = None
+            self.sem_delta = None
+            self.sem_scale = None
+
+    def head_parameters(self) -> list:
+        params = list(self.head.parameters())
+        if self.vlm_proj is not None:
+            params.extend(list(self.vlm_proj.parameters()))
+        if self.dual_head:
+            params.extend([self.sem_delta, self.sem_scale])
+        return params
+
+    def forward_head(self, feat: torch.Tensor) -> torch.Tensor:
+        lg = self.head(feat)
+        if self.dual_head and self.vlm_proj is not None:
+            z_sem = F.normalize(self.vlm_proj(feat), dim=-1)
+            w_sem = F.normalize(self.sem_text + self.sem_delta, dim=-1)
+            lg = lg + self.sem_scale.clamp(0.0, 16.0).unsqueeze(0) * (z_sem @ w_sem.T)
+        return lg
 
     def extract_feat(self, batch: dict) -> torch.Tensor:
         _ = self.backbone(batch)
@@ -108,10 +133,10 @@ class FullBackbonePTv3(nn.Module):
 
     def forward_joint(self, batch: dict) -> tuple:
         feat = self.extract_feat(batch)
-        return self.head(feat), feat
+        return self.forward_head(feat), feat
 
     def forward(self, batch: dict) -> torch.Tensor:
-        return self.marginalize_to_novel(self.head(self.extract_feat(batch)))
+        return self.marginalize_to_novel(self.forward_head(self.extract_feat(batch)))
 
 
 @torch.no_grad()
@@ -151,6 +176,48 @@ def init_head_from_support(
             if cnts[c] > 0:
                 model.head.weight[c] = F.normalize(sums[c] / cnts[c], dim=-1)
         model.head.bias[0] = 0.5
+
+
+def init_dual_semantic_head(
+    model: FullBackbonePTv3,
+    z3_u: torch.Tensor,
+    zvl_u: torch.Tensor,
+    val_u: torch.Tensor,
+    T_joint: torch.Tensor,
+    mu_vlm: torch.Tensor,
+    device: torch.device,
+    steps: int = 250,
+) -> float:
+    """Initializes centered CLIP text anchors and pre-warms vlm_proj unsupervisedly on U (~1.5s)."""
+    if not model.dual_head or model.vlm_proj is None:
+        return 0.0
+    with torch.no_grad():
+        t_raw = F.normalize(T_joint.float().to(device), dim=-1)
+        t_c = F.normalize(t_raw - mu_vlm.to(device), dim=-1)
+        model.sem_text.copy_(t_c)
+        model.sem_delta.zero_()
+        model.sem_scale.fill_(8.0)
+
+    z3_d = F.normalize(z3_u.float().to(device), dim=-1)
+    zvl_d = zvl_u.float().to(device)
+    m_ok = val_u.to(device) & (zvl_d.norm(dim=-1) > 0.1)
+    idx_ok = torch.nonzero(m_ok, as_tuple=False).squeeze(-1)
+    if idx_ok.numel() < 16:
+        return 0.0
+    zv_t = F.normalize(F.normalize(zvl_d[idx_ok], dim=-1) - mu_vlm.to(device), dim=-1)
+    z3_ok = z3_d[idx_ok]
+    model.vlm_proj.train()
+    opt_p = torch.optim.AdamW(model.vlm_proj.parameters(), lr=3e-3, weight_decay=1e-3)
+    bs = min(4096, idx_ok.numel())
+    last_cos = 0.0
+    for _ in range(steps):
+        ii = torch.randint(0, idx_ok.numel(), (bs,), device=device)
+        zp = F.normalize(model.vlm_proj(z3_ok[ii]), dim=-1)
+        cos = (zp * zv_t[ii]).sum(dim=-1).mean()
+        loss = 1.0 - cos
+        opt_p.zero_grad(); loss.backward(); opt_p.step()
+        last_cos = float(cos.item())
+    return last_cos
 
 
 @torch.no_grad()

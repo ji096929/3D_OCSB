@@ -260,6 +260,7 @@ def run_ctb_bridging(
     w_ent: float = 0.15,
     steps: int = 240,
     lr: float = 0.025,
+    fixed_sim_3d_base: torch.Tensor = None,
 ) -> tuple:
     """Runs Counterfactual Transductive Bridging and returns calibrated (B+N)-class posteriors + hard pseudo bank."""
     device = z3_u.device
@@ -280,14 +281,14 @@ def run_ctb_bridging(
             / max(1e-6, (st_raw - st_raw.mean(dim=1, keepdim=True))[val_u].std().item())
         )
         st_m = (st_raw - st_raw.mean(dim=1, keepdim=True)) * sc_t + s_init.mean(dim=1, keepdim=True)
-        sim_3d_base = (p3_fg @ P3_bg.T).max(dim=1).values
+        sim_3d_base = fixed_sim_3d_base.to(device) if fixed_sim_3d_base is not None else (p3_fg @ P3_bg.T).max(dim=1).values
         s_cal = s_init.clone()
         sup_cls_weights = []
         for c in range(N):
             w_t = float(torch.clamp((sim_3d_base[c] - 0.55) / 0.18, 0.0, 1.0).item())
             if w_t > 0.0:
                 s_cal[:, B + c] = (1.0 - w_t) * s_init[:, B + c] + w_t * st_m[:, B + c]
-            sup_cls_weights.append(max(0.15, 1.0 - w_t))
+            sup_cls_weights.append(max(0.20, 1.0 - w_t))
 
         P_tgt = F.softmax(s_cal / temp_init, dim=1)
         top2 = torch.topk(P_tgt, k=2, dim=1).values
@@ -371,8 +372,6 @@ def run_ctb_bridging(
         P_joint = F.softmax(lg_all, dim=1)
         if use_diff:
             P_joint = intra_scene_diffusion(P_joint, z3_u, zvl_u_n, offs)
-        # Mild temperature sharpening (T=0.75) sharpens interior posteriors while preserving boundary uncertainty
-        P_joint = F.softmax(torch.log(P_joint.clamp_min(1e-6)) / 0.75, dim=1)
         P11 = torch.cat([P_joint[:, :B].sum(dim=1, keepdim=True), P_joint[:, B:]], dim=1)
         conf, pred = P11.max(dim=1)
         val_np = val_u.detach().cpu().numpy()

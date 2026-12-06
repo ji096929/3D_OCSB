@@ -15,7 +15,7 @@ def weighted_pointwise_ce(logits: torch.Tensor, target: torch.Tensor, weight: to
     return (ce * wt).sum() / wt.sum().clamp_min(1e-6)
 
 
-def weighted_balanced_ce(logits: torch.Tensor, target: torch.Tensor, weight: torch.Tensor, num_novel: int) -> torch.Tensor:
+def weighted_balanced_ce(logits: torch.Tensor, target: torch.Tensor, weight: torch.Tensor, num_novel: int, cls_weights: torch.Tensor = None) -> torch.Tensor:
     """Class-balanced CE used on clean Support S and Oracle (0.5 * BG + 1.0 * mean(present FG))."""
     valid = (target >= 0) & (weight > 0)
     if not valid.any():
@@ -30,7 +30,8 @@ def weighted_balanced_ce(logits: torch.Tensor, target: torch.Tensor, weight: tor
     for c in range(1, num_novel + 1):
         mc = tg == c
         if mc.any():
-            nv_losses.append((ce[mc] * wt[mc]).sum() / wt[mc].sum().clamp_min(1e-6))
+            wc = float(cls_weights[c - 1].item()) if cls_weights is not None else 1.0
+            nv_losses.append(wc * (ce[mc] * wt[mc]).sum() / wt[mc].sum().clamp_min(1e-6))
     if nv_losses:
         losses.append(2.0 * torch.stack(nv_losses).mean())
     return sum(losses) / max(len(losses), 1)
