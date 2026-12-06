@@ -10,8 +10,8 @@
 | 位置 | 角色 | 代码路径 | 数据 / 权重 / 实验目录 |
 | :--- | :--- | :--- | :--- |
 | **本地 Windows** | 唯一编辑与 Git 源头 | `E:\files\matser_stage\experiment\3D_OCSB` (`feat/ws-ss-fs3d`) | 外部参考：`..\third_party\`；只读依赖：`..\GFS-VL\`；历史归档：`.\legacy\`、`..\_legacy_diag\` |
-| **主力训练机 `jh170`**<br>*(8×RTX 3090)* | 全部微调与评测 | `/6TB/jh/s3dis_local/code/3D_OCSB_v2` *(由私有裸仓 `3D_OCSB.git` 自动检出)* | 权重与实验：`/6TB/jh/s3dis_local/exp/`<br>数据：`/6TB/jh/s3dis_local/data/` + `/6TB/jh/ws_local/data/`<br>Python：`/6TB/jh/conda_envs/gfs_vl/bin/python` (`env_jh170.txt`) |
-| **VLM 特征机 `jh`**<br>*(8×48GB，共享机)* | 仅提 VLM 特征缓存 | `/data01/jh/code/3D_OCSB_v2` *(由私有裸仓 `3D_OCSB.git` 自动检出)* | `RegionPLC` 权重：`/data01/jh/code/GFS-VL/pretrain_weights/sparseunet32_636.pth`<br>VLM 缓存：`/data01/jh/exp/vlm_probe/`<br>*(注：`jh` 必须 `export CUDA_DEVICE_ORDER=PCI_BUS_ID` 并先查 `nvidia-smi` 选空卡)* |
+| **主力训练机 `jh170`**<br>*(8×RTX 3090)* | 常规微调与评测 | `/6TB/jh/s3dis_local/code/3D_OCSB_v2` *(纯 Git `updateInstead` + 自动编译钩子)* | 权重与实验：`/6TB/jh/s3dis_local/exp/`<br>数据：`/6TB/jh/s3dis_local/data/` + `/6TB/jh/ws_local/data/`<br>Python：`/6TB/jh/conda_envs/gfs_vl/bin/python` (`env_jh170.txt`) |
+| **共享大显存训练机 `jh`**<br>*(6×A6000 + 2×6000 Ada，48GB)* | 空闲卡并行训练、评测与 VLM 特征提取 | `/data01/jh/code/3D_OCSB_v2` *(纯 Git `updateInstead` 同步)* | 数据与实验：`/data01/jh/data/`、`/data01/jh/exp/`<br>Python：`/data01/jh/conda_envs/gfs_vl/bin/python`<br>`RegionPLC` 权重与 VLM 缓存：`/data01/jh/code/GFS-VL/pretrain_weights/`、`/data01/jh/exp/vlm_probe/`<br>*(注：共享机启动训练前须先查 `nvidia-smi` 选空卡并设置 `export CUDA_DEVICE_ORDER=PCI_BUS_ID`)* |
 
 ---
 
@@ -25,22 +25,24 @@ git add -A && git commit -m "你的提交说明"
 .\ws_ss_fs3d\scripts\sync_to_server.ps1 -Remote jh      # 需要时同步到 jh
 ```
 
-### 2. 一键查看 `jh170` 显卡占用 + 全部实验总表
+### 2. 一键查看 `jh170` / `jh` 显卡占用 + 全部实验总表
 ```powershell
-python ws_ss_fs3d/scripts/summarize_exp.py --remote jh170        # 只看活跃主实验
+python ws_ss_fs3d/scripts/summarize_exp.py --remote jh170        # 查看 jh170 活跃主实验
+python ws_ss_fs3d/scripts/summarize_exp.py --remote jh           # 查看 jh 显卡与实验目录
 python ws_ss_fs3d/scripts/summarize_exp.py --remote jh170 --all  # 包含历史归档 _archive_probes
+# 或使用本地可视化网页监控台：cd ..\exp_dashboard && .\start.ps1
 ```
 
-### 3. 在 `jh170` 上启动标准实验（示例）
+### 3. 在 `jh170` 或 `jh` 空闲卡上启动标准实验（脚本自动识别本机路径）
 ```bash
 # 纯 3D 主线（ScanNet-20，GPU 2，Fold 0，5-shot，split 0）
-bash /6TB/jh/s3dis_local/code/3D_OCSB_v2/ws_ss_fs3d/scripts/run_scannet_pure3d.sh 2 0 5 0 /6TB/jh/s3dis_local/exp/my_run
+bash ws_ss_fs3d/scripts/run_scannet_pure3d.sh 2 0 5 0 <out_dir>
 
-# 多模态路线（ScanNet-20，mode = gfsvl 或 mm_ocsb）
-bash /6TB/jh/s3dis_local/code/3D_OCSB_v2/ws_ss_fs3d/scripts/run_scannet_mm.sh 2 0 5 mm_ocsb /6TB/jh/s3dis_local/exp/my_mm_run
+# 多模态路线（ScanNet-20，mode = gfsvl / gfsvl_plus / mm_nobridge / mm_ocsb）
+bash ws_ss_fs3d/scripts/run_scannet_mm.sh 2 0 5 mm_ocsb <out_dir>
 
 # S3DIS（method = s_only / scope_adapted / oracle / ocsb_v3 等）
-bash /6TB/jh/s3dis_local/code/3D_OCSB_v2/ws_ss_fs3d/scripts/run_s3dis.sh 2 0 5 0 ocsb_v3 /6TB/jh/s3dis_local/exp/my_s3dis
+bash ws_ss_fs3d/scripts/run_s3dis.sh 2 0 5 0 ocsb_v3 <out_dir>
 ```
 
 ---
@@ -83,6 +85,6 @@ ws_ss_fs3d/
 
 ## 五、下一步精简待办（做完即收口写论文）
 
-1. **收回 `mm_bg_fix_6gpu/` 结果并冻结最终配比**，同时补跑 1 分钟严格对照：**“给 `GFS-VL` 也配上同样 10 个基类原型（`GFS-VL+`）vs `MM-3D-OCSB`（含/不含反事实桥接）”**，核清反事实桥接在多模态下的真实净增益；
+1. **收回正在运行的 8 卡严格公平归因对决（`mm_fair_attr_8gpu/`：`GFS-VL+` vs `MM 无桥接` vs `MM-3D-OCSB`）结果**，核清反事实桥接在多模态下的真实净增益并冻结最终方法；
 2. **先画核心逻辑框架图做减法**，再补齐 `ScanNet-20` 多划分均值 ± 标准差与第二个数据集 **`S3DIS`**；
 3. **补 1 张核心消融表 + 3–4 组点云可视化对比图**，进入英文初稿写作。

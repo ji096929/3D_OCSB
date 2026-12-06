@@ -36,13 +36,18 @@
 
 ---
 
-## 二、多模态特征机 `jh`（8×48GB，共享机）
+## 二、共享大显存训练机 `jh`（6×A6000 + 2×6000 Ada，48GB）
+
+> **定位**：有空闲显卡时可直接用于并行训练与评测（如大显存任务或多组并发），同时承担 `RegionPLC` 多模态特征提取。启动任务前须先检查 `nvidia-smi` 选空卡并设置 `export CUDA_DEVICE_ORDER=PCI_BUS_ID`。
 
 | 资产 | 精确路径 | 说明 |
 | :--- | :--- | :--- |
+| Python 训练环境 | `/data01/jh/conda_envs/gfs_vl/bin/python` | 可直接运行纯 3D 与多模态训练脚本 |
+| ScanNet-20 原始处理数据与体素缓存 | `/data01/jh/data/scannet200_gfs/`、`/data01/jh/data/ws_ss_cache_s1/` | 支持直接微调训练（超点/打包缓存见 `jh170` 或 `/nas_data/jh_ws_ss/`） |
+| S3DIS 原始处理数据 | `/data01/jh/data/s3dis/` | 支持 S3DIS 缓存提取与微调 |
+| 4 套基类预训练权重 | `/data01/jh/exp/ws_ss_fs3d_s1/ptv3_*_base/` | 与 `jh170` 同源 |
 | `RegionPLC` 预训练权重 | `/data01/jh/code/GFS-VL/pretrain_weights/sparseunet32_636.pth` | `GFS-VL` 同款 3D-VLM 权重 |
 | 离线 `CLIP ViT-B/32` 权重 | `/home/jh/.cache/clip/ViT-B-32.pt` | 20 类文本编码 |
 | ScanNet 1,201 场景原始 VLM 缓存 | `/data01/jh/exp/vlm_probe/scannet20_regionplc_sp.pt` | 由 `ws_ss_fs3d/scripts/vlm/extract_vlm_scannet.py` 生成 |
-| ScanNet 打包 VLM 缓存备份 | `/data01/jh/exp/vlm_probe/scannet20_vlm_s0_pack.pt` | `jh170` 同源副本 |
-| 4 套基类预训练权重备份 | `/data01/jh/exp/ws_ss_fs3d_s1/ptv3_*_base/` | 与 `jh170` 一致 |
+| ScanNet 打包 VLM 缓存 | `/data01/jh/exp/vlm_probe/scannet20_vlm_s0_pack.pt` | 与 `jh170` 同源 |
 | 早期广义少样本历史权重（只留档） | `/data01/jh/code/GFS-VL/exp/`（379 GB） | 早期历史归档，当前课题不使用 |
