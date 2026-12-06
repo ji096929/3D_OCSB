@@ -112,17 +112,9 @@ def build_regionplc_s3dis(gfs_root: Path):
 
 
 @torch.no_grad()
-def vlm_forward_s3dis(model, cfg, coord: np.ndarray, color_u8: np.ndarray, device: torch.device) -> tuple:
-    """Runs RegionPLC on 2cm-voxelized, centered S3DIS room (matching PLA S3DISDataset convention)."""
-    xyz_c = coord.astype(np.float32) - coord.astype(np.float32).mean(axis=0, keepdims=True)
-    # Deduplicate at exact 2cm voxel grid (matches voxel_scale=50 -> 10x faster, identical SparseUNet grid)
-    vc = np.floor((xyz_c - xyz_c.min(axis=0)) * 50.0).astype(np.int64)
-    dims = vc.max(axis=0) + 2
-    keys = vc[:, 0] * (dims[1] * dims[2]) + vc[:, 1] * dims[2] + vc[:, 2]
-    _, uniq_idx, inv_idx = np.unique(keys, return_index=True, return_inverse=True)
-
-    xyz = torch.as_tensor(xyz_c[uniq_idx], dtype=torch.float32, device=device)
-    rgb = torch.as_tensor(color_u8[uniq_idx], dtype=torch.float32, device=device) / 127.5 - 1.0
+def _vlm_forward_chunk(model, cfg, xyz_c: np.ndarray, color_u8: np.ndarray, device: torch.device) -> torch.Tensor:
+    xyz = torch.as_tensor(xyz_c, dtype=torch.float32, device=device)
+    rgb = torch.as_tensor(color_u8, dtype=torch.float32, device=device) / 127.5 - 1.0
     voxel_scale = cfg.DATA_CONFIG.DATA_PROCESSOR.voxel_scale
     xyz_v = xyz * voxel_scale
     xyz_v = xyz_v - xyz_v.min(0).values
@@ -139,7 +131,41 @@ def vlm_forward_s3dis(model, cfg, coord: np.ndarray, color_u8: np.ndarray, devic
         "seg_labels": torch.full((xyz.shape[0],), -1, dtype=torch.int64, device=device),
     }
     out = model(data)
-    feats_v = F.normalize(out["all_feats"].float(), dim=-1)  # (N_vox2cm, 512)
+    return F.normalize(out["all_feats"].float(), dim=-1)
+
+
+@torch.no_grad()
+def vlm_forward_s3dis(model, cfg, coord: np.ndarray, color_u8: np.ndarray, device: torch.device, max_vox: int = 180000) -> tuple:
+    """Runs RegionPLC on 2cm-voxelized, centered S3DIS room with automatic spatial tiling for huge rooms."""
+    xyz_c = coord.astype(np.float32) - coord.astype(np.float32).mean(axis=0, keepdims=True)
+    vc = np.floor((xyz_c - xyz_c.min(axis=0)) * 50.0).astype(np.int64)
+    dims = vc.max(axis=0) + 2
+    keys = vc[:, 0] * (dims[1] * dims[2]) + vc[:, 1] * dims[2] + vc[:, 2]
+    _, uniq_idx, inv_idx = np.unique(keys, return_index=True, return_inverse=True)
+
+    xyz_u = xyz_c[uniq_idx]
+    col_u = color_u8[uniq_idx]
+    if xyz_u.shape[0] <= max_vox:
+        feats_v = _vlm_forward_chunk(model, cfg, xyz_u, col_u, device)
+    else:
+        # Tile along longest XY axis with 0.5m overlap so huge auditorium/hallway rooms stay <2.5 GB VRAM
+        axis = int(np.argmax(xyz_u[:, :2].max(0) - xyz_u[:, :2].min(0)))
+        n_tiles = int(np.ceil(xyz_u.shape[0] / float(max_vox))) + 1
+        qs = np.linspace(0.0, 1.0, n_tiles + 1)
+        edges = np.quantile(xyz_u[:, axis], qs)
+        feats_v = torch.zeros((xyz_u.shape[0], 512), dtype=torch.float32, device=device)
+        for ti in range(n_tiles):
+            lo, hi = edges[ti], edges[ti + 1]
+            in_core = (xyz_u[:, axis] >= lo) & (xyz_u[:, axis] <= hi if ti == n_tiles - 1 else xyz_u[:, axis] < hi)
+            in_pad = (xyz_u[:, axis] >= lo - 0.5) & (xyz_u[:, axis] <= hi + 0.5)
+            pad_idx = np.nonzero(in_pad)[0]
+            if pad_idx.size == 0:
+                continue
+            f_pad = _vlm_forward_chunk(model, cfg, xyz_u[pad_idx], col_u[pad_idx], device)
+            core_in_pad = in_core[pad_idx]
+            feats_v[torch.from_numpy(pad_idx[core_in_pad]).long().to(device)] = f_pad[torch.from_numpy(core_in_pad).to(device)]
+            del f_pad
+            torch.cuda.empty_cache()
     return feats_v, inv_idx
 
 
