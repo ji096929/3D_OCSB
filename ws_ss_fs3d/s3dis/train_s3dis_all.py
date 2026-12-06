@@ -9,12 +9,17 @@ Supports all 8 Table rows under identical backbone & budget (1,000 steps, effect
 """
 
 import os
+import sys
 import json
 import time
 import argparse
 import numpy as np
 import torch
 import torch.nn.functional as F
+
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 from ws_ss_fs3d.core.paths import setup_sys_path
 

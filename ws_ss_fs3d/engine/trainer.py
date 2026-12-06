@@ -6,6 +6,7 @@ clean 40% D_base background supervision, ELR, and novel classifier head orthogon
 """
 
 import os
+import sys
 import glob
 import json
 import time
@@ -15,6 +16,10 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import torch
 import torch.nn.functional as F
+
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 from ws_ss_fs3d.core.paths import setup_sys_path, get_scannet_raw_root
 from ws_ss_fs3d.core.exp_meta import get_git_sha, get_gpu_name, MetricsLogger

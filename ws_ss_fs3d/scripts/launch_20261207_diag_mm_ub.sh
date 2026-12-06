@@ -10,6 +10,7 @@ OUT=$ROOT/exp/20261207_diag_mm_upper_bound
 mkdir -p "$OUT"
 
 export WS_BASE_DIR=$ROOT
+export PYTHONPATH=$ROOT/code/3D_OCSB_v2:${PYTHONPATH:-}
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 export LD_LIBRARY_PATH=$(ls -d /6TB/jh/conda_envs/gfs_vl/lib/python3.10/site-packages/nvidia/*/lib /6TB/jh/conda_envs/gfs_vl/lib $ROOT/cudnn9_lib /usr/local/cuda*/lib64 2>/dev/null | paste -sd:)
 
