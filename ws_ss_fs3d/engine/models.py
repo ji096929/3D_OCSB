@@ -187,6 +187,7 @@ def init_dual_semantic_head(
     mu_vlm: torch.Tensor,
     device: torch.device,
     steps: int = 250,
+    sem_scale_init: torch.Tensor = None,
 ) -> float:
     """Initializes centered CLIP text anchors and pre-warms vlm_proj unsupervisedly on U (~1.5s)."""
     if not model.dual_head or model.vlm_proj is None:
@@ -196,7 +197,10 @@ def init_dual_semantic_head(
         t_c = F.normalize(t_raw - mu_vlm.to(device), dim=-1)
         model.sem_text.copy_(t_c)
         model.sem_delta.zero_()
-        model.sem_scale.fill_(8.0)
+        if sem_scale_init is not None and sem_scale_init.numel() == model.sem_scale.numel():
+            model.sem_scale.copy_(sem_scale_init.float().to(device))
+        else:
+            model.sem_scale.fill_(8.0)
 
     z3_d = F.normalize(z3_u.float().to(device), dim=-1)
     zvl_d = zvl_u.float().to(device)

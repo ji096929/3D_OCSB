@@ -47,6 +47,8 @@ from ws_ss_fs3d.data.datasets import (
     voxelize_crop_with_weights,
     prepare_support_scenes,
     preload_val_scenes,
+    extract_compact_support_instances,
+    mix_support_instances_into_crop,
 )
 from ws_ss_fs3d.engine.models import FullBackbonePTv3, init_head_from_support, init_dual_semantic_head, evaluate_full_res
 from ws_ss_fs3d.methods.prototypes import (
@@ -200,7 +202,7 @@ def refresh_pseudo_bank_from_teacher(
             ctb_ctx["zvl_db"].to(device), ctb_ctx["y_db"].to(device),
             alpha_txt=args.vlm_alpha_txt, temp_init=args.ctb_temp,
             use_mlp=(not args.ctb_no_mlp), use_diff=(not args.ctb_no_diff),
-            fixed_sim_3d_base=ctb_ctx.get("sim_3d_base_s0"),
+            shot=k_shot,
         )
         if args.joint_head and not args.ctb_hard_labels:
             sp_prob_bank = {sc: P_joint[offsets[i]:offsets[i + 1]].copy() for i, sc in enumerate(u_scans)}
@@ -276,6 +278,7 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--vlm-alpha-txt", type=float, default=0.6)
     ap.add_argument("--joint-head", action="store_true", help="Use unified (B + N)-class semantic head instead of collapsed (N + 1) head.")
     ap.add_argument("--dual-head", action="store_true", help="Enable pure-3D dual-space hallucinated semantic mirror head at train & test time.")
+    ap.add_argument("--mix-sup", action="store_true", help="Contextual Support-to-Unlabeled compact object mixing (CTB-Mix).")
     ap.add_argument("--vlm-align", type=float, default=0.0, help="Training-only cross-modal feature alignment weight to frozen 3D-VLM.")
     ap.add_argument("--sup-weight", type=float, default=1.0, help="Support S branch loss multiplier.")
     ap.add_argument("--cb-u-sample", action="store_true", help="50/50 natural + rare-novel class-balanced U scene sampling.")
@@ -377,18 +380,21 @@ def main():
     sp_prob_bank = None
     ctb_ctx = None
     sup_cls_w = None
+    bad_1s_classes = set()
+    sem_scale_init = None
     if args.vlm_mode == "ctb3d" and vlm_pack is not None:
         zvl_db_cpu, y_db_cpu = load_dbase_vlm_superpoints(
             d_base_rooms, base_ids, args.full_cache_dir, vlm_pack, scannet_train_dir, max_scans=160,
         )
-        sim_3d_base_s0 = (F.normalize(p_fg0, dim=-1) @ F.normalize(P10_0, dim=-1).T).max(dim=1).values.detach()
-        w_t_s0 = torch.clamp((sim_3d_base_s0 - 0.55) / 0.18, 0.0, 1.0)
-        sup_cls_w = torch.clamp(1.0 - w_t_s0, min=0.20).detach()
-        ctb_ctx = dict(zvl_db=zvl_db_cpu, y_db=y_db_cpu, sim_3d_base_s0=sim_3d_base_s0.cpu())
+        ctb_ctx = dict(zvl_db=zvl_db_cpu, y_db=y_db_cpu)
         zvl_u0 = torch.cat([vlm_pack["sp_vlm"][sc].float() for sc in u_scenes], dim=0).to(device)
         X3_sup0, Xvl_sup0, y_sup0, X3_neg0, Xvl_neg0 = collect_support_sp_samples(
             sup_sc_set, z_sl, y_sl, vsp_sl, nsp_sl, vlm_pack["sp_vlm"], len(base_ids), num_novel, device,
         )
+        pvl_fg0 = F.normalize(vlm_pack["sup_glob_vl"][(args.fold, args.shot)].float().to(device), dim=-1)
+        Pvl_bg0 = F.normalize(vlm_pack["P_vl_base"][args.fold].float().to(device), dim=-1)
+        Tn0 = F.normalize(vlm_pack["T20"][novel_ids].float().to(device), dim=-1)
+        txt_margin0 = (pvl_fg0 * Tn0).sum(dim=-1) - (Pvl_bg0 @ Tn0.T).max(dim=0).values
         P_joint0, p_sp0, w_sp0, role_sp0 = run_ctb_bridging(
             z_u0, zvl_u0, val_u0, offs, p_fg0, sub_banks0, P10_0,
             vlm_pack["sup_glob_vl"][(args.fold, args.shot)].to(device),
@@ -399,8 +405,23 @@ def main():
             zvl_db_cpu.to(device), y_db_cpu.to(device),
             alpha_txt=args.vlm_alpha_txt, temp_init=args.ctb_temp,
             use_mlp=(not args.ctb_no_mlp), use_diff=(not args.ctb_no_diff),
-            fixed_sim_3d_base=sim_3d_base_s0,
+            shot=args.shot,
         )
+        # Only damp a 1-shot support class if its visual prototype has negative text margin and low coverage
+        if args.shot == 1:
+            sup_w_list = []
+            for c_i in range(num_novel):
+                if float(txt_margin0[c_i].item()) < -0.05:
+                    sup_w_list.append(0.35)
+                    bad_1s_classes.add(c_i + 1)
+                else:
+                    sup_w_list.append(1.0)
+            sup_cls_w = torch.tensor(sup_w_list, dtype=torch.float32, device=device)
+        # Reliability-calibrated DualHead sem_scale init: 8.0 for reliable classes, 4.0 for VLM-negative-margin classes
+        sem_scale_init = torch.full((len(base_ids) + num_novel,), 8.0, dtype=torch.float32)
+        for c_i in range(num_novel):
+            if float(txt_margin0[c_i].item()) < 0.0 and (c_i + 1) not in bad_1s_classes:
+                sem_scale_init[len(base_ids) + c_i] = 4.0
         if args.joint_head and not args.ctb_hard_labels:
             sp_prob_bank = {sc: P_joint0[offs[i]:offs[i + 1]].copy() for i, sc in enumerate(u_scenes)}
         del zvl_u0, X3_sup0, Xvl_sup0, y_sup0, X3_neg0, Xvl_neg0, P_joint0
@@ -510,7 +531,7 @@ def main():
     init_head_from_support(model, sup_scenes, num_novel, device, rng, p_base=P10_0 if args.joint_head else None)
     if model.dual_head and z_u0_cpu is not None and zvl_u0_pw is not None and mu_vlm_dev is not None:
         T_joint_init = torch.cat([vlm_pack["T20"][base_ids], vlm_pack["T20"][novel_ids]], dim=0)
-        pw_cos = init_dual_semantic_head(model, z_u0_cpu, zvl_u0_pw, val_u0_cpu, T_joint_init, mu_vlm_dev, device)
+        pw_cos = init_dual_semantic_head(model, z_u0_cpu, zvl_u0_pw, val_u0_cpu, T_joint_init, mu_vlm_dev, device, sem_scale_init=sem_scale_init)
         print(f"  [DUAL_HEAD_INIT] Pre-warmed vlm_proj unsupervisedly on U: cos={pw_cos:.3f}", flush=True)
     del z_u0_cpu, val_u0_cpu, zvl_u0_pw
     torch.cuda.empty_cache()
@@ -552,6 +573,11 @@ def main():
         return [pl if pl else list(u_scenes) for pl in pools]
 
     cls_scene_pools = _build_cls_pools(sp_bank) if args.cb_u_sample else None
+    sup_inst_pool = extract_compact_support_instances(sup_scenes, num_novel, grid_size=0.02, skip_classes=bad_1s_classes) if args.mix_sup else None
+    if sup_inst_pool is not None:
+        n_mix_c = sum(1 for v in sup_inst_pool.values() if v)
+        n_mix_i = sum(len(v) for v in sup_inst_pool.values())
+        print(f"  [CTB_MIX] Extracted {n_mix_i} compact support instances across {n_mix_c}/{num_novel} classes (skip={sorted(bad_1s_classes)})", flush=True)
     u_order, u_ptr, u_seed_ctr = rng.permutation(len(u_scenes)), 0, seed * 100000
     u_pool, u_prefetch_q = ThreadPoolExecutor(max_workers=2), deque()
     need_sp_ids = (sp_prob_bank is not None) or (args.vlm_align > 0.0 and vlm_pack is not None)
@@ -572,6 +598,10 @@ def main():
                 point_max=65536, rng=sub_rng, center_on_fg=False,
             )
             spu_v = None
+        if sup_inst_pool is not None and sub_rng.random() < 0.5:
+            cu_v, colu_v, noru_v, lblu_v, wu_v, spu_v = mix_support_instances_into_crop(
+                cu_v, colu_v, noru_v, lblu_v, wu_v, spu_v, sup_inst_pool, sub_rng, n_paste=2,
+            )
         aug_st = apply_strong_3d_aug(cu_v, colu_v, noru_v, rng=sub_rng)
         aug_w = apply_weak_3d_aug(cu_v, colu_v, noru_v, rng=sub_rng) if args.elr_weight > 0.0 else None
         kidx = aug_st["keep_idx"]
@@ -653,10 +683,17 @@ def main():
                         P_sc = sp_prob_bank[sc_u_id]
                         sp_t = torch.from_numpy(spu_k).long()
                         m_sp = (sp_t >= 0) & (sp_t < P_sc.shape[0]) & (w_u.cpu() > 0)
-                        if m_sp.any():
-                            m_sp_dev = m_sp.to(device)
-                            q_u = torch.from_numpy(P_sc[sp_t[m_sp].numpy()].astype(np.float32)).to(device)
-                            u_loss = soft_balanced_joint_distill_loss(lg_u_joint[m_sp_dev], q_u, num_base_head, num_novel)
+                        m_mix = (sp_t <= -2) & (w_u.cpu() > 0)
+                        m_use = m_sp | m_mix
+                        if m_use.any():
+                            m_use_dev = m_use.to(device)
+                            q_full = torch.zeros((sp_t.shape[0], num_base_head + num_novel), dtype=torch.float32)
+                            if m_sp.any():
+                                q_full[m_sp] = torch.from_numpy(P_sc[sp_t[m_sp].numpy()].astype(np.float32))
+                            if m_mix.any():
+                                cls_mix = (-sp_t[m_mix] - 2).clamp(0, num_novel - 1)
+                                q_full[m_mix, num_base_head + cls_mix] = 1.0
+                            u_loss = soft_balanced_joint_distill_loss(lg_u_joint[m_use_dev], q_full[m_use].to(device), num_base_head, num_novel)
                         else:
                             u_loss = lg_u.sum() * 0.0
                         if args.u_lovasz_w > 0.0 and ((y_u > 0) & (w_u >= 0.5)).any():

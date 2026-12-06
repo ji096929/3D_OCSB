@@ -161,3 +161,97 @@ def preload_val_scenes(val_scenes: list, novel_ids: list, grid_size: float = 0.0
         full_gt = map_raw_to_novel_labels(raw_seg, novel_ids).astype(np.int8)
         out.append((d["coord"].astype(np.float32), d["grid_coord"].astype(np.int32), feat, d["inverse"].astype(np.int32), full_gt))
     return out
+
+
+def extract_compact_support_instances(
+    sup_scenes: list,
+    num_novel: int,
+    grid_size: float = 0.02,
+    min_vox: int = 25,
+    max_vox: int = 6000,
+    skip_classes: set = None,
+) -> dict:
+    """Extracts compact clean Support S novel object instances for contextual mixing into U crops."""
+    inst_by_cls = {c: [] for c in range(1, num_novel + 1)}
+    skip_set = skip_classes or set()
+    for sc in sup_scenes:
+        coord, color, normal, lbl = sc["coord"], sc["color"], sc["normal"], sc["lbl"]
+        for c in range(1, num_novel + 1):
+            if c in skip_set:
+                continue
+            m = lbl == c
+            if int(m.sum()) < min_vox:
+                continue
+            c_pts = coord[m].astype(np.float32)
+            col_pts = color[m].astype(np.float32)
+            nrm_pts = normal[m].astype(np.float32)
+            vc = np.floor((c_pts - c_pts.min(axis=0)) / grid_size).astype(np.int64)
+            dims = vc.max(axis=0) + 2
+            keys = vc[:, 0] * (dims[1] * dims[2]) + vc[:, 1] * dims[2] + vc[:, 2]
+            _, uidx = np.unique(keys, return_index=True)
+            if uidx.size < min_vox or uidx.size > max_vox:
+                continue
+            cv = c_pts[uidx]
+            rel = cv.copy()
+            rel[:, 0] -= float(cv[:, 0].mean())
+            rel[:, 1] -= float(cv[:, 1].mean())
+            rel[:, 2] -= float(cv[:, 2].min())
+            inst_by_cls[c].append((rel, col_pts[uidx], nrm_pts[uidx]))
+    return inst_by_cls
+
+
+def mix_support_instances_into_crop(
+    cu_v: np.ndarray,
+    colu_v: np.ndarray,
+    noru_v: np.ndarray,
+    lblu_v: np.ndarray,
+    wu_v: np.ndarray,
+    spu_v: np.ndarray,
+    inst_by_cls: dict,
+    rng: np.random.Generator,
+    n_paste: int = 2,
+) -> tuple:
+    """Mixes compact rotated Support S novel instances into an unlabeled U crop (encoded via sp_id = -(c+1))."""
+    avail = [c for c, lst in inst_by_cls.items() if len(lst) > 0]
+    if not avail or cu_v.shape[0] < 64:
+        return cu_v, colu_v, noru_v, lblu_v, wu_v, spu_v
+    k = min(n_paste, len(avail))
+    chosen = rng.choice(avail, size=k, replace=False)
+    z_min, z_max = float(cu_v[:, 2].min()), float(cu_v[:, 2].max())
+    z_cap = z_min + 0.65 * max(0.2, z_max - z_min)
+    cand = np.nonzero(cu_v[:, 2] <= z_cap)[0]
+    if cand.size == 0:
+        cand = np.arange(cu_v.shape[0])
+
+    c_l, col_l, nrm_l, lbl_l, w_l, sp_l = [cu_v], [colu_v], [noru_v], [lblu_v], [wu_v], ([spu_v] if spu_v is not None else None)
+    for c in chosen:
+        lst = inst_by_cls[int(c)]
+        rel, col_i, nrm_i = lst[int(rng.integers(0, len(lst)))]
+        ang = float(rng.uniform(0.0, 2.0 * np.pi))
+        ca, sa = float(np.cos(ang)), float(np.sin(ang))
+        sc_f = float(rng.uniform(0.90, 1.10))
+        x_r = (rel[:, 0] * ca - rel[:, 1] * sa) * sc_f
+        y_r = (rel[:, 0] * sa + rel[:, 1] * ca) * sc_f
+        z_r = rel[:, 2] * sc_f
+        anchor = cu_v[int(cand[int(rng.integers(0, cand.size))])]
+        c_new = np.stack([x_r + anchor[0], y_r + anchor[1], z_r + anchor[2]], axis=1).astype(np.float32)
+        nx_r = nrm_i[:, 0] * ca - nrm_i[:, 1] * sa
+        ny_r = nrm_i[:, 0] * sa + nrm_i[:, 1] * ca
+        nrm_new = np.stack([nx_r, ny_r, nrm_i[:, 2]], axis=1).astype(np.float32)
+        n_pts = c_new.shape[0]
+        c_l.append(c_new)
+        col_l.append(col_i.astype(np.float32))
+        nrm_l.append(nrm_new)
+        lbl_l.append(np.full(n_pts, int(c), dtype=lblu_v.dtype))
+        w_l.append(np.ones(n_pts, dtype=wu_v.dtype))
+        if sp_l is not None:
+            sp_l.append(np.full(n_pts, -(int(c) + 1), dtype=spu_v.dtype))
+
+    return (
+        np.concatenate(c_l, axis=0),
+        np.concatenate(col_l, axis=0),
+        np.concatenate(nrm_l, axis=0),
+        np.concatenate(lbl_l, axis=0),
+        np.concatenate(w_l, axis=0),
+        np.concatenate(sp_l, axis=0) if sp_l is not None else None,
+    )

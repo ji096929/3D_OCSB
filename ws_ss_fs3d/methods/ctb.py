@@ -260,6 +260,7 @@ def run_ctb_bridging(
     w_ent: float = 0.15,
     steps: int = 240,
     lr: float = 0.025,
+    shot: int = 1,
     fixed_sim_3d_base: torch.Tensor = None,
 ) -> tuple:
     """Runs Counterfactual Transductive Bridging and returns calibrated (B+N)-class posteriors + hard pseudo bank."""
@@ -270,25 +271,29 @@ def run_ctb_bridging(
     zvl_u_n = F.normalize(zvl_u, dim=-1)
 
     with torch.no_grad():
+        # Bayesian shot-adaptive text prior: stronger text shrinkage at K=1 (0.80), visual-dominant at K=5 (0.44)
+        eff_alpha = 1.0 / (1.0 + 0.25 * float(max(1, shot)))
         s_init = compute_dual_init_scores(
-            z3_u, zvl_u_n, val_u, p3_fg, sb3, P3_bg, pvl_fg, sbvl, Pvl_bg, T_b, T_n, alpha_txt=alpha_txt,
+            z3_u, zvl_u_n, val_u, p3_fg, sb3, P3_bg, pvl_fg, sbvl, Pvl_bg, T_b, T_n, alpha_txt=eff_alpha,
         )
-        # Stage-1 base-collision adaptive text gate: if a 1-shot 3D visual prototype collapses onto a Stage-1 base
-        # class (cos > 0.60, e.g., tiny table -> desk), smoothly lean on its CLIP text prior to avoid class starvation.
+        # Targeted 1-shot starvation + negative visual-text consistency guard (never downweights healthy or 5-shot classes)
         st_raw = zvl_u_n @ T_ord.T
         sc_t = float(
             (s_init - s_init.mean(dim=1, keepdim=True))[val_u].std().item()
             / max(1e-6, (st_raw - st_raw.mean(dim=1, keepdim=True))[val_u].std().item())
         )
         st_m = (st_raw - st_raw.mean(dim=1, keepdim=True)) * sc_t + s_init.mean(dim=1, keepdim=True)
-        sim_3d_base = fixed_sim_3d_base.to(device) if fixed_sim_3d_base is not None else (p3_fg @ P3_bg.T).max(dim=1).values
         s_cal = s_init.clone()
-        sup_cls_weights = []
-        for c in range(N):
-            w_t = float(torch.clamp((sim_3d_base[c] - 0.55) / 0.18, 0.0, 1.0).item())
-            if w_t > 0.0:
-                s_cal[:, B + c] = (1.0 - w_t) * s_init[:, B + c] + w_t * st_m[:, B + c]
-            sup_cls_weights.append(max(0.20, 1.0 - w_t))
+        sup_cls_weights = [1.0] * N
+        if shot == 1:
+            txt_self = (F.normalize(pvl_fg, dim=-1) * F.normalize(T_n, dim=-1)).sum(dim=-1)
+            txt_bg = (F.normalize(Pvl_bg, dim=-1) @ F.normalize(T_n, dim=-1).T).max(dim=0).values
+            pred0 = s_init[val_u].argmax(dim=1)
+            for c in range(N):
+                frac_c = float((pred0 == (B + c)).float().mean().item())
+                if frac_c < 0.008 and float(txt_self[c].item()) < float(txt_bg[c].item()):
+                    s_cal[:, B + c] = 0.25 * s_init[:, B + c] + 0.75 * st_m[:, B + c]
+                    sup_cls_weights[c] = 0.35
 
         P_tgt = F.softmax(s_cal / temp_init, dim=1)
         top2 = torch.topk(P_tgt, k=2, dim=1).values
