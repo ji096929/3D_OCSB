@@ -24,6 +24,7 @@ write_exp_meta(
 )
 "
 
+PIDS=()
 run_one () {
   local GPU=$1 FOLD=$2 SHOT=$3 NAME=$4
   shift 4
@@ -40,23 +41,22 @@ run_one () {
     --log-every 25 --eval-every 500 \
     --out-json "$OUT/${NAME}.json" \
     "$@" > "$OUT/${NAME}.log" 2>&1 &
-  echo $!
+  PIDS+=($!)
 }
 
-PIDS=()
 # GPUs 0-1: Unlocked Oracle-Full with unified 20-class head + no ELR + CB sampling + lr2 (true ceiling!)
-PIDS+=($(run_one 0 0 5 sn20_f0_5s_s0_oracle__u20_lr2   --vlm-mode mm_nobridge --oracle-mode oracle_full --joint-head --sup-weight 0.5 --u-balanced-ce --cb-u-sample --refresh-steps))
-PIDS+=($(run_one 1 1 5 sn20_f1_5s_s0_oracle__u20_lr2   --vlm-mode mm_nobridge --oracle-mode oracle_full --joint-head --sup-weight 0.5 --u-balanced-ce --cb-u-sample --refresh-steps))
+run_one 0 0 5 sn20_f0_5s_s0_oracle__u20_lr2   --vlm-mode mm_nobridge --oracle-mode oracle_full --joint-head --sup-weight 0.5 --u-balanced-ce --cb-u-sample --refresh-steps
+run_one 1 1 5 sn20_f1_5s_s0_oracle__u20_lr2   --vlm-mode mm_nobridge --oracle-mode oracle_full --joint-head --sup-weight 0.5 --u-balanced-ce --cb-u-sample --refresh-steps
 
 # GPUs 2-3: Strict-parity GFS-VL under EXACT same lr=2e-4/6e-4/3e-3 (airtight baseline parity!)
-PIDS+=($(run_one 2 0 5 sn20_f0_5s_s0_gfsvl__lr2        --vlm-mode gfsvl --u-balanced-ce --bg-ratio-init 1.0 --bg-ratio-refresh 1.0 --focal-base-replay --refresh-steps))
-PIDS+=($(run_one 3 1 5 sn20_f1_5s_s0_gfsvl__lr2        --vlm-mode gfsvl --u-balanced-ce --bg-ratio-init 1.0 --bg-ratio-refresh 1.0 --focal-base-replay --refresh-steps))
+run_one 2 0 5 sn20_f0_5s_s0_gfsvl__lr2        --vlm-mode gfsvl --u-balanced-ce --bg-ratio-init 1.0 --bg-ratio-refresh 1.0 --focal-base-replay --refresh-steps
+run_one 3 1 5 sn20_f1_5s_s0_gfsvl__lr2        --vlm-mode gfsvl --u-balanced-ce --bg-ratio-init 1.0 --bg-ratio-refresh 1.0 --focal-base-replay --refresh-steps
 
 # GPUs 4-7: Full CTB-3D across ALL 4 ScanNet-20 cells (F0/F1 x 1s/5s) — 100% Pure-3D PTv3 at test time!
-PIDS+=($(run_one 4 0 5 sn20_f0_5s_s0_ctb3d             --vlm-mode ctb3d --joint-head --vlm-align 1.0 --sup-weight 0.5 --cb-u-sample --refresh-steps 400))
-PIDS+=($(run_one 5 1 5 sn20_f1_5s_s0_ctb3d             --vlm-mode ctb3d --joint-head --vlm-align 1.0 --sup-weight 0.5 --cb-u-sample --refresh-steps 400))
-PIDS+=($(run_one 6 0 1 sn20_f0_1s_s0_ctb3d             --vlm-mode ctb3d --joint-head --vlm-align 1.0 --sup-weight 0.5 --cb-u-sample --refresh-steps 400))
-PIDS+=($(run_one 7 1 1 sn20_f1_1s_s0_ctb3d             --vlm-mode ctb3d --joint-head --vlm-align 1.0 --sup-weight 0.5 --cb-u-sample --refresh-steps 400))
+run_one 4 0 5 sn20_f0_5s_s0_ctb3d             --vlm-mode ctb3d --joint-head --vlm-align 1.0 --sup-weight 0.5 --cb-u-sample --refresh-steps 400
+run_one 5 1 5 sn20_f1_5s_s0_ctb3d             --vlm-mode ctb3d --joint-head --vlm-align 1.0 --sup-weight 0.5 --cb-u-sample --refresh-steps 400
+run_one 6 0 1 sn20_f0_1s_s0_ctb3d             --vlm-mode ctb3d --joint-head --vlm-align 1.0 --sup-weight 0.5 --cb-u-sample --refresh-steps 400
+run_one 7 1 1 sn20_f1_1s_s0_ctb3d             --vlm-mode ctb3d --joint-head --vlm-align 1.0 --sup-weight 0.5 --cb-u-sample --refresh-steps 400
 
 echo "LAUNCHED 8 CTB-3D SCREEN PIDS: ${PIDS[*]}"
 FAIL=0
