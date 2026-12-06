@@ -22,6 +22,8 @@
 | ScanNet-20 全超点 `dec0_dec2` 缓存 | `/6TB/jh/s3dis_local/data/scannet_full_sp/f{0,1}/` | 5.6 GB | 供 Step-0 / 刷新读超点索引 |
 | ScanNet-20 Step-0 `.pt` 打包缓存 | `/6TB/jh/s3dis_local/exp/scannet_prep/prep_f{0,1}_dec0_dec2.pt` | 2.1 GB | 秒级启动 Step-0 桥接 |
 | ScanNet-20 RegionPLC 多模态包 | `/6TB/jh/s3dis_local/exp/vlm_probe/scannet20_vlm_s0_pack.pt` | 1.5 GB | 由 `ws_ss_fs3d/scripts/vlm/pack_vlm_for_jh170.py` 生成 |
+| S3DIS RegionPLC 多模态包 | `/6TB/jh/s3dis_local/exp/vlm_probe/s3dis_vlm_s0_pack.pt` | 146 MB | 由 `ws_ss_fs3d/scripts/vlm/extract_vlm_s3dis.py` 生成 |
+| RegionPLC 与 CLIP 离线权重 | `/6TB/jh/s3dis_local/code/GFS-VL/pretrain_weights/sparseunet32_636.pth`、`/home/jh/.cache/clip/ViT-B-32.pt` | 454 MB | 供 `jh170` 原生提取多模态特征 |
 | S3DIS 原始数据与缓存 | `/6TB/jh/s3dis_local/data/{s3dis, s3dis_cache, s3dis_pseudo_dec0}` | 26.8 GB | S3DIS 全 6-way 1/5-shot 数据与伪标签 |
 | S3DIS Step-0 `.pt` 打包缓存 | `/6TB/jh/s3dis_local/exp/s3dis_prep/prep_s3dis_f{0,1}_dec0_dec2.pt` | 159 MB | 秒级启动 S3DIS `ocsb_v3` |
 | Python 环境与 cuDNN | `/6TB/jh/conda_envs/gfs_vl/` + `/6TB/jh/s3dis_local/cudnn9_lib/` | — | 精确包清单已入 Git：`ws_ss_fs3d/env_jh170.txt` |
