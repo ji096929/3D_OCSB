@@ -71,14 +71,18 @@ class PTv3TrainHooks:
 class FullBackbonePTv3(nn.Module):
     LAYER_DIMS = {"dec0": 64, "dec2": 128, "dec0_dec2": 192}
 
-    def __init__(self, backbone: nn.Module, num_novel: int, layer: str = "dec0"):
+    def __init__(self, backbone: nn.Module, num_novel: int, layer: str = "dec0", num_base: int = 0, vlm_dim: int = 0):
         super().__init__()
         assert layer in self.LAYER_DIMS, f"Unsupported layer: {layer}"
         self.layer = layer
         self.feat_dim = self.LAYER_DIMS[layer]
+        self.num_base = int(num_base)
+        self.num_novel = int(num_novel)
         self.backbone = backbone
         self.hooks = PTv3TrainHooks(backbone, layer=layer)
-        self.head = BalancedCosineHead(self.feat_dim, num_novel + 1, scale=12.0)
+        head_classes = (self.num_base + self.num_novel) if self.num_base > 0 else (self.num_novel + 1)
+        self.head = BalancedCosineHead(self.feat_dim, head_classes, scale=12.0)
+        self.vlm_proj = nn.Linear(self.feat_dim, vlm_dim, bias=False) if vlm_dim > 0 else None
 
     def extract_feat(self, batch: dict) -> torch.Tensor:
         _ = self.backbone(batch)
@@ -89,12 +93,28 @@ class FullBackbonePTv3(nn.Module):
         dec0, dec2 = self.hooks.get_dec0_dec2()
         return F.normalize(torch.cat([F.normalize(dec0, dim=-1), F.normalize(dec2, dim=-1)], dim=-1), dim=-1)
 
+    def marginalize_to_novel(self, lg_joint: torch.Tensor) -> torch.Tensor:
+        if self.num_base <= 0:
+            return lg_joint
+        return torch.cat([torch.logsumexp(lg_joint[:, :self.num_base], dim=-1, keepdim=True), lg_joint[:, self.num_base:]], dim=-1)
+
+    def forward_joint(self, batch: dict) -> tuple:
+        feat = self.extract_feat(batch)
+        return self.head(feat), feat
+
     def forward(self, batch: dict) -> torch.Tensor:
-        return self.head(self.extract_feat(batch))
+        return self.marginalize_to_novel(self.head(self.extract_feat(batch)))
 
 
 @torch.no_grad()
-def init_head_from_support(model: FullBackbonePTv3, sup_scenes: list, num_novel: int, device: torch.device, rng):
+def init_head_from_support(
+    model: FullBackbonePTv3,
+    sup_scenes: list,
+    num_novel: int,
+    device: torch.device,
+    rng,
+    p_base: torch.Tensor = None,
+):
     model.eval()
     sums = torch.zeros((num_novel + 1, model.feat_dim), device=device)
     cnts = torch.zeros(num_novel + 1, device=device)
@@ -111,10 +131,18 @@ def init_head_from_support(model: FullBackbonePTv3, sup_scenes: list, num_novel:
             if m.any():
                 sums[c] += f[m].sum(dim=0)
                 cnts[c] += m.sum()
-    for c in range(num_novel + 1):
-        if cnts[c] > 0:
-            model.head.weight[c] = F.normalize(sums[c] / cnts[c], dim=-1)
-    model.head.bias[0] = 0.5
+    if model.num_base > 0:
+        if p_base is not None and p_base.shape[0] == model.num_base:
+            model.head.weight[:model.num_base] = F.normalize(p_base.to(device), dim=-1)
+        for c in range(1, num_novel + 1):
+            if cnts[c] > 0:
+                model.head.weight[model.num_base + c - 1] = F.normalize(sums[c] / cnts[c], dim=-1)
+        model.head.bias.zero_()
+    else:
+        for c in range(num_novel + 1):
+            if cnts[c] > 0:
+                model.head.weight[c] = F.normalize(sums[c] / cnts[c], dim=-1)
+        model.head.bias[0] = 0.5
 
 
 @torch.no_grad()

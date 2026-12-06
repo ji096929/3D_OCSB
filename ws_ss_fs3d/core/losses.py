@@ -109,3 +109,34 @@ def base_bg_supervision_loss(
         return weight * loss_bg0 + 0.25 * loss_baux
     loss_bg0 = F.cross_entropy(logits_novel, torch.zeros_like(base_targets))
     return weight * (loss_bg0 + 0.5 * loss_baux)
+
+
+def soft_balanced_joint_distill_loss(
+    logits_joint: torch.Tensor,
+    target_probs: torch.Tensor,
+    num_base: int,
+    num_novel: int,
+    min_mass: float = 5.0,
+) -> torch.Tensor:
+    """Class-balanced soft cross-entropy over (B + N)-class calibrated posteriors on unlabeled U.
+
+    Preserves full base-class structure and boundary uncertainty while giving rare novel classes
+    equal per-class gradient weight against dominant background surfaces.
+    """
+    log_p = F.log_softmax(logits_joint, dim=-1)
+    ce = -(target_probs * log_p).sum(dim=-1)
+    q_bg = target_probs[:, :num_base].sum(dim=-1)
+    bg_mass = q_bg.sum()
+    nv_losses = []
+    for c in range(num_novel):
+        qc = target_probs[:, num_base + c]
+        mc = qc.sum()
+        if mc >= min_mass:
+            nv_losses.append((ce * qc).sum() / mc.clamp_min(1e-6))
+    if bg_mass >= min_mass and nv_losses:
+        return 0.5 * ((ce * q_bg).sum() / bg_mass.clamp_min(1e-6)) + torch.stack(nv_losses).mean()
+    if nv_losses:
+        return torch.stack(nv_losses).mean()
+    if bg_mass >= 1e-6:
+        return (ce * q_bg).sum() / bg_mass.clamp_min(1e-6)
+    return logits_joint.sum() * 0.0

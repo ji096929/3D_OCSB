@@ -91,8 +91,9 @@ def voxelize_crop_with_weights(
     point_max: int = 65536,
     rng: np.random.Generator = None,
     center_on_fg: bool = False,
+    extra_ids: np.ndarray = None,
 ) -> tuple:
-    """Canonical voxelization + SphereCrop tracking both labels and per-point weights."""
+    """Canonical voxelization + SphereCrop tracking labels, per-point weights, and optional extra IDs (e.g. sp_ids)."""
     if rng is None:
         rng = np.random.default_rng()
     coord = coord.astype(np.float32)
@@ -107,6 +108,7 @@ def voxelize_crop_with_weights(
     nor_v = normal[uniq_idx].astype(np.float32)
     lbl_v = labels[uniq_idx].copy()
     w_v = weights[uniq_idx].copy() if weights is not None else np.ones(c_v.shape[0], dtype=np.float32)
+    ext_v = extra_ids[uniq_idx].copy() if extra_ids is not None else None
 
     if c_v.shape[0] > point_max:
         if center_on_fg and (lbl_v > 0).any():
@@ -117,6 +119,10 @@ def voxelize_crop_with_weights(
         dist2 = ((c_v - anchor) ** 2).sum(axis=1)
         keep = np.argpartition(dist2, point_max)[:point_max]
         c_v, col_v, nor_v, lbl_v, w_v = c_v[keep], col_v[keep], nor_v[keep], lbl_v[keep], w_v[keep]
+        if ext_v is not None:
+            ext_v = ext_v[keep]
+    if extra_ids is not None:
+        return c_v, col_v, nor_v, lbl_v, w_v, ext_v
     return c_v, col_v, nor_v, lbl_v, w_v
 
 
