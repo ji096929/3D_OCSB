@@ -17,6 +17,7 @@ import torch
 import torch.nn.functional as F
 
 from ws_ss_fs3d.core.paths import setup_sys_path, get_scannet_raw_root
+from ws_ss_fs3d.core.exp_meta import get_git_sha, get_gpu_name, MetricsLogger
 
 setup_sys_path()
 from pointcept.datasets.transform import GridSample, CenterShift, NormalizeColor
@@ -240,7 +241,9 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--vlm-pack", default="")
     ap.add_argument("--vlm-mode", default="none", choices=["none", "gfsvl", "gfsvl_plus", "mm_nobridge", "mm_ocsb"])
     ap.add_argument("--vlm-alpha-txt", type=float, default=0.6)
-    ap.add_argument("--eval-every", type=int, default=0)
+    ap.add_argument("--oracle-mode", default="none", choices=["none", "oracle_full", "oracle_add_c", "oracle_prune_fp"])
+    ap.add_argument("--log-every", type=int, default=25)
+    ap.add_argument("--eval-every", type=int, default=500)
     ap.add_argument("--out-json", required=True)
     ap.add_argument("--save-ckpt", default="")
     return ap
@@ -363,13 +366,47 @@ def main():
             abs_prob_weight=args.abs_prob_weight, fg_damp=(not args.no_fg_damp),
         )
 
+    if args.oracle_mode != "none":
+        # Strictly for upper-bound diagnostic ceilings (never enabled in real methods)
+        val_np = val_u0.detach().cpu().numpy()
+        p_or = np.full(sp_gt0.shape[0], -1, dtype=np.int8)
+        w_or = np.zeros(sp_gt0.shape[0], dtype=np.float32)
+        r_or = np.full(sp_gt0.shape[0], -1, dtype=np.int8)
+        if args.oracle_mode == "oracle_full":
+            m_fg = val_np & (sp_gt0 > 0)
+            m_bg = val_np & (sp_gt0 == 0)
+            p_or[m_fg] = sp_gt0[m_fg].astype(np.int8); w_or[m_fg] = 1.0; r_or[m_fg] = 1
+            p_or[m_bg] = 0; w_or[m_bg] = 1.0; r_or[m_bg] = 0
+        elif args.oracle_mode == "oracle_add_c":
+            # Keep s0 FPs unchanged; recover 100% of missed GT novel superpoints
+            p_or = p_sp0.copy(); w_or = w_sp0.copy(); r_or = role_sp0.copy()
+            missed = val_np & (sp_gt0 > 0) & (p_or != sp_gt0)
+            p_or[missed] = sp_gt0[missed].astype(np.int8); w_or[missed] = 1.0; r_or[missed] = 2
+        elif args.oracle_mode == "oracle_prune_fp":
+            # Keep s0 TPs and BG unchanged; drop 100% of s0 foreground FPs to ignore (-1)
+            p_or = p_sp0.copy(); w_or = w_sp0.copy(); r_or = role_sp0.copy()
+            fp_m = (p_or > 0) & (p_or != sp_gt0)
+            p_or[fp_m] = -1; w_or[fp_m] = 0.0; r_or[fp_m] = -1
+        p_sp0, w_sp0, role_sp0 = p_or, w_or, r_or
+        args.refresh_steps = []
+
     aud0 = audit_pseudo_bank(out0, p_sp0, sp_gt0, u_l, offs, num_novel)
     sp_bank = {sc: (p_sp0[offs[i]:offs[i + 1]].copy(), w_sp0[offs[i]:offs[i + 1]].copy(), role_sp0[offs[i]:offs[i + 1]].copy()) for i, sc in enumerate(u_scenes)}
     del ck_prep, z_u0, val_u0, out0, neg_0
     torch.cuda.empty_cache()
 
+    run_mode_tag = args.oracle_mode if args.oracle_mode != "none" else args.vlm_mode
     refresh_audits = [dict(step=0, **aud0)]
-    print(f"[INIT_STEP0 F{args.fold} k{args.shot} {args.vlm_mode}] All={aud0['all_prec']:.1f}/{aud0['all_rec']:.1f} F1={aud0['all_f1']:.1f} Bg={aud0['bg_prec']:.1f}({aud0['bg_pass']:.1f}%) ({time.time()-t0:.1f}s)", flush=True)
+    metrics_logger = MetricsLogger(args.out_json)
+    print(
+        f"[RUN_HEADER] git={get_git_sha()} gpu=\"{get_gpu_name(device)}\" mode={run_mode_tag} "
+        f"F{args.fold} k{args.shot} sp{args.split_id} layer={args.layer} steps={args.steps}x{args.grad_accum} "
+        f"u={args.u_weight}(bal={args.u_balanced_ce},lov={args.u_lovasz_w}) bg={args.bg_ratio_init}->{args.bg_ratio_refresh} "
+        f"base={args.base_replay}(focal={args.focal_base_replay}) elr={args.elr_weight} orth={args.orth_head} "
+        f"refresh={args.refresh_steps} | scenes: D_base={len(all_base_scans)} S={len(sup_sc_set)} U={len(u_scenes)} Q={len(val_scenes)}",
+        flush=True,
+    )
+    print(f"[INIT_STEP0 F{args.fold} k{args.shot} {run_mode_tag}] All={aud0['all_prec']:.1f}/{aud0['all_rec']:.1f} F1={aud0['all_f1']:.1f} Bg={aud0['bg_prec']:.1f}({aud0['bg_pass']:.1f}%) ({time.time()-t0:.1f}s)", flush=True)
 
     # 2. Build student & EMA teacher PTv3 models
     sup_scenes = prepare_support_scenes(sp_obj, novel_ids)
@@ -431,6 +468,9 @@ def main():
         _submit_next_u()
 
     refresh_set, eval_history, grad_checked = set(args.refresh_steps), [], False
+    t_train_start = time.time()
+    acc_tot = acc_sup = acc_u = acc_bg = acc_elr = acc_orth = 0.0
+    acc_cnt = 0
     for step in range(1, args.steps + 1):
         if step in refresh_set:
             while u_prefetch_q:
@@ -447,7 +487,7 @@ def main():
         model.train()
         opt.zero_grad(set_to_none=True)
         eff_u_scale = args.u_weight * min(1.0, float(step) / 100.0)
-        tot_loss_val = 0.0
+        tot_loss_val = sup_loss_val = u_loss_val = bg_loss_val = elr_loss_val = orth_loss_val = 0.0
 
         for _ in range(args.grad_accum):
             # Support S branch
@@ -460,7 +500,8 @@ def main():
             if args.lovasz_w > 0 and (y_s > 0).any():
                 loss_s = loss_s + args.lovasz_w * lovasz_fn(lg_s, y_s)
             (loss_s / float(args.grad_accum)).backward()
-            tot_loss_val += float(loss_s.item()) / float(args.grad_accum)
+            sv = float(loss_s.item()) / float(args.grad_accum)
+            sup_loss_val += sv; tot_loss_val += sv
             del lg_s, loss_s
 
             # Unlabeled U branch
@@ -481,13 +522,17 @@ def main():
                     if args.u_lovasz_w > 0.0 and ((y_u > 0) & (w_u > 0)).any():
                         u_loss = u_loss + args.u_lovasz_w * lovasz_fn(lg_u, torch.where(m_valid, y_u, torch.full_like(y_u, -1)))
                     loss_u = eff_u_scale * u_loss
+                    uv = float(loss_u.item()) / float(args.grad_accum)
+                    u_loss_val += uv; tot_loss_val += uv
                     if args.elr_weight > 0.0 and step > args.ema_warmup and aug_w is not None:
                         teacher.eval()
                         with torch.no_grad():
                             t_ema = F.softmax(teacher(to_batch(aug_w, device)), dim=-1)[torch.from_numpy(kidx_u).long().to(device)].detach()
-                        loss_u = loss_u + (args.elr_weight * eff_u_scale) * early_learning_reg_loss(lg_u[m_valid], t_ema[m_valid])
+                        loss_elr = (args.elr_weight * eff_u_scale) * early_learning_reg_loss(lg_u[m_valid], t_ema[m_valid])
+                        ev = float(loss_elr.item()) / float(args.grad_accum)
+                        elr_loss_val += ev; tot_loss_val += ev
+                        loss_u = loss_u + loss_elr
                     (loss_u / float(args.grad_accum)).backward()
-                    tot_loss_val += float(loss_u.item()) / float(args.grad_accum)
                     del lg_u, loss_u
 
         # Clean 40% D_base base-as-BG supervision
@@ -504,11 +549,15 @@ def main():
                 z_b = model.extract_feat(to_batch(aug_b, device))
                 loss_rep = base_bg_supervision_loss(model.head(z_b[mb]), base_aux_head(z_b[mb]), yb_t[mb], args.base_replay, focal=args.focal_base_replay)
                 loss_rep.backward()
-                tot_loss_val += float(loss_rep.item())
+                bv = float(loss_rep.item())
+                bg_loss_val += bv; tot_loss_val += bv
                 del z_b, loss_rep
 
         if args.orth_head > 0.0 and num_novel > 1:
-            (args.orth_head * head_orthogonality_loss(model.head.weight)).backward()
+            loss_orth = args.orth_head * head_orthogonality_loss(model.head.weight)
+            loss_orth.backward()
+            ov = float(loss_orth.item())
+            orth_loss_val += ov; tot_loss_val += ov
 
         if not grad_checked:
             assert sum(float(p.grad.abs().sum().item()) for p in enc_params if p.grad is not None) > 0
@@ -528,21 +577,52 @@ def main():
                 for tb, sb in zip(teacher.buffers(), model.buffers()):
                     tb.copy_(sb)
 
-        if step % 100 == 0:
-            print(f"  [step {step:4d}/{args.steps}] loss={tot_loss_val:.3f} lr={opt.param_groups[0]['lr']:.2e} ({time.time()-t0:.0f}s)", flush=True)
+        acc_tot += tot_loss_val; acc_sup += sup_loss_val; acc_u += u_loss_val
+        acc_bg += bg_loss_val; acc_elr += elr_loss_val; acc_orth += orth_loss_val
+        acc_cnt += 1
+
+        if args.log_every > 0 and (step % args.log_every == 0 or step == args.steps):
+            dt = time.time() - t_train_start
+            sps = dt / float(step)
+            eta = sps * (args.steps - step)
+            vram_gb = torch.cuda.max_memory_allocated(device) / (1024 ** 3) if torch.cuda.is_available() else 0.0
+            m_tot = acc_tot / acc_cnt; m_sup = acc_sup / acc_cnt; m_u = acc_u / acc_cnt
+            m_bg = acc_bg / acc_cnt; m_elr = acc_elr / acc_cnt; m_orth = acc_orth / acc_cnt
+            lr_now = opt.param_groups[0]["lr"]
+            print(
+                f"  [step {step:4d}/{args.steps}] loss={m_tot:.3f} (sup={m_sup:.2f} u={m_u:.2f} bg={m_bg:.2f} elr={m_elr:.2f} orth={m_orth:.3f}) "
+                f"lr={lr_now:.2e} {sps:.2f}s/st ETA={eta/60:.1f}m vram={vram_gb:.1f}G",
+                flush=True,
+            )
+            metrics_logger.log(dict(
+                step=step, elapsed_sec=round(time.time() - t0, 1), lr=lr_now,
+                loss=round(m_tot, 4), loss_sup=round(m_sup, 4), loss_u=round(m_u, 4),
+                loss_bg=round(m_bg, 4), loss_elr=round(m_elr, 4), loss_orth=round(m_orth, 4),
+                vram_gb=round(vram_gb, 2),
+            ))
+            acc_tot = acc_sup = acc_u = acc_bg = acc_elr = acc_orth = 0.0
+            acc_cnt = 0
+
         if args.eval_every > 0 and step % args.eval_every == 0 and step < args.steps:
             res_mid = evaluate_full_res(teacher, val_cache, novel_names, device)
             eval_history.append(dict(step=step, **res_mid))
+            metrics_logger.log(dict(step=step, val_miou=round(res_mid["mIoU"], 2), val_prec=round(res_mid["prec"], 1), val_rec=round(res_mid["rec"], 1)))
             print(f"  [MID-EVAL step {step}] EMA mIoU={res_mid['mIoU']:.2f}% P={res_mid['prec']:.1f}% R={res_mid['rec']:.1f}%", flush=True)
 
     u_pool.shutdown(wait=False)
     res_teacher = evaluate_full_res(teacher, val_cache, novel_names, device)
     res_student = evaluate_full_res(model, val_cache, novel_names, device)
-    print(f"[FINAL] F{args.fold} k{args.shot} {args.vlm_mode} | EMA={res_teacher['mIoU']:.2f}% (P={res_teacher['prec']:.1f}% R={res_teacher['rec']:.1f}%) | Stu={res_student['mIoU']:.2f}% ({time.time()-t0:.1f}s)", flush=True)
+    metrics_logger.log(dict(step=args.steps, val_miou=round(res_teacher["mIoU"], 2), val_prec=round(res_teacher["prec"], 1), val_rec=round(res_teacher["rec"], 1)))
+    worst3 = sorted(res_teacher["per_class_iou"].items(), key=lambda kv: kv[1])[:3]
+    worst_str = " ".join(f"{k}={v:.1f}" for k, v in worst3)
+    print(f"[FINAL] F{args.fold} k{args.shot} {run_mode_tag} | EMA={res_teacher['mIoU']:.2f}% (P={res_teacher['prec']:.1f}% R={res_teacher['rec']:.1f}%) | Stu={res_student['mIoU']:.2f}% | worst3: {worst_str} ({time.time()-t0:.1f}s)", flush=True)
 
     os.makedirs(os.path.dirname(args.out_json), exist_ok=True)
+    save_args = vars(args)
+    if args.oracle_mode != "none":
+        save_args["vlm_mode"] = args.oracle_mode
     with open(args.out_json, "w", encoding="utf-8") as f:
-        json.dump(dict(args=vars(args), result=res_teacher, student_result=res_student, refresh_audits=refresh_audits, eval_history=eval_history), f, indent=2)
+        json.dump(dict(args=save_args, result=res_teacher, student_result=res_student, refresh_audits=refresh_audits, eval_history=eval_history), f, indent=2)
     if args.save_ckpt:
         os.makedirs(os.path.dirname(args.save_ckpt), exist_ok=True)
         torch.save(dict(backbone=teacher.backbone.state_dict(), head=teacher.head.state_dict(), layer=args.layer, num_novel=num_novel), args.save_ckpt)
