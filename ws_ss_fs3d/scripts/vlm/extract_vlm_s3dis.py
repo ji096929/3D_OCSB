@@ -20,7 +20,7 @@ _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..",
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from ws_ss_fs3d.core.paths import setup_sys_path, get_ws_base_dir
+from ws_ss_fs3d.core.paths import setup_sys_path
 
 setup_sys_path()
 from ws_ss_fs3d.core.eval import map_raw_to_novel_labels
