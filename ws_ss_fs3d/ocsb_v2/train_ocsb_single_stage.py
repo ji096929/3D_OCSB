@@ -75,6 +75,7 @@ from ws_ss_fs3d.ocsb_v2.export_mp_ablation import (
     expand_sub_banks_from_bridges,
     run_ocsb_nodz_atg,
     apply_paddle_20_cap_export,
+    run_mm_ocsb_raw_eq8_export,
 )
 
 
@@ -98,6 +99,29 @@ def fg_bg_decoupled_weighted_ce(logits: torch.Tensor, target: torch.Tensor, weig
     if not terms:
         return logits.sum() * 0.0
     return sum(terms) / float(len(terms))
+
+
+def fg_class_balanced_weighted_ce(logits: torch.Tensor, target: torch.Tensor, weight: torch.Tensor, num_novel: int) -> torch.Tensor:
+    """Class-balanced weighted CE over present classes without inflating scale when BG (class 0) is absent."""
+    valid = (target >= 0) & (weight > 0)
+    if not valid.any():
+        return logits.sum() * 0.0
+    lg, tg, wt = logits[valid], target[valid], weight[valid]
+    ce_all = F.cross_entropy(lg, tg, reduction="none")
+    nv_losses = []
+    for c in range(1, num_novel + 1):
+        mc = tg == c
+        if mc.any():
+            nv_losses.append((ce_all[mc] * wt[mc]).sum() / wt[mc].sum().clamp_min(1e-6))
+    m_bg = tg == 0
+    if m_bg.any() and nv_losses:
+        bg_l = (ce_all[m_bg] * wt[m_bg]).sum() / wt[m_bg].sum().clamp_min(1e-6)
+        return 0.5 * bg_l + torch.stack(nv_losses).mean()
+    if nv_losses:
+        return torch.stack(nv_losses).mean()
+    if m_bg.any():
+        return (ce_all[m_bg] * wt[m_bg]).sum() / wt[m_bg].sum().clamp_min(1e-6)
+    return logits.sum() * 0.0
 
 
 def build_neg_bitmask(p_sp: np.ndarray, P_bar: torch.Tensor, num_novel: int, th: float = 0.005) -> np.ndarray:
@@ -376,6 +400,8 @@ def refresh_ocsb_from_teacher(
     dual_csls_w: bool = False,
     k_recip: int = 0,
     paddle_lam: float = 0.0,
+    vlm_pack: dict = None,
+    vlm_alpha_txt: float = 0.6,
     edge_map: dict = None,
     tau: float = 0.15,
     neg_quantile: float = 0.999,
@@ -484,33 +510,48 @@ def refresh_ocsb_from_teacher(
     sp_gt_all = np.concatenate(gt_u_l, axis=0)
     sp_vox = np.concatenate([np.bincount(it["v_sp"], minlength=int(it["n_sp"])) for it in u_list], axis=0)
 
-    if use_mp:
-        out = run_ocsb_nodz_atg(
-            z_u, val_u, p_fg, sub_banks_r, P10, neg_ctrl,
-            tau=tau, kappa=1.0, neg_quantile=neg_quantile, top_k_neg=32, top_k_bridge=16,
-            wb_all_pos=wb_all_pos, zcau_eps=zcau_eps, zcau_power=zcau_power, k_recip=k_recip,
+    if vlm_pack is not None:
+        zvl_u = torch.cat([vlm_pack["sp_vlm"][sc].float() for sc in u_scans], dim=0).to(device)
+        T_b = vlm_pack["T20"][base_ids].to(device)
+        T_n = vlm_pack["T20"][novel_ids].to(device)
+        Pvl_b = vlm_pack["P_vl_base"][fold].to(device)
+        pvl_fg = vlm_pack["sup_glob_vl"][(fold, k_shot)].to(device)
+        sb_vl = [t.to(device) for t in vlm_pack["sup_inst_vl"][(fold, k_shot)]]
+        neg_vl = {c: v.float().to(device) for c, v in vlm_pack["sup_neg_vl"][(fold, k_shot)].items()}
+        p_sp, w_sp, role_sp, out = run_mm_ocsb_raw_eq8_export(
+            z_u, zvl_u, val_u, p_fg, sub_banks_r, P10,
+            pvl_fg, sb_vl, Pvl_b, T_b, T_n, neg_ctrl, neg_vl, sp_vox,
+            alpha_txt=vlm_alpha_txt, tau_vis=tau, neg_quantile=neg_quantile, fg_damp=fg_damp, bg_ratio=bg_ratio,
         )
-        if bridge_mp_expand and k_shot == 1:
-            sub_banks_exp = expand_sub_banks_from_bridges(z_u, out, p_fg, k_clusters=3, min_cluster_sz=3)
+        del zvl_u, T_b, T_n, Pvl_b, pvl_fg, sb_vl, neg_vl
+    else:
+        if use_mp:
             out = run_ocsb_nodz_atg(
-                z_u, val_u, p_fg, sub_banks_exp, P10, neg_ctrl,
+                z_u, val_u, p_fg, sub_banks_r, P10, neg_ctrl,
                 tau=tau, kappa=1.0, neg_quantile=neg_quantile, top_k_neg=32, top_k_bridge=16,
                 wb_all_pos=wb_all_pos, zcau_eps=zcau_eps, zcau_power=zcau_power, k_recip=k_recip,
             )
-    else:
-        out = run_ocsb_v2(
-            z_u, val_u, p_fg, P10, neg_ctrl,
-            tau=tau, kappa=1.0, neg_quantile=neg_quantile, top_k_neg=32, top_k_bridge=16,
-        )
-    if paddle_lam > 0.0:
-        p_sp, w_sp, role_sp = apply_paddle_20_cap_export(
-            out, z_u, val_u, P10, offsets, sp_vox, num_novel, lam_mdl=paddle_lam, tau=tau, fg_damp=fg_damp,
-        )
-    else:
-        p_sp, w_sp, role_sp = export_sp_labels_with_roles(
-            out, val_u, num_novel, sp_vox,
-            beta_omit=beta_omit, bg_ratio=bg_ratio, use_mp_tiered=use_mp, abs_prob_weight=abs_prob_weight, fg_damp=fg_damp,
-        )
+            if bridge_mp_expand and k_shot == 1:
+                sub_banks_exp = expand_sub_banks_from_bridges(z_u, out, p_fg, k_clusters=3, min_cluster_sz=3)
+                out = run_ocsb_nodz_atg(
+                    z_u, val_u, p_fg, sub_banks_exp, P10, neg_ctrl,
+                    tau=tau, kappa=1.0, neg_quantile=neg_quantile, top_k_neg=32, top_k_bridge=16,
+                    wb_all_pos=wb_all_pos, zcau_eps=zcau_eps, zcau_power=zcau_power, k_recip=k_recip,
+                )
+        else:
+            out = run_ocsb_v2(
+                z_u, val_u, p_fg, P10, neg_ctrl,
+                tau=tau, kappa=1.0, neg_quantile=neg_quantile, top_k_neg=32, top_k_bridge=16,
+            )
+        if paddle_lam > 0.0:
+            p_sp, w_sp, role_sp = apply_paddle_20_cap_export(
+                out, z_u, val_u, P10, offsets, sp_vox, num_novel, lam_mdl=paddle_lam, tau=tau, fg_damp=fg_damp,
+            )
+        else:
+            p_sp, w_sp, role_sp = export_sp_labels_with_roles(
+                out, val_u, num_novel, sp_vox,
+                beta_omit=beta_omit, bg_ratio=bg_ratio, use_mp_tiered=use_mp, abs_prob_weight=abs_prob_weight, fg_damp=fg_damp,
+            )
     if dual_csls_w and use_mp:
         out_z = run_ocsb_nodz_atg(
             z_u, val_u, p_fg, sub_banks_r, P10, neg_ctrl,
@@ -569,6 +610,8 @@ def main():
     ap.add_argument("--use-mp", action="store_true", help="Enable clean support multi-prototype (attn_g) + noDZ + class-capped BG")
     ap.add_argument("--abs-prob-weight", action="store_true", help="Use raw post-bridge probability P_bar as pointwise loss weight (no q75/clip)")
     ap.add_argument("--decoupled-u-ce", action="store_true", help="Use FG/BG separately normalized weighted CE on unlabeled scenes")
+    ap.add_argument("--u-balanced-ce", action="store_true", help="Use class-balanced weighted CE over present classes on unlabeled scenes")
+    ap.add_argument("--u-lovasz-w", type=float, default=0.0, help="Optional Lovasz loss weight on unlabeled pseudo-labeled points (0=off, e.g. 0.5)")
     ap.add_argument("--no-fg-damp", action="store_true", help="Disable sqrt(median/N_c) damping on oversized foreground classes")
     ap.add_argument("--bridge-mp-expand", action="store_true", help="Expand 1-shot sub-prototypes with K-means centroids of validated bridges")
     ap.add_argument("--wb-all-pos", action="store_true", help="Compute bridge weight w_B over all non-bridge superpoints with positive counterfactual gain")
@@ -593,6 +636,9 @@ def main():
     ap.add_argument("--elr-weight", type=float, default=0.0, help="Early-Learning Regularization weight on unlabeled pseudo-labeled points (0=off, e.g. 1.0)")
     ap.add_argument("--orth-head", type=float, default=0.0, help="Novel classifier weight orthogonality penalty (0=off, e.g. 0.2)")
     ap.add_argument("--refresh-fallback", action="store_true", help="Preserve Step-0 FG pseudo-labels for any class whose EMA refresh drops to 0 FG superpoints")
+    ap.add_argument("--vlm-pack", default="", help="Path to precomputed RegionPLC VLM pack .pt for multimodal mode")
+    ap.add_argument("--vlm-mode", default="none", choices=["none", "gfsvl", "mm_ocsb"], help="Multimodal pseudo-label mode")
+    ap.add_argument("--vlm-alpha-txt", type=float, default=0.6, help="Text logit weight in variance-matched dual-modal scoring")
     ap.add_argument("--live-step0", action="store_true", help="Extract Step-0 3D-OCSB features live from loaded --ckpt instead of prep-cache features (for adapted SSL ckpts)")
     ap.add_argument("--dbase-sample", type=int, default=120, help="Stratified D_base scans per EMA refresh")
     ap.add_argument("--eval-every", type=int, default=0)
@@ -709,29 +755,88 @@ def main():
     sp_gt0 = np.concatenate(gt_l, axis=0)
     sp_vox0 = np.concatenate([np.bincount(it["v_sp"], minlength=int(it["n_sp"])) for it in u_l], axis=0)
 
-    if args.use_mp:
-        out0 = run_ocsb_nodz_atg(z_u0, val_u0, p_fg_ema, sub_banks0, P10_ema, neg_0, tau=0.15, kappa=1.0, neg_quantile=0.999, top_k_neg=32, top_k_bridge=16, wb_all_pos=args.wb_all_pos, zcau_eps=args.zcau_eps, zcau_power=args.zcau_power, k_recip=args.k_recip)
-        if args.bridge_mp_expand and args.shot == 1:
-            sub_banks0_exp = expand_sub_banks_from_bridges(z_u0, out0, p_fg_ema, k_clusters=3, min_cluster_sz=3)
-            out0 = run_ocsb_nodz_atg(z_u0, val_u0, p_fg_ema, sub_banks0_exp, P10_ema, neg_0, tau=0.15, kappa=1.0, neg_quantile=0.999, top_k_neg=32, top_k_bridge=16, wb_all_pos=args.wb_all_pos, zcau_eps=args.zcau_eps, zcau_power=args.zcau_power, k_recip=args.k_recip)
-    else:
-        out0 = run_ocsb_v2(z_u0, val_u0, p_fg_ema, P10_ema, neg_0, tau=0.15, kappa=1.0, neg_quantile=0.999, top_k_neg=32, top_k_bridge=16)
-    if args.paddle_lam > 0.0:
-        p_sp0, w_sp0, role_sp0 = apply_paddle_20_cap_export(
-            out0, z_u0, val_u0, P10_ema, offs, sp_vox0, num_novel, lam_mdl=args.paddle_lam, tau=0.15, fg_damp=(not args.no_fg_damp),
+    vlm_pack = torch.load(args.vlm_pack, map_location="cpu", weights_only=False) if (args.vlm_pack and args.vlm_mode != "none") else None
+    out0 = None
+    if args.vlm_mode == "gfsvl" and vlm_pack is not None:
+        gfs_bank = vlm_pack["gfsvl_banks"][(args.fold, args.shot)]
+        p_sp0 = np.concatenate([gfs_bank[sc] for sc in u_scenes], axis=0).astype(np.int8)
+        w_sp0 = (p_sp0 > 0).astype(np.float32)
+        role_sp0 = np.where(p_sp0 > 0, np.int8(1), np.int8(-1))
+        if args.bg_ratio_init != 0.0:
+            zvl_g = torch.cat([vlm_pack["sp_vlm"][sc].float() for sc in u_scenes], dim=0).to(device)
+            T_bg_g = vlm_pack["T20"][base_ids].to(device)
+            T_nv_g = vlm_pack["T20"][novel_ids].to(device)
+            bg_max = (zvl_g @ T_bg_g.T).max(dim=1).values
+            nv_max = (zvl_g @ T_nv_g.T).max(dim=1).values
+            bg_margin = (bg_max - nv_max).detach().cpu().numpy()
+            val_np_g = val_u0.detach().cpu().numpy()
+            bg_cand = np.nonzero(val_np_g & (p_sp0 < 0) & (bg_margin > 0.0))[0]
+            if bg_cand.size > 0:
+                if args.bg_ratio_init < 0.0:
+                    sel_bg = bg_cand
+                else:
+                    fg_vol = int(sp_vox0[p_sp0 > 0].sum())
+                    target_bg_vol = int(round(args.bg_ratio_init * fg_vol))
+                    ord_bg = bg_cand[np.argsort(-bg_margin[bg_cand])]
+                    csum = np.cumsum(sp_vox0[ord_bg])
+                    k_bg = int(np.searchsorted(csum, target_bg_vol)) + 1
+                    sel_bg = ord_bg[:min(k_bg, ord_bg.size)] if target_bg_vol > 0 else np.zeros((0,), dtype=np.int64)
+                if sel_bg.size > 0:
+                    p_sp0[sel_bg] = np.int8(0)
+                    w_sp0[sel_bg] = np.float32(1.0)
+                    role_sp0[sel_bg] = np.int8(0)
+            del zvl_g, T_bg_g, T_nv_g, bg_max, nv_max
+        neg_bits0 = np.zeros(p_sp0.shape[0], dtype=np.int32)
+        fg_m = p_sp0 > 0
+        tp_m = fg_m & (p_sp0 == sp_gt0)
+        bg_m = p_sp0 == 0
+        bg_tp = bg_m & (sp_gt0 == 0)
+        p_u = 100.0 * tp_m.sum() / max(1, fg_m.sum())
+        r_u = 100.0 * tp_m.sum() / max(1, (sp_gt0 > 0).sum())
+        f1_u = 2.0 * p_u * r_u / max(1e-6, p_u + r_u)
+        bg_p_u = 100.0 * bg_tp.sum() / max(1, bg_m.sum()) if bg_m.any() else 0.0
+        bg_r_u = 100.0 * bg_m.sum() / max(1, (sp_gt0 == 0).sum()) if bg_m.any() else 0.0
+        aud0 = dict(auroc=0.0, all_prec=float(p_u), all_rec=float(r_u), all_f1=float(f1_u), c_prec=0.0, c_rec=0.0, bg_prec=float(bg_p_u), bg_pass=float(bg_r_u), active_nv=int(sum(1 for c in range(1, num_novel + 1) if (p_sp0 == c).any())))
+    elif args.vlm_mode == "mm_ocsb" and vlm_pack is not None:
+        zvl_u0 = torch.cat([vlm_pack["sp_vlm"][sc].float() for sc in u_scenes], dim=0).to(device)
+        T_b0 = vlm_pack["T20"][base_ids].to(device)
+        T_n0 = vlm_pack["T20"][novel_ids].to(device)
+        Pvl_b0 = vlm_pack["P_vl_base"][args.fold].to(device)
+        pvl_fg0 = vlm_pack["sup_glob_vl"][(args.fold, args.shot)].to(device)
+        sb_vl0 = [t.to(device) for t in vlm_pack["sup_inst_vl"][(args.fold, args.shot)]]
+        neg_vl0 = {c: v.float().to(device) for c, v in vlm_pack["sup_neg_vl"][(args.fold, args.shot)].items()}
+        p_sp0, w_sp0, role_sp0, out0 = run_mm_ocsb_raw_eq8_export(
+            z_u0, zvl_u0, val_u0, p_fg_ema, sub_banks0, P10_ema,
+            pvl_fg0, sb_vl0, Pvl_b0, T_b0, T_n0, neg_0, neg_vl0, sp_vox0,
+            alpha_txt=args.vlm_alpha_txt, tau_vis=0.15, neg_quantile=0.999, fg_damp=(not args.no_fg_damp), bg_ratio=args.bg_ratio_init,
         )
+        del zvl_u0, T_b0, T_n0, Pvl_b0, pvl_fg0, sb_vl0, neg_vl0
+        neg_bits0 = build_neg_bitmask(p_sp0, out0["P_bar"], num_novel, th=0.005)
+        aud0 = audit_bank(out0, p_sp0, sp_gt0, u_l, offs, args.fold, num_novel)
     else:
-        p_sp0, w_sp0, role_sp0 = export_sp_labels_with_roles(
-            out0, val_u0, num_novel, sp_vox0,
-            beta_omit=args.beta_omit, bg_ratio=args.bg_ratio_init,
-            use_mp_tiered=args.use_mp, abs_prob_weight=args.abs_prob_weight, fg_damp=(not args.no_fg_damp),
-        )
-    if args.dual_csls_w and args.use_mp:
-        out0_z = run_ocsb_nodz_atg(z_u0, val_u0, p_fg_ema, sub_banks0, P10_ema, neg_0, tau=0.15, kappa=1.0, neg_quantile=0.999, top_k_neg=32, top_k_bridge=16, wb_all_pos=args.wb_all_pos, zcau_eps=0.15)
-        p_sp0, w_sp0, role_sp0 = apply_dual_space_filter(p_sp0, w_sp0, role_sp0, out0, out0_z, num_novel)
-        del out0_z
-    neg_bits0 = build_neg_bitmask(p_sp0, out0["P_bar"], num_novel, th=0.005)
-    aud0 = audit_bank(out0, p_sp0, sp_gt0, u_l, offs, args.fold, num_novel)
+        if args.use_mp:
+            out0 = run_ocsb_nodz_atg(z_u0, val_u0, p_fg_ema, sub_banks0, P10_ema, neg_0, tau=0.15, kappa=1.0, neg_quantile=0.999, top_k_neg=32, top_k_bridge=16, wb_all_pos=args.wb_all_pos, zcau_eps=args.zcau_eps, zcau_power=args.zcau_power, k_recip=args.k_recip)
+            if args.bridge_mp_expand and args.shot == 1:
+                sub_banks0_exp = expand_sub_banks_from_bridges(z_u0, out0, p_fg_ema, k_clusters=3, min_cluster_sz=3)
+                out0 = run_ocsb_nodz_atg(z_u0, val_u0, p_fg_ema, sub_banks0_exp, P10_ema, neg_0, tau=0.15, kappa=1.0, neg_quantile=0.999, top_k_neg=32, top_k_bridge=16, wb_all_pos=args.wb_all_pos, zcau_eps=args.zcau_eps, zcau_power=args.zcau_power, k_recip=args.k_recip)
+        else:
+            out0 = run_ocsb_v2(z_u0, val_u0, p_fg_ema, P10_ema, neg_0, tau=0.15, kappa=1.0, neg_quantile=0.999, top_k_neg=32, top_k_bridge=16)
+        if args.paddle_lam > 0.0:
+            p_sp0, w_sp0, role_sp0 = apply_paddle_20_cap_export(
+                out0, z_u0, val_u0, P10_ema, offs, sp_vox0, num_novel, lam_mdl=args.paddle_lam, tau=0.15, fg_damp=(not args.no_fg_damp),
+            )
+        else:
+            p_sp0, w_sp0, role_sp0 = export_sp_labels_with_roles(
+                out0, val_u0, num_novel, sp_vox0,
+                beta_omit=args.beta_omit, bg_ratio=args.bg_ratio_init,
+                use_mp_tiered=args.use_mp, abs_prob_weight=args.abs_prob_weight, fg_damp=(not args.no_fg_damp),
+            )
+        if args.dual_csls_w and args.use_mp:
+            out0_z = run_ocsb_nodz_atg(z_u0, val_u0, p_fg_ema, sub_banks0, P10_ema, neg_0, tau=0.15, kappa=1.0, neg_quantile=0.999, top_k_neg=32, top_k_bridge=16, wb_all_pos=args.wb_all_pos, zcau_eps=0.15)
+            p_sp0, w_sp0, role_sp0 = apply_dual_space_filter(p_sp0, w_sp0, role_sp0, out0, out0_z, num_novel)
+            del out0_z
+        neg_bits0 = build_neg_bitmask(p_sp0, out0["P_bar"], num_novel, th=0.005)
+        aud0 = audit_bank(out0, p_sp0, sp_gt0, u_l, offs, args.fold, num_novel)
     sp_bank = {}
     neg_bank = {}
     for i, sc in enumerate(u_scenes):
@@ -915,6 +1020,7 @@ def main():
                 bridge_mp_expand=args.bridge_mp_expand, wb_all_pos=args.wb_all_pos,
                 zcau_eps=(0.0 if args.zcau_step0_only else args.zcau_eps), zcau_power=args.zcau_power, dual_csls_w=args.dual_csls_w,
                 k_recip=args.k_recip, paddle_lam=args.paddle_lam,
+                vlm_pack=(vlm_pack if args.vlm_mode == "mm_ocsb" else None), vlm_alpha_txt=args.vlm_alpha_txt,
                 edge_map=(edge_map if args.spatial_adj else None), tau=0.15, neg_quantile=0.999,
             )
             if args.refresh_fallback and prev_sp_bank is not None:
@@ -1019,7 +1125,15 @@ def main():
                     lg_u = model.head(z_u)
                     loss_u = lg_u.sum() * 0.0
                     if has_pos:
-                        u_ce = fg_bg_decoupled_weighted_ce(lg_u, y_u, w_u, gce_q=args.u_gce) if args.decoupled_u_ce else weighted_pointwise_ce(lg_u, y_u, w_u)
+                        if args.u_balanced_ce:
+                            u_ce = fg_class_balanced_weighted_ce(lg_u, y_u, w_u, num_novel)
+                        elif args.decoupled_u_ce:
+                            u_ce = fg_bg_decoupled_weighted_ce(lg_u, y_u, w_u, gce_q=args.u_gce)
+                        else:
+                            u_ce = weighted_pointwise_ce(lg_u, y_u, w_u)
+                        if args.u_lovasz_w > 0.0 and ((y_u > 0) & (w_u > 0)).any():
+                            y_u_lov = torch.where((y_u >= 0) & (w_u > 0), y_u, torch.full_like(y_u, -1))
+                            u_ce = u_ce + args.u_lovasz_w * lovasz_fn(lg_u, y_u_lov)
                         loss_u = loss_u + eff_u_scale * u_ce
                         if args.elr_weight > 0.0 and step > args.ema_warmup and aug_w is not None:
                             teacher.eval()

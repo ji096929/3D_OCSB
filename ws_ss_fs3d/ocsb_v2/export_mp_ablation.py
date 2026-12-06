@@ -455,6 +455,216 @@ def apply_paddle_20_cap_export(
     return p_sp, w_sp, role_sp
 
 
+@torch.no_grad()
+def run_mm_ocsb_raw_eq8_export(
+    z3_u: torch.Tensor,
+    zvl_u: torch.Tensor,
+    valid_sp: torch.Tensor,
+    p3_fg: torch.Tensor,
+    sb3: list,
+    P3d_b: torch.Tensor,
+    pvl_fg: torch.Tensor,
+    sb_vl: list,
+    Pvl_b: torch.Tensor,
+    T_b: torch.Tensor,
+    T_n: torch.Tensor,
+    neg3: dict,
+    neg_vl: dict,
+    sp_vox_sizes: np.ndarray,
+    alpha_txt: float = 0.6,
+    tau_vis: float = 0.15,
+    kappa: float = 1.0,
+    neg_quantile: float = 0.999,
+    top_k_neg: int = 32,
+    top_k_bridge: int = 16,
+    max_bridges: int = 2048,
+    chunk_size: int = 4096,
+    fg_damp: bool = True,
+    bg_ratio: float = 0.0,
+):
+    """Dual-modal (3D PTv3 + frozen 3D-VLM) 3D-OCSB with variance-matched visual/text scoring
+    and original scale-matched Eq.(8) counterfactual negative control."""
+    device = z3_u.device
+    R, N = z3_u.shape[0], p3_fg.shape[0]
+    B = P3d_b.shape[0]
+
+    zj_u = F.normalize(torch.cat([z3_u, zvl_u], dim=-1), dim=-1)
+    pj_fg = F.normalize(torch.cat([p3_fg, pvl_fg], dim=-1), dim=-1)
+    pj_bg = F.normalize(torch.cat([P3d_b, Pvl_b], dim=-1), dim=-1)
+    sb_j = []
+    for c in range(N):
+        k3, kvl = sb3[c].shape[0], sb_vl[c].shape[0]
+        km = min(k3, kvl)
+        if km > 1:
+            sb_j.append(F.normalize(torch.cat([sb3[c][:km], sb_vl[c][:km]], dim=-1), dim=-1))
+        else:
+            sb_j.append(pj_fg[c].unsqueeze(0))
+
+    neg_j, neg_vl_aligned = {}, {}
+    for c in range(1, N + 1):
+        m = min(neg3[c].shape[0], neg_vl[c].shape[0])
+        if m > 0:
+            neg_j[c] = F.normalize(torch.cat([neg3[c][:m], neg_vl[c][:m]], dim=-1), dim=-1)
+            neg_vl_aligned[c] = neg_vl[c][:m]
+        else:
+            neg_j[c] = torch.zeros((0, zj_u.shape[1]), dtype=zj_u.dtype, device=device)
+            neg_vl_aligned[c] = torch.zeros((0, zvl_u.shape[1]), dtype=zvl_u.dtype, device=device)
+
+    sv_u = torch.cat([(zj_u @ pj_bg.T) / tau_vis, score_fg_attn_glob(zj_u, pj_fg, sb_j, tau=tau_vis, tau_p=tau_vis)], dim=1)
+    st_u = torch.cat([zvl_u @ T_b.T, zvl_u @ T_n.T], dim=1)
+    scale_t = float(
+        (sv_u - sv_u.mean(dim=1, keepdim=True))[valid_sp].std().item()
+        / max(1e-6, (st_u - st_u.mean(dim=1, keepdim=True))[valid_sp].std().item())
+    )
+
+    def score_20(zj, zv):
+        sv = torch.cat([(zj @ pj_bg.T) / tau_vis, score_fg_attn_glob(zj, pj_fg, sb_j, tau=tau_vis, tau_p=tau_vis)], dim=1)
+        st = torch.cat([zv @ T_b.T, zv @ T_n.T], dim=1)
+        st_m = (st - st.mean(dim=1, keepdim=True)) * scale_t + sv.mean(dim=1, keepdim=True)
+        s20 = (1.0 - alpha_txt) * sv + alpha_txt * st_m
+        return s20[:, :B], s20[:, B:]
+
+    s0_b20, s0_f = score_20(zj_u, zvl_u)
+    s0 = torch.cat([torch.logsumexp(s0_b20, dim=1, keepdim=True), s0_f], dim=1)
+    q_R = F.softmax(s0, dim=1)
+    c0_hat = q_R.argmax(dim=1)
+
+    tau_b = torch.zeros((N,), dtype=zj_u.dtype, device=device)
+    for c in range(1, N + 1):
+        zDj, zDv = neg_j[c], neg_vl_aligned[c]
+        if zDj.shape[0] > 0:
+            sbD, sfD = score_20(zDj, zDv)
+            qDc = F.softmax(torch.cat([torch.logsumexp(sbD, dim=1, keepdim=True), sfD], dim=1), dim=1)[:, c]
+            tau_b[c - 1] = torch.quantile(qDc, neg_quantile)
+        else:
+            tau_b[c - 1] = 0.50
+
+    best_fg = (q_R[:, 1:] / tau_b.clamp_min(1e-4).unsqueeze(0)).argmax(dim=1)
+    bridges, eta_dict = {}, {}
+    s_bar_cols = [s0[:, 0]]
+    g_cols = [torch.zeros((R,), dtype=zj_u.dtype, device=device)]
+    for c in range(1, N + 1):
+        b_idx = torch.nonzero(valid_sp & (best_fg == (c - 1)) & (q_R[:, c] >= tau_b[c - 1]), as_tuple=False).squeeze(-1)
+        if b_idx.numel() > max_bridges:
+            ord_i = torch.argsort(q_R[b_idx, c])
+            b_idx = b_idx[ord_i][torch.linspace(0, b_idx.numel() - 1, steps=max_bridges, device=device).long()]
+        bridges[c] = b_idx
+        Mb = b_idx.numel()
+        if Mb == 0:
+            s_bar_cols.append(s0[:, c])
+            g_cols.append(torch.zeros((R,), dtype=zj_u.dtype, device=device))
+            eta_dict[c] = torch.zeros((0,), dtype=zj_u.dtype, device=device)
+            continue
+        z_B = zj_u[b_idx]
+        q_B = q_R[b_idx, c].clamp_min(1e-6)
+        log_qB, log_1pqB = torch.log(q_B), torch.log1p(q_B)
+        zDj, zDv = neg_j[c], neg_vl_aligned[c]
+        Md = zDj.shape[0]
+        if Md > 0:
+            _, sfD = score_20(zDj, zDv)
+            sD_c = sfD[:, c - 1]
+            k_eff = min(top_k_neg, Md)
+            top_vals = None
+            for dst in range(0, Md, chunk_size):
+                ded = min(dst + chunk_size, Md)
+                s0_Dc = sD_c[dst:ded]
+                sim_BD = (z_B @ zDj[dst:ded].T) / tau_vis
+                err = F.relu((torch.logaddexp(s0_Dc.unsqueeze(0), log_qB.unsqueeze(1) + sim_BD) - log_1pqB.unsqueeze(1)) - s0_Dc.unsqueeze(0))
+                ct = torch.topk(err, k=min(k_eff, ded - dst), dim=1).values
+                top_vals = ct if top_vals is None else torch.topk(torch.cat([top_vals, ct], dim=1), k=k_eff, dim=1).values
+            eta_B = top_vals.mean(dim=1)
+        else:
+            eta_B = torch.zeros((Mb,), dtype=zj_u.dtype, device=device)
+        eta_dict[c] = eta_B
+
+        sp_to_b = torch.full((R,), -1, dtype=torch.long, device=device)
+        sp_to_b[b_idx] = torch.arange(Mb, device=device)
+        s_bar_c = torch.empty((R,), dtype=zj_u.dtype, device=device)
+        g_c = torch.empty((R,), dtype=zj_u.dtype, device=device)
+        for st in range(0, R, chunk_size):
+            ed = min(st + chunk_size, R)
+            s0_Cr = s0[st:ed, c]
+            sim_BC = (z_B @ zj_u[st:ed].T) / tau_vis
+            dBC = (torch.logaddexp(s0_Cr.unsqueeze(0), log_qB.unsqueeze(1) + sim_BC) - log_1pqB.unsqueeze(1)) - s0_Cr.unsqueeze(0)
+            V_pos = F.relu(dBC - eta_B.unsqueeze(1))
+            b_loc = sp_to_b[st:ed]
+            hs = b_loc >= 0
+            if hs.any():
+                cols = torch.nonzero(hs, as_tuple=False).squeeze(-1)
+                V_pos[b_loc[cols], cols] = 0.0
+            if Mb > top_k_bridge:
+                tk_v, tk_i = torch.topk(V_pos, k=top_k_bridge, dim=0)
+                tk_d = torch.gather(dBC, 0, tk_i)
+                alp = tk_v / (kappa + tk_v.sum(dim=0, keepdim=True))
+                s_bar_c[st:ed] = s0_Cr + (alp * tk_d).sum(dim=0)
+                g_c[st:ed] = (alp * tk_v).sum(dim=0)
+            else:
+                alp = V_pos / (kappa + V_pos.sum(dim=0, keepdim=True))
+                s_bar_c[st:ed] = s0_Cr + (alp * dBC).sum(dim=0)
+                g_c[st:ed] = (alp * V_pos).sum(dim=0)
+        s_bar_cols.append(s_bar_c)
+        g_cols.append(g_c)
+
+    s_bar = torch.stack(s_bar_cols, dim=1)
+    g_mat = torch.stack(g_cols, dim=1)
+    P_bar = F.softmax(s_bar, dim=1)
+    c_bar_hat = s_bar.argmax(dim=1)
+
+    p_sp = np.full(R, -1, dtype=np.int8)
+    w_sp = np.zeros(R, dtype=np.float32)
+    role_sp = np.full(R, -1, dtype=np.int8)
+    c0_np = c0_hat.detach().cpu().numpy()
+    cb_np = c_bar_hat.detach().cpu().numpy()
+    pb_np = P_bar.detach().cpu().numpy()
+    val_np = valid_sp.detach().cpu().numpy()
+    keep_fg = val_np & (cb_np > 0)
+    if keep_fg.any():
+        p_sp[keep_fg] = cb_np[keep_fg].astype(np.int8)
+        w_sp[keep_fg] = pb_np[keep_fg, cb_np[keep_fg]].astype(np.float32)
+        role_sp[keep_fg] = np.where(c0_np[keep_fg] == cb_np[keep_fg], np.int8(1), np.int8(2))
+
+    if fg_damp:
+        cls_vols = [int(sp_vox_sizes[p_sp == c].sum()) for c in range(1, N + 1)]
+        pos_vols = [v for v in cls_vols if v > 0]
+        med_v = float(np.median(pos_vols)) if pos_vols else 0.0
+        for c, v in enumerate(cls_vols, start=1):
+            if med_v > 0 and v > med_v:
+                w_sp[p_sp == c] = w_sp[p_sp == c] * float(np.sqrt(med_v / float(v)))
+
+    if bg_ratio != 0.0:
+        bg_cand = np.nonzero(val_np & (cb_np == 0) & (p_sp < 0))[0]
+        if bg_cand.size > 0:
+            if bg_ratio < 0.0:
+                sel_bg = bg_cand
+            else:
+                fg_vol = int(sp_vox_sizes[p_sp > 0].sum())
+                target_bg_vol = int(round(bg_ratio * fg_vol))
+                if target_bg_vol > 0:
+                    ord_bg = bg_cand[np.argsort(-pb_np[bg_cand, 0])]
+                    csum = np.cumsum(sp_vox_sizes[ord_bg])
+                    k_bg = int(np.searchsorted(csum, target_bg_vol)) + 1
+                    sel_bg = ord_bg[:min(k_bg, ord_bg.size)]
+                else:
+                    sel_bg = np.zeros((0,), dtype=np.int64)
+            if sel_bg.size > 0:
+                p_sp[sel_bg] = np.int8(0)
+                w_sp[sel_bg] = pb_np[sel_bg, 0].astype(np.float32)
+                role_sp[sel_bg] = np.int8(0)
+
+    w_C = torch.zeros((R, N + 1), dtype=zj_u.dtype, device=device)
+    w_B = {c: torch.ones((bridges[c].numel(),), dtype=zj_u.dtype, device=device) for c in range(1, N + 1)}
+    for c in range(1, N + 1):
+        mr = valid_sp & (c_bar_hat == c) & (g_mat[:, c] > 0)
+        if mr.any():
+            w_C[mr, c] = P_bar[mr, c] * (g_mat[mr, c] / (1.0 + g_mat[mr, c]))
+    out_dict = dict(
+        c0_hat=c0_hat, c_bar_hat=c_bar_hat, q_R=q_R, P_bar=P_bar, tau_b=tau_b,
+        bridges=bridges, eta=eta_dict, w_C=w_C, w_B=w_B,
+        alpha0_stats={c: 0.0 for c in range(1, N + 1)},
+    )
+    return p_sp, w_sp, role_sp, out_dict
+
+
 def export_p0_raw_bank(res: dict, valid_sp: torch.Tensor, sp_vox_sizes: np.ndarray):
     """Export no-bridge baseline P0_raw_atg with identical 1:1 FG-BG equal-volume sampling."""
     c0_np = res["c0_hat"].detach().cpu().numpy()
