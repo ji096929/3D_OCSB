@@ -261,7 +261,7 @@ def main():
     sp_obj = cfg["splits"][args.split_id]
     base_ids, novel_ids, novel_names = cfg["base_ids"], cfg["novel_ids"], cfg["novel_names"]
     num_novel = len(novel_ids)
-    u_scenes, val_scenes = sp_obj["unlabeled_all_scans"], cfg["val_scenes"]
+    u_scenes, val_scenes = sp_obj["unlabeled_all_scans"], cfg["query_val_scenes"]
     d_base_rooms = set(cfg["d_base_rooms"])
 
     seed = 42 + 100 * args.fold + 10 * args.shot + args.split_id
