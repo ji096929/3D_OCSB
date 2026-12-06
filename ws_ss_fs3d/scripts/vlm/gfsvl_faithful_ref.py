@@ -4,15 +4,12 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, "/data01/jh/code/3D_OCSB_v2")
-sys.path.insert(0, "/tmp")
-from probe_vlm_ocsb import (
+from ws_ss_fs3d.scripts.vlm.extract_vlm_scannet import (
     CACHE_PT, FULL_SP_DIR, PREP_DIR, SPLITS_DIR, DATA_DIR,
     build_regionplc_scannet20, vlm_forward_pts, eval_pred, dev,
 )
-from probe_vlm_ocsb_v3 import run_mm_ocsb_matched
-from ws_ss_fs3d.ocsb_v2.export_mp_ablation import score_fg_attn_glob
-from ws_ss_fs3d.ocsb_v1.ocsb_core import project_voxels, build_support_negative_controls_eq8
-from ws_ss_fs3d.ocsb_v2.ablate_zero_train import load_adapt_scene
+from ws_ss_fs3d.methods.prototypes import score_fg_local_global as score_fg_attn_glob, project_voxels, build_support_negative_controls_eq8
+from ws_ss_fs3d.data.datasets import load_adapt_scene
 from ws_ss_fs3d.core.eval import map_raw_to_novel_labels
 
 
@@ -223,7 +220,7 @@ def main():
             zvl_sl, zj_sl, y_sl, r_sl, vsp_sl, nsp_sl = [], [], [], [], [], []
             for sc in sup_sc:
                 it_sc = sup_mem[sc]
-                z3 = project_voxels(torch.from_numpy(it_sc["h_vox"].astype(np.float32)).to(dev), None)
+                z3 = project_voxels(torch.from_numpy(it_sc["h_vox"].astype(np.float32)).to(dev))
                 inv = np.load(f"{FULL_SP_DIR}/f{fold}/train/{sc}.npz")["inverse_idx"]
                 fidx = np.zeros(z3.shape[0], dtype=np.int32)
                 fidx[inv] = np.arange(inv.shape[0], dtype=np.int32)

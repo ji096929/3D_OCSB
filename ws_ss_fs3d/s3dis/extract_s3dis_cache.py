@@ -20,7 +20,7 @@ from pointcept.datasets.transform import GridSample, CenterShift, NormalizeColor
 from ws_ss_fs3d.core.ptv3_extractor import build_ptv3_model, PTv3FeatureHooks
 from ws_ss_fs3d.core.superpoints import build_geometric_superpoints, build_spatial_adjacency
 from ws_ss_fs3d.core.eval import map_raw_to_novel_labels
-from ws_ss_fs3d.ocsb_v1.ocsb_core import pool_superpoints_eq1
+from ws_ss_fs3d.methods.prototypes import pool_superpoints_eq1
 
 
 def sc_to_fname(scene_id: str) -> str:

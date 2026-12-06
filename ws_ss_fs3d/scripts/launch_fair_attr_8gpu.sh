@@ -11,7 +11,7 @@ export LD_LIBRARY_PATH=$(ls -d /6TB/jh/conda_envs/gfs_vl/lib/python3.10/site-pac
 
 OUT=$ROOT/exp/mm_fair_attr_8gpu
 mkdir -p "$OUT"
-SN_TRAIN=$ROOT/code/3D_OCSB_v2/ws_ss_fs3d/ocsb_v2/train_ocsb_single_stage.py
+SN_TRAIN=$ROOT/code/3D_OCSB_v2/ws_ss_fs3d/engine/trainer.py
 PACK=$ROOT/exp/vlm_probe/scannet20_vlm_s0_pack.pt
 
 run_sn() {
@@ -25,8 +25,8 @@ run_sn() {
     --full-cache-dir "$ROOT/data/scannet_full_sp/f${fold}" \
     --prep-cache "$ROOT/exp/scannet_prep/prep_f${fold}_dec0_dec2.pt" \
     --steps 1000 --grad-accum 2 --u-weight 1.0 --u-balanced-ce --u-lovasz-w 0.5 \
-    --sel-weight 0.0 --bg-ratio-init 1.0 --bg-ratio-refresh 1.0 \
-    --use-mp --abs-prob-weight --base-replay 0.5 --focal-base-replay \
+    --bg-ratio-init 1.0 --bg-ratio-refresh 1.0 \
+    --abs-prob-weight --base-replay 0.5 --focal-base-replay \
     --elr-weight 1.0 --orth-head 0.2 --vlm-alpha-txt 0.6 --vlm-pack "$PACK" \
     "$@" \
     --out-json "$OUT/${tag}.json" > "$OUT/${tag}.log" 2>&1 &

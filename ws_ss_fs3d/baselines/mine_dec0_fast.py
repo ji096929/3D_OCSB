@@ -20,7 +20,7 @@ _BASE = os.environ.get("WS_BASE_DIR", "/data01/jh")
 sys.path.insert(0, os.path.join(_BASE, "code/3D_OCSB_v2"))
 
 from ws_ss_fs3d.core.eval import map_raw_to_novel_labels
-from ws_ss_fs3d.bridging.run_bridging_eval import load_raw_labels, train_balanced_head
+from ws_ss_fs3d.baselines.baseline_utils import load_raw_labels, train_balanced_head
 from ws_ss_fs3d.baselines.run_feat_baselines import fast_kmeans
 from ws_ss_fs3d.baselines.mine_u_pseudo_s1 import (
     mine_attmpti_3d,

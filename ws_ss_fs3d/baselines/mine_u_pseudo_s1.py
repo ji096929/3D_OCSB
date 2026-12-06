@@ -25,14 +25,14 @@ from scipy.sparse.csgraph import connected_components
 _BASE = os.environ.get("WS_BASE_DIR", "/data01/jh")
 sys.path.insert(0, os.path.join(_BASE, "code/3D_OCSB_v2"))
 from ws_ss_fs3d.core.eval import map_raw_to_novel_labels
-from ws_ss_fs3d.bridging.run_bridging_eval import (
+from ws_ss_fs3d.baselines.baseline_utils import (
     load_raw_labels,
     get_layer_feat,
     load_support_voxels,
     train_balanced_head,
     predict_probs,
+    fast_kmeans,
 )
-from ws_ss_fs3d.baselines.run_feat_baselines import fast_kmeans
 
 
 def load_u_superpoints_light(cache_dir: str, u_scenes: list, novel_ids: list, layer: str):

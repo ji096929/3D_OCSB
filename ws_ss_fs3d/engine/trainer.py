@@ -1,0 +1,552 @@
+"""Streamlined Single-Stage End-to-End Full-Backbone PTv3 Trainer for WS-SS-FS3D.
+
+Supports both Pure-3D (3D-OCSB) and Multimodal (--vlm-mode gfsvl / gfsvl_plus / mm_nobridge / mm_ocsb)
+under a single clean ~400-line training loop with periodic in-memory EMA teacher refresh,
+clean 40% D_base background supervision, ELR, and novel classifier head orthogonality.
+"""
+
+import os
+import glob
+import json
+import time
+import argparse
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from ws_ss_fs3d.core.paths import setup_sys_path, get_scannet_raw_root
+
+setup_sys_path()
+from pointcept.datasets.transform import GridSample, CenterShift, NormalizeColor
+from pointcept.models.losses.lovasz import LovaszLoss
+from ws_ss_fs3d.core.ptv3_extractor import build_ptv3_model
+from ws_ss_fs3d.core.eval import map_raw_to_novel_labels
+from ws_ss_fs3d.core.aug3d import base_voxelize_and_crop, apply_weak_3d_aug, apply_strong_3d_aug
+from ws_ss_fs3d.core.losses import (
+    weighted_pointwise_ce,
+    weighted_balanced_ce,
+    fg_bg_decoupled_weighted_ce,
+    fg_class_balanced_weighted_ce,
+    early_learning_reg_loss,
+    head_orthogonality_loss,
+    base_bg_supervision_loss,
+)
+from ws_ss_fs3d.data.datasets import (
+    load_raw_scene,
+    load_adapt_scene,
+    to_batch,
+    voxelize_crop_with_weights,
+    prepare_support_scenes,
+    preload_val_scenes,
+)
+from ws_ss_fs3d.engine.models import FullBackbonePTv3, init_head_from_support, evaluate_full_res
+from ws_ss_fs3d.methods.prototypes import (
+    project_voxels,
+    pool_superpoints_eq1,
+    compute_support_prototypes_eq2,
+    build_support_negative_controls_eq8,
+    build_clean_support_multiprotos,
+)
+from ws_ss_fs3d.methods.bridging import run_ocsb_bridging, export_sp_pseudo_labels, audit_pseudo_bank
+from ws_ss_fs3d.methods.multimodal import run_mm_ocsb_bridging, run_gfsvl_plus, load_gfsvl_standard
+
+
+def _load_scene_for_teacher(sc: str) -> tuple:
+    cs1 = CenterShift(apply_z=True)
+    gs = GridSample(
+        grid_size=0.02, hash_type="fnv", mode="train",
+        keys=("coord", "color", "normal"), return_grid_coord=True, return_inverse=True,
+    )
+    cs2 = CenterShift(apply_z=False)
+    nc = NormalizeColor()
+    coord, color, normal, raw_seg, raw_inst = load_raw_scene("train", sc)
+    d = nc(cs2(gs(cs1(dict(coord=coord.copy(), color=color.copy(), normal=normal.copy())))))
+    inv = d["inverse"].astype(np.int32)
+    first_idx = np.zeros(d["coord"].shape[0], dtype=np.int32)
+    first_idx[inv] = np.arange(inv.shape[0], dtype=np.int32)
+    feat = np.concatenate([d["color"], d["normal"]], axis=1).astype(np.float32)
+    return sc, d["coord"].astype(np.float32), d["grid_coord"].astype(np.int32), feat, first_idx, raw_seg, raw_inst
+
+
+@torch.no_grad()
+def refresh_pseudo_bank_from_teacher(
+    teacher: FullBackbonePTv3,
+    base_scans: list,
+    base_ids: list,
+    sp_obj: dict,
+    novel_ids: list,
+    u_scans: list,
+    u_map: dict,
+    full_cache_fold: str,
+    fold: int,
+    num_novel: int,
+    k_shot: int,
+    device: torch.device,
+    args,
+    vlm_pack: dict = None,
+) -> tuple:
+    """Re-extracts 3D superpoint features from the adapted EMA teacher and refreshes pseudo-labels in memory."""
+    t_ref = time.time()
+    teacher.eval()
+    D = teacher.feat_dim
+
+    def extract_feat(coord, grid_coord, feat):
+        return teacher.extract_feat(dict(
+            coord=torch.from_numpy(coord).to(device),
+            grid_coord=torch.from_numpy(grid_coord).to(device),
+            feat=torch.from_numpy(feat).to(device),
+            offset=torch.tensor([coord.shape[0]], dtype=torch.long, device=device),
+        ))
+
+    # 1. Adapted 10 base prototypes strictly from 40% D_base
+    base_sums = torch.zeros((len(base_ids), D), dtype=torch.float64, device=device)
+    base_cnts = torch.zeros((len(base_ids),), dtype=torch.float64, device=device)
+    rng = np.random.default_rng(42)
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        for _, c, gc, ft, fidx, raw_seg, _ in ex.map(_load_scene_for_teacher, base_scans):
+            z_vox = extract_feat(c, gc, ft)
+            v_raw = raw_seg[fidx]
+            for bi, bid in enumerate(base_ids):
+                idx = np.nonzero(v_raw == bid)[0]
+                if idx.size > 0:
+                    if idx.size > 400:
+                        idx = rng.choice(idx, 400, replace=False)
+                    base_sums[bi] += z_vox[torch.from_numpy(idx).to(device)].double().sum(dim=0)
+                    base_cnts[bi] += float(idx.size)
+    P10 = F.normalize((base_sums / base_cnts.clamp_min(1.0).unsqueeze(1)).float(), dim=-1)
+
+    # 2. Adapted Support S prototypes & clean negative controls N_c
+    by_sc = {}
+    for it in sp_obj["support"]:
+        by_sc.setdefault(it["scene_id"], []).append(it)
+    z_sup_l, y_sup_l, r_sup_l, vsp_sup_l, nsp_sup_l = [], [], [], [], []
+    cls_inst = {c: [] for c in range(1, num_novel + 1)}
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        for sc, c, gc, ft, fidx, raw_seg, raw_inst in ex.map(_load_scene_for_teacher, sorted(by_sc.keys())):
+            z_vox = extract_feat(c, gc, ft)
+            sp_ids_full = np.load(os.path.join(full_cache_fold, "train", f"{sc}.npz"))["sp_ids"]
+            v_sp = sp_ids_full[fidx].astype(np.int64)
+            v_raw, v_inst = raw_seg[fidx], raw_inst[fidx]
+            v_gt = map_raw_to_novel_labels(raw_seg, novel_ids)[fidx]
+            sup_lbl = np.full(z_vox.shape[0], -1, dtype=np.int32)
+            sup_lbl[v_gt == 0] = 0
+            for s_it in by_sc[sc]:
+                cid, iid, n_idx = s_it["orig_class_id"], s_it["instance_id"], s_it["novel_idx"]
+                m = ((v_raw == cid) & (v_inst == iid)) if iid >= 0 else (v_raw == cid)
+                sup_lbl[m] = n_idx
+                if m.any():
+                    cls_inst[n_idx].append(F.normalize(z_vox[torch.from_numpy(np.nonzero(m)[0]).to(device)].mean(dim=0), dim=-1))
+            z_sup_l.append(z_vox)
+            y_sup_l.append(torch.from_numpy(sup_lbl).to(device))
+            r_sup_l.append(torch.from_numpy(v_raw.astype(np.int32)).to(device))
+            vsp_sup_l.append(torch.from_numpy(v_sp).to(device))
+            nsp_sup_l.append(int(sp_ids_full.max()) + 1)
+    p_fg = compute_support_prototypes_eq2(z_sup_l, y_sup_l, num_novel + 1, device)[1:]
+    neg_ctrl = build_support_negative_controls_eq8(z_sup_l, y_sup_l, r_sup_l, vsp_sup_l, nsp_sup_l, num_novel)
+    sub_banks = [
+        torch.stack(cls_inst[c], dim=0) if (k_shot > 1 and len(cls_inst[c]) > 1) else p_fg[c - 1].unsqueeze(0)
+        for c in range(1, num_novel + 1)
+    ]
+
+    # 3. Adapted Unlabeled U superpoint features
+    z_u_l, v_u_l, gt_u_l, u_list, offsets = [], [], [], [], [0]
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        for st_c in range(0, len(u_scans), 32):
+            for sc, c, gc, ft, fidx, _, _ in ex.map(_load_scene_for_teacher, u_scans[st_c:st_c + 32]):
+                it = u_map[sc]
+                n_sp = int(it["n_sp"])
+                z_vox = extract_feat(c, gc, ft)
+                sp_ids_full = np.load(os.path.join(full_cache_fold, "train", f"{sc}.npz"))["sp_ids"]
+                z_sp, val_sp, _ = pool_superpoints_eq1(z_vox, torch.from_numpy(sp_ids_full[fidx].astype(np.int64)).to(device), n_sp)
+                z_u_l.append(z_sp.cpu())
+                v_u_l.append(val_sp.cpu())
+                gt_u_l.append(it["sp_gt"])
+                u_list.append(it)
+                offsets.append(offsets[-1] + n_sp)
+
+    z_u = torch.cat(z_u_l, dim=0).to(device)
+    val_u = torch.cat(v_u_l, dim=0).to(device)
+    sp_gt_all = np.concatenate(gt_u_l, axis=0)
+    sp_vox = np.concatenate([np.bincount(it["v_sp"], minlength=int(it["n_sp"])) for it in u_list], axis=0)
+
+    if vlm_pack is not None and args.vlm_mode in ("mm_ocsb", "mm_nobridge"):
+        zvl_u = torch.cat([vlm_pack["sp_vlm"][sc].float() for sc in u_scans], dim=0).to(device)
+        p_sp, w_sp, role_sp, out = run_mm_ocsb_bridging(
+            z_u, zvl_u, val_u, p_fg, sub_banks, P10,
+            vlm_pack["sup_glob_vl"][(fold, k_shot)].to(device),
+            [t.to(device) for t in vlm_pack["sup_inst_vl"][(fold, k_shot)]],
+            vlm_pack["P_vl_base"][fold].to(device),
+            vlm_pack["T20"][base_ids].to(device),
+            vlm_pack["T20"][novel_ids].to(device),
+            neg_ctrl,
+            {c: v.float().to(device) for c, v in vlm_pack["sup_neg_vl"][(fold, k_shot)].items()},
+            sp_vox,
+            alpha_txt=args.vlm_alpha_txt, bg_ratio=args.bg_ratio_refresh,
+            fg_damp=(not args.no_fg_damp), no_bridge=(args.vlm_mode == "mm_nobridge"),
+        )
+        del zvl_u
+    else:
+        out = run_ocsb_bridging(z_u, val_u, p_fg, sub_banks, P10, neg_ctrl)
+        p_sp, w_sp, role_sp = export_sp_pseudo_labels(
+            out, val_u, num_novel, sp_vox,
+            beta_omit=args.beta_omit, bg_ratio=args.bg_ratio_refresh,
+            abs_prob_weight=args.abs_prob_weight, fg_damp=(not args.no_fg_damp),
+        )
+
+    aud = audit_pseudo_bank(out, p_sp, sp_gt_all, u_list, offsets, num_novel)
+    aud["refresh_sec"] = round(time.time() - t_ref, 1)
+    sp_bank = {sc: (p_sp[offsets[i]:offsets[i + 1]].copy(), w_sp[offsets[i]:offsets[i + 1]].copy(), role_sp[offsets[i]:offsets[i + 1]].copy()) for i, sc in enumerate(u_scans)}
+    del z_u, val_u, out
+    torch.cuda.empty_cache()
+    return sp_bank, aud
+
+
+def build_argparser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="Unified Single-Stage Full-Backbone PTv3 Trainer (Pure-3D & Multimodal)")
+    ap.add_argument("--fold", type=int, required=True, choices=[0, 1])
+    ap.add_argument("--shot", type=int, required=True, choices=[1, 5])
+    ap.add_argument("--split-id", type=int, default=0)
+    ap.add_argument("--layer", default="dec0_dec2", choices=["dec0", "dec2", "dec0_dec2"])
+    ap.add_argument("--split-json", required=True)
+    ap.add_argument("--ckpt", required=True)
+    ap.add_argument("--cache-dir", required=True)
+    ap.add_argument("--full-cache-dir", required=True)
+    ap.add_argument("--prep-cache", required=True)
+    ap.add_argument("--steps", type=int, default=1000)
+    ap.add_argument("--grad-accum", type=int, default=2)
+    ap.add_argument("--lr-enc", type=float, default=1e-4)
+    ap.add_argument("--lr-dec", type=float, default=3e-4)
+    ap.add_argument("--lr-head", type=float, default=3e-3)
+    ap.add_argument("--u-weight", type=float, default=0.25)
+    ap.add_argument("--lovasz-w", type=float, default=0.5)
+    ap.add_argument("--u-balanced-ce", action="store_true")
+    ap.add_argument("--u-lovasz-w", type=float, default=0.0)
+    ap.add_argument("--decoupled-u-ce", action="store_true")
+    ap.add_argument("--beta-omit", type=float, default=0.5)
+    ap.add_argument("--abs-prob-weight", action="store_true")
+    ap.add_argument("--no-fg-damp", action="store_true")
+    ap.add_argument("--bg-ratio-init", type=float, default=0.0)
+    ap.add_argument("--bg-ratio-refresh", type=float, default=0.0)
+    ap.add_argument("--base-replay", type=float, default=0.5)
+    ap.add_argument("--focal-base-replay", action="store_true")
+    ap.add_argument("--elr-weight", type=float, default=1.0)
+    ap.add_argument("--orth-head", type=float, default=0.2)
+    ap.add_argument("--ema-decay", type=float, default=0.99)
+    ap.add_argument("--ema-warmup", type=int, default=100)
+    ap.add_argument("--refresh-steps", type=int, nargs="*", default=[350])
+    ap.add_argument("--dbase-sample", type=int, default=120)
+    ap.add_argument("--vlm-pack", default="")
+    ap.add_argument("--vlm-mode", default="none", choices=["none", "gfsvl", "gfsvl_plus", "mm_nobridge", "mm_ocsb"])
+    ap.add_argument("--vlm-alpha-txt", type=float, default=0.6)
+    ap.add_argument("--eval-every", type=int, default=0)
+    ap.add_argument("--out-json", required=True)
+    ap.add_argument("--save-ckpt", default="")
+    return ap
+
+
+def main():
+    args = build_argparser().parse_args()
+    t0 = time.time()
+    cfg = json.load(open(args.split_json, "r", encoding="utf-8"))
+    sp_obj = cfg["splits"][args.split_id]
+    base_ids, novel_ids, novel_names = cfg["base_ids"], cfg["novel_ids"], cfg["novel_names"]
+    num_novel = len(novel_ids)
+    u_scenes, val_scenes = sp_obj["unlabeled_all_scans"], cfg["val_scenes"]
+    d_base_rooms = set(cfg["d_base_rooms"])
+
+    seed = 42 + 100 * args.fold + 10 * args.shot + args.split_id
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    rng = np.random.default_rng(seed)
+    device = torch.device("cuda:0")
+
+    # Zero-leakage assertion: D_base physical rooms must never overlap D_adapt (S U U)
+    scannet_train_dir = os.path.join(get_scannet_raw_root(), "train")
+    all_base_scans = sorted([
+        os.path.basename(p) for p in glob.glob(os.path.join(scannet_train_dir, "scene*"))
+        if os.path.isdir(p) and os.path.basename(p).split("_")[0] in d_base_rooms
+    ])
+    adapt_set = set(u_scenes) | set(it["scene_id"] for it in sp_obj["support"])
+    assert len(set(all_base_scans) & adapt_set) == 0, "PROTOCOL VIOLATION: D_base overlaps D_adapt!"
+    if args.dbase_sample > 0 and len(all_base_scans) > args.dbase_sample:
+        base_scans_refresh = [all_base_scans[i] for i in np.linspace(0, len(all_base_scans) - 1, num=args.dbase_sample).astype(int)]
+    else:
+        base_scans_refresh = all_base_scans
+
+    # 1. Step-0 frozen pseudo-label initialization
+    ck_prep = torch.load(args.prep_cache, map_location="cpu", weights_only=False)
+    u_map, sp_cache = ck_prep["u_light_map"], ck_prep["sp_cache"]
+    P10_0 = ck_prep["P_base10"].to(device).detach()
+
+    missing_u = [sc for sc in u_scenes if sc not in sp_cache or sc not in u_map]
+    if missing_u:
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            miss_mem = dict(ex.map(load_adapt_scene, [(sc, args.full_cache_dir, novel_ids, args.layer) for sc in missing_u]))
+        for sc in missing_u:
+            it_m = miss_mem[sc]
+            zs, vs, _ = pool_superpoints_eq1(project_voxels(torch.from_numpy(it_m["h_vox"].astype(np.float32)).to(device)), torch.from_numpy(it_m["v_sp"]).to(device), int(it_m["n_sp"]))
+            sp_cache[sc] = (zs.cpu(), vs.cpu())
+            u_map[sc] = dict(v_sp=it_m["v_sp"], n_sp=int(it_m["n_sp"]), sp_gt=it_m["sp_gt"], v_gt=it_m["v_gt"])
+
+    sup_sc_set = sorted(set(it["scene_id"] for it in sp_obj["support"]))
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        sup_mem0 = dict(ex.map(load_adapt_scene, [(sc, args.full_cache_dir, novel_ids, args.layer) for sc in sup_sc_set]))
+    by_sc0 = {}
+    for it_s in sp_obj["support"]:
+        by_sc0.setdefault(it_s["scene_id"], []).append(it_s)
+    z_sl, y_sl, r_sl, vsp_sl, nsp_sl = [], [], [], [], []
+    for sc in sup_sc_set:
+        it_sc = sup_mem0[sc]
+        zv = project_voxels(torch.from_numpy(it_sc["h_vox"].astype(np.float32)).to(device))
+        v_raw, v_inst, v_sp = it_sc["v_raw"], it_sc["v_inst"], it_sc["v_sp"]
+        sup_lbl = np.full(zv.shape[0], -1, dtype=np.int32)
+        sup_lbl[map_raw_to_novel_labels(v_raw, novel_ids) == 0] = 0
+        for s_it in by_sc0[sc]:
+            cid, iid, n_idx = s_it["orig_class_id"], s_it["instance_id"], s_it["novel_idx"]
+            sup_lbl[((v_raw == cid) & (v_inst == iid)) if iid >= 0 else (v_raw == cid)] = n_idx
+        z_sl.append(zv)
+        y_sl.append(torch.from_numpy(sup_lbl).to(device))
+        r_sl.append(torch.from_numpy(v_raw.astype(np.int32)).to(device))
+        vsp_sl.append(torch.from_numpy(v_sp.astype(np.int64)).to(device))
+        nsp_sl.append(int(it_sc["n_sp"]))
+    p_fg0, sub_banks0 = build_clean_support_multiprotos(sp_obj["support"], sup_mem0, num_novel, args.shot, device)
+    neg_0 = build_support_negative_controls_eq8(z_sl, y_sl, r_sl, vsp_sl, nsp_sl, num_novel)
+    del sup_mem0
+
+    z_l, v_l, gt_l, u_l, offs = [], [], [], [], [0]
+    for sc in u_scenes:
+        zs, vs = sp_cache[sc]
+        it = u_map[sc]
+        z_l.append(zs); v_l.append(vs); u_l.append(it); gt_l.append(it["sp_gt"])
+        offs.append(offs[-1] + int(it["n_sp"]))
+    z_u0 = torch.cat(z_l, dim=0).to(device)
+    val_u0 = torch.cat(v_l, dim=0).to(device)
+    sp_gt0 = np.concatenate(gt_l, axis=0)
+    sp_vox0 = np.concatenate([np.bincount(it["v_sp"], minlength=int(it["n_sp"])) for it in u_l], axis=0)
+
+    vlm_pack = torch.load(args.vlm_pack, map_location="cpu", weights_only=False) if (args.vlm_pack and args.vlm_mode != "none") else None
+    out0 = None
+    if args.vlm_mode == "gfsvl" and vlm_pack is not None:
+        p_sp0, w_sp0, role_sp0 = load_gfsvl_standard(vlm_pack, args.fold, args.shot, u_scenes, base_ids, novel_ids, val_u0, sp_vox0, device, args.bg_ratio_init)
+    elif args.vlm_mode == "gfsvl_plus" and vlm_pack is not None:
+        zvl_u0 = torch.cat([vlm_pack["sp_vlm"][sc].float() for sc in u_scenes], dim=0).to(device)
+        p_sp0, w_sp0, role_sp0 = run_gfsvl_plus(
+            z_u0, zvl_u0, val_u0, p_fg0, sub_banks0, P10_0,
+            vlm_pack["sup_glob_vl"][(args.fold, args.shot)].to(device),
+            [t.to(device) for t in vlm_pack["sup_inst_vl"][(args.fold, args.shot)]],
+            vlm_pack["P_vl_base"][args.fold].to(device),
+            vlm_pack["T20"][base_ids].to(device), vlm_pack["T20"][novel_ids].to(device),
+            offs, sp_vox0, alpha_txt=args.vlm_alpha_txt, bg_ratio=args.bg_ratio_init,
+        )
+        del zvl_u0
+    elif args.vlm_mode in ("mm_ocsb", "mm_nobridge") and vlm_pack is not None:
+        zvl_u0 = torch.cat([vlm_pack["sp_vlm"][sc].float() for sc in u_scenes], dim=0).to(device)
+        p_sp0, w_sp0, role_sp0, out0 = run_mm_ocsb_bridging(
+            z_u0, zvl_u0, val_u0, p_fg0, sub_banks0, P10_0,
+            vlm_pack["sup_glob_vl"][(args.fold, args.shot)].to(device),
+            [t.to(device) for t in vlm_pack["sup_inst_vl"][(args.fold, args.shot)]],
+            vlm_pack["P_vl_base"][args.fold].to(device),
+            vlm_pack["T20"][base_ids].to(device), vlm_pack["T20"][novel_ids].to(device),
+            neg_0, {c: v.float().to(device) for c, v in vlm_pack["sup_neg_vl"][(args.fold, args.shot)].items()},
+            sp_vox0, alpha_txt=args.vlm_alpha_txt, fg_damp=(not args.no_fg_damp),
+            bg_ratio=args.bg_ratio_init, no_bridge=(args.vlm_mode == "mm_nobridge"),
+        )
+        del zvl_u0
+    else:
+        out0 = run_ocsb_bridging(z_u0, val_u0, p_fg0, sub_banks0, P10_0, neg_0)
+        p_sp0, w_sp0, role_sp0 = export_sp_pseudo_labels(
+            out0, val_u0, num_novel, sp_vox0,
+            beta_omit=args.beta_omit, bg_ratio=args.bg_ratio_init,
+            abs_prob_weight=args.abs_prob_weight, fg_damp=(not args.no_fg_damp),
+        )
+
+    aud0 = audit_pseudo_bank(out0, p_sp0, sp_gt0, u_l, offs, num_novel)
+    sp_bank = {sc: (p_sp0[offs[i]:offs[i + 1]].copy(), w_sp0[offs[i]:offs[i + 1]].copy(), role_sp0[offs[i]:offs[i + 1]].copy()) for i, sc in enumerate(u_scenes)}
+    del ck_prep, z_u0, val_u0, out0, neg_0
+    torch.cuda.empty_cache()
+
+    refresh_audits = [dict(step=0, **aud0)]
+    print(f"[INIT_STEP0 F{args.fold} k{args.shot} {args.vlm_mode}] All={aud0['all_prec']:.1f}/{aud0['all_rec']:.1f} F1={aud0['all_f1']:.1f} Bg={aud0['bg_prec']:.1f}({aud0['bg_pass']:.1f}%) ({time.time()-t0:.1f}s)", flush=True)
+
+    # 2. Build student & EMA teacher PTv3 models
+    sup_scenes = prepare_support_scenes(sp_obj, novel_ids)
+    val_cache = preload_val_scenes(val_scenes, novel_ids)
+
+    model = FullBackbonePTv3(build_ptv3_model(args.ckpt, num_classes=10, device=device).backbone, num_novel, layer=args.layer).to(device)
+    init_head_from_support(model, sup_scenes, num_novel, device, rng)
+    teacher = FullBackbonePTv3(build_ptv3_model(args.ckpt, num_classes=10, device=device).backbone, num_novel, layer=args.layer).to(device)
+    teacher.load_state_dict(model.state_dict())
+    for p in teacher.parameters():
+        p.requires_grad = False
+    teacher.eval()
+
+    enc_params, dec_params, head_params = [], [], list(model.head.parameters())
+    base_aux_head = torch.nn.Linear(model.feat_dim, len(base_ids)).to(device) if args.base_replay > 0.0 else None
+    if base_aux_head is not None:
+        head_params.extend(list(base_aux_head.parameters()))
+    base_id_lut = {int(b): idx for idx, b in enumerate(base_ids)}
+    for name, p in model.backbone.named_parameters():
+        p.requires_grad = True
+        (dec_params if name.startswith("dec.") else enc_params).append(p)
+
+    opt = torch.optim.AdamW([
+        dict(params=enc_params, lr=args.lr_enc, weight_decay=1e-2),
+        dict(params=dec_params, lr=args.lr_dec, weight_decay=1e-2),
+        dict(params=head_params, lr=args.lr_head, weight_decay=1e-3),
+    ])
+    warmup = max(10, int(0.05 * args.steps))
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda st: (st + 1) / warmup if st < warmup else 0.05 + 0.95 * 0.5 * (1.0 + np.cos(np.pi * (st - warmup) / max(1, args.steps - warmup))))
+    lovasz_fn = LovaszLoss(mode="multiclass", ignore_index=-1)
+
+    # 3. Asynchronous U scene prefetching & single-stage training loop
+    u_order, u_ptr, u_seed_ctr = rng.permutation(len(u_scenes)), 0, seed * 100000
+    u_pool, u_prefetch_q = ThreadPoolExecutor(max_workers=2), deque()
+
+    def _prep_u(sc_id, p_sp_sc, w_sp_sc, vsp_arr, inv_path, sub_seed):
+        sub_rng = np.random.default_rng(sub_seed)
+        c_u, col_u, nrm_u, _, _ = load_raw_scene("train", sc_id)
+        inv = np.load(inv_path)["inverse_idx"]
+        cu_v, colu_v, noru_v, lblu_v, wu_v = voxelize_crop_with_weights(
+            c_u, col_u, nrm_u, p_sp_sc.astype(np.int32)[vsp_arr][inv], w_sp_sc[vsp_arr][inv].astype(np.float32),
+            point_max=65536, rng=sub_rng, center_on_fg=False,
+        )
+        aug_st = apply_strong_3d_aug(cu_v, colu_v, noru_v, rng=sub_rng)
+        aug_w = apply_weak_3d_aug(cu_v, colu_v, noru_v, rng=sub_rng) if args.elr_weight > 0.0 else None
+        kidx = aug_st["keep_idx"]
+        return aug_st, aug_w, kidx, lblu_v[kidx], wu_v[kidx]
+
+    def _submit_next_u():
+        nonlocal u_ptr, u_order, u_seed_ctr
+        if u_ptr >= len(u_order):
+            u_order, u_ptr = rng.permutation(len(u_scenes)), 0
+        sc_id = u_scenes[int(u_order[u_ptr])]
+        u_ptr += 1; u_seed_ctr += 1
+        p_s, w_s, _ = sp_bank[sc_id]
+        u_prefetch_q.append(u_pool.submit(_prep_u, sc_id, p_s, w_s, u_map[sc_id]["v_sp"], os.path.join(args.cache_dir, "train", f"{sc_id}.npz"), u_seed_ctr))
+
+    for _ in range(4):
+        _submit_next_u()
+
+    refresh_set, eval_history, grad_checked = set(args.refresh_steps), [], False
+    for step in range(1, args.steps + 1):
+        if step in refresh_set:
+            while u_prefetch_q:
+                u_prefetch_q.popleft().cancel()
+            sp_bank, aud_r = refresh_pseudo_bank_from_teacher(
+                teacher, base_scans_refresh, base_ids, sp_obj, novel_ids, u_scenes, u_map,
+                args.full_cache_dir, args.fold, num_novel, args.shot, device, args, vlm_pack=vlm_pack,
+            )
+            refresh_audits.append(dict(step=step, **aud_r))
+            print(f"  [EMA_REFRESH step {step}] All={aud_r['all_prec']:.1f}/{aud_r['all_rec']:.1f} F1={aud_r['all_f1']:.1f} Bg={aud_r['bg_prec']:.1f}({aud_r['bg_pass']:.1f}%) ({aud_r['refresh_sec']:.1f}s)", flush=True)
+            for _ in range(4):
+                _submit_next_u()
+
+        model.train()
+        opt.zero_grad(set_to_none=True)
+        eff_u_scale = args.u_weight * min(1.0, float(step) / 100.0)
+        tot_loss_val = 0.0
+
+        for _ in range(args.grad_accum):
+            # Support S branch
+            sc_s = sup_scenes[int(rng.integers(0, len(sup_scenes)))]
+            cs_v, cols_v, nors_v, lbls_v = base_voxelize_and_crop(sc_s["coord"], sc_s["color"], sc_s["normal"], sc_s["lbl"], point_max=65536, rng=rng, center_on_fg=True)
+            aug_s = apply_strong_3d_aug(cs_v, cols_v, nors_v, rng=rng)
+            y_s = torch.from_numpy(lbls_v[aug_s["keep_idx"]]).long().to(device)
+            lg_s = model(to_batch(aug_s, device))
+            loss_s = weighted_balanced_ce(lg_s, y_s, torch.ones_like(y_s, dtype=torch.float32), num_novel)
+            if args.lovasz_w > 0 and (y_s > 0).any():
+                loss_s = loss_s + args.lovasz_w * lovasz_fn(lg_s, y_s)
+            (loss_s / float(args.grad_accum)).backward()
+            tot_loss_val += float(loss_s.item()) / float(args.grad_accum)
+            del lg_s, loss_s
+
+            # Unlabeled U branch
+            if eff_u_scale > 0.0:
+                aug_st, aug_w, kidx_u, lblu_k, wu_k = u_prefetch_q.popleft().result()
+                _submit_next_u()
+                y_u = torch.from_numpy(lblu_k).long().to(device)
+                w_u = torch.from_numpy(wu_k).float().to(device)
+                m_valid = (y_u >= 0) & (w_u > 0)
+                if m_valid.any():
+                    lg_u = model(to_batch(aug_st, device))
+                    if args.u_balanced_ce:
+                        u_loss = fg_class_balanced_weighted_ce(lg_u, y_u, w_u, num_novel)
+                    elif args.decoupled_u_ce:
+                        u_loss = fg_bg_decoupled_weighted_ce(lg_u, y_u, w_u)
+                    else:
+                        u_loss = weighted_pointwise_ce(lg_u, y_u, w_u)
+                    if args.u_lovasz_w > 0.0 and ((y_u > 0) & (w_u > 0)).any():
+                        u_loss = u_loss + args.u_lovasz_w * lovasz_fn(lg_u, torch.where(m_valid, y_u, torch.full_like(y_u, -1)))
+                    loss_u = eff_u_scale * u_loss
+                    if args.elr_weight > 0.0 and step > args.ema_warmup and aug_w is not None:
+                        teacher.eval()
+                        with torch.no_grad():
+                            t_ema = F.softmax(teacher(to_batch(aug_w, device)), dim=-1)[torch.from_numpy(kidx_u).long().to(device)].detach()
+                        loss_u = loss_u + (args.elr_weight * eff_u_scale) * early_learning_reg_loss(lg_u[m_valid], t_ema[m_valid])
+                    (loss_u / float(args.grad_accum)).backward()
+                    tot_loss_val += float(loss_u.item()) / float(args.grad_accum)
+                    del lg_u, loss_u
+
+        # Clean 40% D_base base-as-BG supervision
+        if args.base_replay > 0.0 and all_base_scans:
+            cb, colb, nrmb, raw_b, _ = load_raw_scene("train", all_base_scans[int(rng.integers(0, len(all_base_scans)))])
+            yb = np.full(raw_b.shape[0], -1, dtype=np.int32)
+            for orig_id, b_idx in base_id_lut.items():
+                yb[raw_b == orig_id] = b_idx
+            cb_v, colb_v, norb_v, yb_v = base_voxelize_and_crop(cb, colb, nrmb, yb, point_max=65536, rng=rng, center_on_fg=False)
+            aug_b = apply_strong_3d_aug(cb_v, colb_v, norb_v, rng=rng)
+            yb_t = torch.from_numpy(yb_v[aug_b["keep_idx"]]).long().to(device)
+            mb = yb_t >= 0
+            if mb.any():
+                z_b = model.extract_feat(to_batch(aug_b, device))
+                loss_rep = base_bg_supervision_loss(model.head(z_b[mb]), base_aux_head(z_b[mb]), yb_t[mb], args.base_replay, focal=args.focal_base_replay)
+                loss_rep.backward()
+                tot_loss_val += float(loss_rep.item())
+                del z_b, loss_rep
+
+        if args.orth_head > 0.0 and num_novel > 1:
+            (args.orth_head * head_orthogonality_loss(model.head.weight)).backward()
+
+        if not grad_checked:
+            assert sum(float(p.grad.abs().sum().item()) for p in enc_params if p.grad is not None) > 0
+            assert sum(float(p.grad.abs().sum().item()) for p in dec_params if p.grad is not None) > 0
+            grad_checked = True
+
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+        opt.step()
+        sched.step()
+
+        with torch.no_grad():
+            if step <= args.ema_warmup:
+                teacher.load_state_dict(model.state_dict())
+            else:
+                for tp, sp in zip(teacher.parameters(), model.parameters()):
+                    tp.mul_(args.ema_decay).add_(sp, alpha=1.0 - args.ema_decay)
+                for tb, sb in zip(teacher.buffers(), model.buffers()):
+                    tb.copy_(sb)
+
+        if step % 100 == 0:
+            print(f"  [step {step:4d}/{args.steps}] loss={tot_loss_val:.3f} lr={opt.param_groups[0]['lr']:.2e} ({time.time()-t0:.0f}s)", flush=True)
+        if args.eval_every > 0 and step % args.eval_every == 0 and step < args.steps:
+            res_mid = evaluate_full_res(teacher, val_cache, novel_names, device)
+            eval_history.append(dict(step=step, **res_mid))
+            print(f"  [MID-EVAL step {step}] EMA mIoU={res_mid['mIoU']:.2f}% P={res_mid['prec']:.1f}% R={res_mid['rec']:.1f}%", flush=True)
+
+    u_pool.shutdown(wait=False)
+    res_teacher = evaluate_full_res(teacher, val_cache, novel_names, device)
+    res_student = evaluate_full_res(model, val_cache, novel_names, device)
+    print(f"[FINAL] F{args.fold} k{args.shot} {args.vlm_mode} | EMA={res_teacher['mIoU']:.2f}% (P={res_teacher['prec']:.1f}% R={res_teacher['rec']:.1f}%) | Stu={res_student['mIoU']:.2f}% ({time.time()-t0:.1f}s)", flush=True)
+
+    os.makedirs(os.path.dirname(args.out_json), exist_ok=True)
+    with open(args.out_json, "w", encoding="utf-8") as f:
+        json.dump(dict(args=vars(args), result=res_teacher, student_result=res_student, refresh_audits=refresh_audits, eval_history=eval_history), f, indent=2)
+    if args.save_ckpt:
+        os.makedirs(os.path.dirname(args.save_ckpt), exist_ok=True)
+        torch.save(dict(backbone=teacher.backbone.state_dict(), head=teacher.head.state_dict(), layer=args.layer, num_novel=num_novel), args.save_ckpt)
+
+
+if __name__ == "__main__":
+    main()

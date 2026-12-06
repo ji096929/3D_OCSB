@@ -19,7 +19,7 @@ else
   MODE_ARGS=(--vlm-mode mm_ocsb --vlm-alpha-txt 0.6 --elr-weight 1.0 --orth-head 0.2 --refresh-steps 350)
 fi
 
-CUDA_VISIBLE_DEVICES=$GPU $PY -u -W ignore "$ROOT/code/3D_OCSB_v2/ws_ss_fs3d/ocsb_v2/train_ocsb_single_stage.py" \
+CUDA_VISIBLE_DEVICES=$GPU $PY -u -W ignore "$ROOT/code/3D_OCSB_v2/ws_ss_fs3d/engine/trainer.py" \
   --fold "$FOLD" --shot "$SHOT" --split-id 0 --layer dec0_dec2 \
   --split-json "$ROOT/code/3D_OCSB_v2/ws_ss_fs3d/splits_s1/scannet20_s1_f${FOLD}_k${SHOT}.json" \
   --ckpt "$ROOT/exp/scannet_s1/ptv3_s1_f${FOLD}_base/model/model_best.pth" \
@@ -27,8 +27,8 @@ CUDA_VISIBLE_DEVICES=$GPU $PY -u -W ignore "$ROOT/code/3D_OCSB_v2/ws_ss_fs3d/ocs
   --full-cache-dir "$ROOT/data/scannet_full_sp/f${FOLD}" \
   --prep-cache "$ROOT/exp/scannet_prep/prep_f${FOLD}_dec0_dec2.pt" \
   --steps 1000 --grad-accum 2 --u-weight 1.0 --u-balanced-ce --u-lovasz-w 0.5 \
-  --sel-weight 0.0 --bg-ratio-init 1.0 --bg-ratio-refresh 1.0 \
-  --use-mp --abs-prob-weight --base-replay 0.5 --focal-base-replay \
+  --bg-ratio-init 1.0 --bg-ratio-refresh 1.0 \
+  --abs-prob-weight --base-replay 0.5 --focal-base-replay \
   --vlm-pack "$ROOT/exp/vlm_probe/scannet20_vlm_s0_pack.pt" \
   "${MODE_ARGS[@]}" \
   "$@" \

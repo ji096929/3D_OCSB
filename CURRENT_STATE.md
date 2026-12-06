@@ -45,13 +45,24 @@ bash /6TB/jh/s3dis_local/code/3D_OCSB_v2/ws_ss_fs3d/scripts/run_s3dis.sh 2 0 5 0
 
 ---
 
-## 三、核心代码模块导引（只看 `ws_ss_fs3d/`，其余历史目录均已归入 `legacy/`）
+## 三、重构后的清晰代码分层（`ws_ss_fs3d/` 内零废弃死代码，历史均在 `legacy/`）
 
-- `ws_ss_fs3d/ocsb_v2/train_ocsb_single_stage.py`：**唯一主力训练入口**（支持纯 3D 与 `--vlm-mode gfsvl / mm_ocsb`）
-- `ws_ss_fs3d/ocsb_v2/export_mp_ablation.py`：多原型与反事实桥接核心实现（纯 3D `run_ocsb_nodz_atg` + 多模态 `run_mm_ocsb_raw_eq8_export`）
-- `ws_ss_fs3d/s3dis/train_s3dis_all.py`：S3DIS 全 8 行统一训练脚本
-- `ws_ss_fs3d/splits_s1/`：冻结的 40:60 零泄露场景互斥划分 JSON（ScanNet-20 与 S3DIS）
-- `ws_ss_fs3d/scripts/`：全部标准启动、纯 Git 同步、VLM 打包（`scripts/vlm/`）与总表汇总脚本
+```text
+ws_ss_fs3d/
+├── core/        # 公共底层：paths.py(统一路径)、losses.py(全部损失)、ptv3_extractor.py、aug3d.py、eval.py、superpoints.py
+├── data/        # 统一数据层：datasets.py(ScanNet-20 读取、体素裁剪、支持集与全分辨率验证集加载)
+├── methods/     # 纯算法层：prototypes.py(原型与负对照)、bridging.py(纯 3D 桥接)、multimodal.py(MM-3D-OCSB / GFS-VL / GFS-VL+)
+├── engine/      # 训练引擎层：models.py(FullBackbonePTv3 与余弦头)、trainer.py(唯一精简单阶段训练器，~350 行)
+├── baselines/   # 方案 1 有效基线（train_full_ptv3_s1.py、baseline_utils.py、mine_u_pseudo_s1.py、mine_dec0_fast.py）
+├── s3dis/       # S3DIS 缓存提取与全 8 行统一训练脚本（train_s3dis_all.py，已复用公共层并接入 ELR+正交）
+├── stage1/      # 方案 1 四套 40% 基类预训练配置与脚本
+├── splits_s1/   # 冻结的 40:60 零泄露划分 JSON（ScanNet-20 与 S3DIS）
+├── scripts/     # 全部标准运行、纯 Git 同步、一键总表（summarize_exp.py）与 VLM 打包（scripts/vlm/）
+├── tests/       # 方案 1 零泄露单元测试
+├── docs/        # 5 份核心有效报告（历史阶段日志已收拢至 docs/archive/）
+├── ASSETS.md    # 服务器数据、缓存与模型权重精确路径清单
+└── env_jh170.txt
+```
 
 ---
 

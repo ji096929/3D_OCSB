@@ -10,19 +10,16 @@ sys.path.insert(0, "/data01/jh/code/3D_OCSB_v2")
 sys.path.insert(0, str(PLA))
 sys.path.insert(0, str(GFS))
 
-from ws_ss_fs3d.ocsb_v2.export_mp_ablation import (
-    score_fg_attn_glob,
+from ws_ss_fs3d.methods.prototypes import (
+    score_fg_local_global as score_fg_attn_glob,
     build_clean_support_multiprotos,
-    run_ocsb_nodz_atg,
-    apply_paddle_20_cap_export,
-)
-from ws_ss_fs3d.ocsb_v1.ocsb_core import (
     project_voxels,
     pool_superpoints_eq1,
     compute_support_prototypes_eq2,
     build_support_negative_controls_eq8,
 )
-from ws_ss_fs3d.ocsb_v2.ablate_zero_train import load_adapt_scene
+from ws_ss_fs3d.methods.bridging import run_ocsb_bridging as run_ocsb_nodz_atg
+from ws_ss_fs3d.data.datasets import load_adapt_scene
 from ws_ss_fs3d.core.eval import map_raw_to_novel_labels
 
 SCANNET20_NAMES = [
@@ -317,7 +314,7 @@ def main():
             cls_j_inst = {c: [] for c in range(1, N + 1)}
             for sc in sup_sc:
                 it_sc = sup_mem[sc]
-                z3 = project_voxels(torch.from_numpy(it_sc["h_vox"].astype(np.float32)).to(dev), None)
+                z3 = project_voxels(torch.from_numpy(it_sc["h_vox"].astype(np.float32)).to(dev))
                 # Map full-point VLM features onto the exact voxel subset of sup_mem
                 z_npz = np.load(f"{FULL_SP_DIR}/f{fold}/train/{sc}.npz")
                 inv = z_npz["inverse_idx"]

@@ -1,0 +1,111 @@
+"""Unified training loss functions for WS-SS-FS3D (Pure-3D & Multimodal 3D-OCSB)."""
+
+import math
+import torch
+import torch.nn.functional as F
+
+
+def weighted_pointwise_ce(logits: torch.Tensor, target: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """Confidence-weighted pointwise cross-entropy over valid labeled points."""
+    valid = (target >= 0) & (weight > 0)
+    if not valid.any():
+        return logits.sum() * 0.0
+    ce = F.cross_entropy(logits[valid], target[valid], reduction="none")
+    wt = weight[valid]
+    return (ce * wt).sum() / wt.sum().clamp_min(1e-6)
+
+
+def weighted_balanced_ce(logits: torch.Tensor, target: torch.Tensor, weight: torch.Tensor, num_novel: int) -> torch.Tensor:
+    """Class-balanced CE used on clean Support S and Oracle (0.5 * BG + 1.0 * mean(present FG))."""
+    valid = (target >= 0) & (weight > 0)
+    if not valid.any():
+        return logits.sum() * 0.0
+    lg, tg, wt = logits[valid], target[valid], weight[valid]
+    ce = F.cross_entropy(lg, tg, reduction="none")
+    losses = []
+    m_bg = tg == 0
+    if m_bg.any():
+        losses.append((ce[m_bg] * wt[m_bg]).sum() / wt[m_bg].sum().clamp_min(1e-6))
+    nv_losses = []
+    for c in range(1, num_novel + 1):
+        mc = tg == c
+        if mc.any():
+            nv_losses.append((ce[mc] * wt[mc]).sum() / wt[mc].sum().clamp_min(1e-6))
+    if nv_losses:
+        losses.append(2.0 * torch.stack(nv_losses).mean())
+    return sum(losses) / max(len(losses), 1)
+
+
+def fg_bg_decoupled_weighted_ce(logits: torch.Tensor, target: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """Separately normalized FG and BG pointwise weighted CE (default for pure-3D unlabeled scenes)."""
+    m_fg = (target > 0) & (weight > 0)
+    m_bg = (target == 0) & (weight > 0)
+    terms = []
+    if m_fg.any():
+        ce_fg = F.cross_entropy(logits[m_fg], target[m_fg], reduction="none")
+        w_fg = weight[m_fg]
+        terms.append((ce_fg * w_fg).sum() / w_fg.sum().clamp_min(1e-6))
+    if m_bg.any():
+        ce_bg = F.cross_entropy(logits[m_bg], target[m_bg], reduction="none")
+        w_bg = weight[m_bg]
+        terms.append((ce_bg * w_bg).sum() / w_bg.sum().clamp_min(1e-6))
+    if not terms:
+        return logits.sum() * 0.0
+    return sum(terms) / float(len(terms))
+
+
+def fg_class_balanced_weighted_ce(logits: torch.Tensor, target: torch.Tensor, weight: torch.Tensor, num_novel: int) -> torch.Tensor:
+    """Class-balanced weighted CE over present classes without 2x inflation when BG (class 0) is absent."""
+    valid = (target >= 0) & (weight > 0)
+    if not valid.any():
+        return logits.sum() * 0.0
+    lg, tg, wt = logits[valid], target[valid], weight[valid]
+    ce = F.cross_entropy(lg, tg, reduction="none")
+    nv_losses = []
+    for c in range(1, num_novel + 1):
+        mc = tg == c
+        if mc.any():
+            nv_losses.append((ce[mc] * wt[mc]).sum() / wt[mc].sum().clamp_min(1e-6))
+    m_bg = tg == 0
+    if m_bg.any() and nv_losses:
+        bg_l = (ce[m_bg] * wt[m_bg]).sum() / wt[m_bg].sum().clamp_min(1e-6)
+        return 0.5 * bg_l + torch.stack(nv_losses).mean()
+    if nv_losses:
+        return torch.stack(nv_losses).mean()
+    if m_bg.any():
+        return (ce[m_bg] * wt[m_bg]).sum() / wt[m_bg].sum().clamp_min(1e-6)
+    return logits.sum() * 0.0
+
+
+def early_learning_reg_loss(student_logits: torch.Tensor, teacher_probs: torch.Tensor) -> torch.Tensor:
+    """Early-Learning Regularization (ELR, NeurIPS'20): minimizes log(1 - <p_s, t_ema>) to prevent noise memorization."""
+    p_s = F.softmax(student_logits, dim=-1).clamp(1e-4, 1.0 - 1e-4)
+    dot = (p_s * teacher_probs).sum(dim=-1)
+    return torch.log((1.0 - dot).clamp_min(0.10)).mean() + math.log(10.0)
+
+
+def head_orthogonality_loss(head_weight: torch.Tensor) -> torch.Tensor:
+    """Encourages novel class prototypes in the classifier head (rows 1..N) to remain mutually orthogonal."""
+    num_novel = head_weight.shape[0] - 1
+    if num_novel <= 1:
+        return head_weight.sum() * 0.0
+    w_nv = F.normalize(head_weight[1:], dim=-1)
+    eye_n = torch.eye(num_novel, device=w_nv.device, dtype=w_nv.dtype)
+    return ((w_nv @ w_nv.T - eye_n).pow(2).sum()) / float(num_novel)
+
+
+def base_bg_supervision_loss(
+    logits_novel: torch.Tensor,
+    logits_base_aux: torch.Tensor,
+    base_targets: torch.Tensor,
+    weight: float,
+    focal: bool = True,
+) -> torch.Tensor:
+    """Clean 40% D_base background supervision (base classes -> class 0 in novel head + auxiliary base head)."""
+    loss_baux = F.cross_entropy(logits_base_aux, base_targets)
+    if focal:
+        p_bg = F.softmax(logits_novel, dim=-1)[:, 0].clamp_min(1e-6)
+        loss_bg0 = (((1.0 - p_bg) ** 2) * (-torch.log(p_bg))).mean()
+        return weight * loss_bg0 + 0.25 * loss_baux
+    loss_bg0 = F.cross_entropy(logits_novel, torch.zeros_like(base_targets))
+    return weight * (loss_bg0 + 0.5 * loss_baux)

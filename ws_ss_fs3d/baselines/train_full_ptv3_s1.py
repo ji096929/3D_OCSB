@@ -31,260 +31,28 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-_BASE = os.environ.get("WS_BASE_DIR", "/data01/jh")
-sys.path.insert(0, os.path.join(_BASE, "code/3D_OCSB_v2"))
-sys.path.insert(0, os.path.join(_BASE, "code/GFS-VL"))
-sys.path.insert(0, os.path.join(_BASE, "code/GFS-VL/pointcept/models/PLA"))
+from ws_ss_fs3d.core.paths import setup_sys_path
 
-from pointcept.datasets.transform import GridSample, CenterShift, NormalizeColor
+setup_sys_path()
 from pointcept.models.losses.lovasz import LovaszLoss
 from ws_ss_fs3d.core.ptv3_extractor import build_ptv3_model
-from ws_ss_fs3d.core.eval import FullResCumulEvaluator, map_raw_to_novel_labels
+from ws_ss_fs3d.core.eval import map_raw_to_novel_labels
 from ws_ss_fs3d.core.aug3d import base_voxelize_and_crop, apply_weak_3d_aug, apply_strong_3d_aug
-from ws_ss_fs3d.bridging.run_bridging_eval import BalancedCosineHead, load_raw_labels
-
-
-class PTv3TrainHooks:
-    """Differentiable hooks capturing dec0 (64d) and/or upsampled dec2 (128d) WITH gradients intact."""
-
-    def __init__(self, backbone, layer: str = "dec0"):
-        self.layer = layer
-        self.buf = {}
-        self.handles = []
-        if layer in ("dec2", "dec0_dec2"):
-            self.handles.append(backbone.dec.dec2.register_forward_hook(self._hook("dec2")))
-            self.handles.append(backbone.dec.dec1.register_forward_hook(self._hook("dec1")))
-        if layer in ("dec0", "dec0_dec2"):
-            self.handles.append(backbone.dec.dec0.register_forward_hook(self._hook("dec0")))
-
-    def _hook(self, name):
-        def fn(module, inp, out):
-            # DO NOT detach out.feat! Keep full autograd graph to enc + dec!
-            self.buf[name + "_feat"] = out.feat
-            if "pooling_inverse" in out.keys():
-                self.buf[name + "_inv"] = out["pooling_inverse"].detach()
-        return fn
-
-    def get_dec0(self):
-        dec0 = self.buf["dec0_feat"]
-        self.buf.clear()
-        return dec0
-
-    def get_dec2(self):
-        dec2 = self.buf["dec2_feat"]
-        dec2_up1 = dec2[self.buf["dec2_inv"]]
-        dec2_up0 = dec2_up1[self.buf["dec1_inv"]]
-        self.buf.clear()
-        return dec2_up0
-
-    def get_dec0_dec2(self):
-        dec0 = self.buf["dec0_feat"]
-        dec2 = self.buf["dec2_feat"]
-        dec2_up1 = dec2[self.buf["dec2_inv"]]
-        dec2_up0 = dec2_up1[self.buf["dec1_inv"]]
-        self.buf.clear()
-        return dec0, dec2_up0
-
-    def close(self):
-        for h in self.handles:
-            h.remove()
-
-
-class FullBackbonePTv3(nn.Module):
-    LAYER_DIMS = {"dec0": 64, "dec2": 128, "dec0_dec2": 192}
-
-    def __init__(self, backbone: nn.Module, num_novel: int, layer: str = "dec0"):
-        super().__init__()
-        assert layer in self.LAYER_DIMS, f"Unsupported layer: {layer}"
-        self.layer = layer
-        self.feat_dim = self.LAYER_DIMS[layer]
-        self.backbone = backbone
-        self.hooks = PTv3TrainHooks(backbone, layer=layer)
-        self.head = BalancedCosineHead(self.feat_dim, num_novel + 1, scale=12.0)
-
-    def extract_feat(self, batch: dict) -> torch.Tensor:
-        _ = self.backbone(batch)
-        if self.layer == "dec0":
-            return F.normalize(self.hooks.get_dec0(), dim=-1)
-        elif self.layer == "dec2":
-            return F.normalize(self.hooks.get_dec2(), dim=-1)
-        else:
-            dec0, dec2 = self.hooks.get_dec0_dec2()
-            f0 = F.normalize(dec0, dim=-1)
-            f2 = F.normalize(dec2, dim=-1)
-            return F.normalize(torch.cat([f0, f2], dim=-1), dim=-1)
-
-    def forward(self, batch: dict) -> torch.Tensor:
-        return self.head(self.extract_feat(batch))
-
-
-def load_raw_scene(split_dir: str, scene_id: str):
-    base = os.path.join(_BASE, "data/scannet200_gfs", split_dir, scene_id)
-    coord = np.load(os.path.join(base, "coord.npy")).astype(np.float32)
-    color = np.load(os.path.join(base, "color.npy")).astype(np.float32)
-    normal = np.load(os.path.join(base, "normal.npy")).astype(np.float32)
-    seg, inst = load_raw_labels("scannet20", split_dir, scene_id)
-    return coord, color, normal, seg, inst
-
-
-def to_batch(aug_dict: dict, device: torch.device) -> dict:
-    c = torch.from_numpy(aug_dict["coord"]).to(device)
-    return dict(
-        coord=c,
-        grid_coord=torch.from_numpy(aug_dict["grid_coord"]).to(device),
-        feat=torch.from_numpy(aug_dict["feat"]).to(device),
-        offset=torch.tensor([c.shape[0]], dtype=torch.long, device=device),
-    )
-
-
-def weighted_pointwise_ce(logits: torch.Tensor, target: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    """Standard point-wise confidence-weighted CE for unlabeled pseudo-labels (prevents magnifying rare-class FPs)."""
-    valid = (target >= 0) & (weight > 0)
-    if not valid.any():
-        return logits.sum() * 0.0
-    ce_all = F.cross_entropy(logits[valid], target[valid], reduction="none")
-    wt = weight[valid]
-    return (ce_all * wt).sum() / wt.sum().clamp_min(1e-6)
-
-
-def weighted_balanced_ce(logits: torch.Tensor, target: torch.Tensor, weight: torch.Tensor, num_novel: int) -> torch.Tensor:
-    valid = (target >= 0) & (weight > 0)
-    if not valid.any():
-        return logits.sum() * 0.0
-    lg = logits[valid]
-    tg = target[valid]
-    wt = weight[valid]
-    ce_all = F.cross_entropy(lg, tg, reduction="none")
-
-    losses = []
-    m_bg = tg == 0
-    if m_bg.any():
-        losses.append((ce_all[m_bg] * wt[m_bg]).sum() / wt[m_bg].sum().clamp_min(1e-6))
-    nv_losses = []
-    for c in range(1, num_novel + 1):
-        mc = tg == c
-        if mc.any():
-            nv_losses.append((ce_all[mc] * wt[mc]).sum() / wt[mc].sum().clamp_min(1e-6))
-    if nv_losses:
-        losses.append(2.0 * torch.stack(nv_losses).mean())
-    return sum(losses) / max(len(losses), 1)
-
-
-def prepare_support_scenes(split_obj: dict, novel_ids: list):
-    by_scene = {}
-    for it in split_obj["support"]:
-        by_scene.setdefault(it["scene_id"], []).append(it)
-    out = []
-    for sc, items in by_scene.items():
-        coord, color, normal, raw_seg, raw_inst = load_raw_scene("train", sc)
-        full_gt = map_raw_to_novel_labels(raw_seg, novel_ids)
-        sup_lbl = np.full(raw_seg.shape[0], -1, dtype=np.int32)
-        sup_lbl[full_gt == 0] = 0
-        for it in items:
-            cid, iid, n_idx = it["orig_class_id"], it["instance_id"], it["novel_idx"]
-            m = ((raw_seg == cid) & (raw_inst == iid)) if iid >= 0 else (raw_seg == cid)
-            sup_lbl[m] = n_idx
-        out.append(dict(scene_id=sc, coord=coord, color=color, normal=normal, lbl=sup_lbl))
-    return out
-
-
-def preload_val_scenes(val_scenes: list, novel_ids: list):
-    """Pre-voxelizes 312 official val scans once into CPU RAM (~1.2 GB) for ~15s exact full-res eval."""
-    cs1 = CenterShift(apply_z=True)
-    gs = GridSample(grid_size=0.02, hash_type="fnv", mode="train", keys=("coord", "color", "normal"), return_grid_coord=True, return_inverse=True)
-    cs2 = CenterShift(apply_z=False)
-    nc = NormalizeColor()
-    out = []
-    for sc in val_scenes:
-        coord, color, normal, raw_seg, _ = load_raw_scene("val", sc)
-        d = cs1(dict(coord=coord.copy(), color=color.copy(), normal=normal.copy()))
-        d = gs(d)
-        inv = d["inverse"].astype(np.int32)
-        d = nc(cs2(d))
-        feat = np.concatenate([d["color"], d["normal"]], axis=1).astype(np.float32)
-        full_gt = map_raw_to_novel_labels(raw_seg, novel_ids).astype(np.int8)
-        out.append((d["coord"].astype(np.float32), d["grid_coord"].astype(np.int32), feat, inv, full_gt))
-    return out
-
-
-@torch.no_grad()
-def evaluate_full_res(model: FullBackbonePTv3, val_cache: list, novel_names: list, device: torch.device):
-    model.eval()
-    ev = FullResCumulEvaluator(novel_names)
-    for coord, grid_coord, feat, inv, full_gt in val_cache:
-        batch = dict(
-            coord=torch.from_numpy(coord).to(device),
-            grid_coord=torch.from_numpy(grid_coord).to(device),
-            feat=torch.from_numpy(feat).to(device),
-            offset=torch.tensor([coord.shape[0]], dtype=torch.long, device=device),
-        )
-        v_pred = model(batch).argmax(dim=-1).cpu().numpy().astype(np.int32)
-        ev.update(v_pred[inv], full_gt)
-    return ev.summary()
-
-
-def voxelize_crop_with_weights(
-    coord: np.ndarray,
-    color: np.ndarray,
-    normal: np.ndarray,
-    labels: np.ndarray,
-    weights: np.ndarray = None,
-    grid_size: float = 0.02,
-    point_max: int = 65536,
-    rng: np.random.Generator = None,
-    center_on_fg: bool = False,
-):
-    """Exact same canonical voxelization + SphereCrop as aug3d, also tracking per-point weights."""
-    if rng is None:
-        rng = np.random.default_rng()
-    coord = coord.astype(np.float32)
-    coord = coord - coord.mean(axis=0, keepdims=True)
-    vc = np.floor((coord - coord.min(axis=0)) / grid_size).astype(np.int64)
-    dims = vc.max(axis=0) + 2
-    keys = vc[:, 0] * (dims[1] * dims[2]) + vc[:, 1] * dims[2] + vc[:, 2]
-    _, uniq_idx = np.unique(keys, return_index=True)
-
-    c_v = coord[uniq_idx]
-    col_v = color[uniq_idx].astype(np.float32)
-    nor_v = normal[uniq_idx].astype(np.float32)
-    lbl_v = labels[uniq_idx].copy()
-    w_v = weights[uniq_idx].copy() if weights is not None else np.ones(c_v.shape[0], dtype=np.float32)
-
-    if c_v.shape[0] > point_max:
-        if center_on_fg and (lbl_v > 0).any():
-            fg_idx = np.nonzero(lbl_v > 0)[0]
-            anchor = c_v[fg_idx[int(rng.integers(0, fg_idx.size))]]
-        else:
-            anchor = c_v[int(rng.integers(0, c_v.shape[0]))]
-        dist2 = ((c_v - anchor) ** 2).sum(axis=1)
-        keep = np.argpartition(dist2, point_max)[:point_max]
-        c_v, col_v, nor_v, lbl_v, w_v = c_v[keep], col_v[keep], nor_v[keep], lbl_v[keep], w_v[keep]
-    return c_v, col_v, nor_v, lbl_v, w_v
-
-
-@torch.no_grad()
-def init_head_from_support(model: FullBackbonePTv3, sup_scenes: list, num_novel: int, device: torch.device, rng):
-    model.eval()
-    sums = torch.zeros((num_novel + 1, model.feat_dim), device=device)
-    cnts = torch.zeros(num_novel + 1, device=device)
-    for sc in sup_scenes:
-        c_v, col_v, nor_v, lbl_v = base_voxelize_and_crop(
-            sc["coord"], sc["color"], sc["normal"], sc["lbl"],
-            point_max=65536, rng=rng, center_on_fg=True,
-        )
-        aug = apply_weak_3d_aug(c_v, col_v, nor_v, rng=rng)
-        f = model.extract_feat(to_batch(aug, device))
-        y = torch.from_numpy(lbl_v).long().to(device)
-        for c in range(num_novel + 1):
-            m = y == c
-            if m.any():
-                sums[c] += f[m].sum(dim=0)
-                cnts[c] += m.sum()
-    for c in range(num_novel + 1):
-        if cnts[c] > 0:
-            p = sums[c] / cnts[c]
-            model.head.weight[c] = F.normalize(p, dim=-1)
-    model.head.bias[0] = 0.5
+from ws_ss_fs3d.core.losses import weighted_pointwise_ce, weighted_balanced_ce
+from ws_ss_fs3d.data.datasets import (
+    load_raw_scene,
+    to_batch,
+    voxelize_crop_with_weights,
+    prepare_support_scenes,
+    preload_val_scenes,
+)
+from ws_ss_fs3d.engine.models import (
+    BalancedCosineHead,
+    PTv3TrainHooks,
+    FullBackbonePTv3,
+    init_head_from_support,
+    evaluate_full_res,
+)
 
 
 def load_u_scene_with_labels(method: str, sc: str, novel_ids: list, cache_dir: str, pseudo_npz):

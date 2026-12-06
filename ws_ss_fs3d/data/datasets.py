@@ -1,0 +1,157 @@
+"""Unified scene loading, voxel cropping, and support/val preparation for ScanNet-20."""
+
+import os
+import numpy as np
+import torch
+
+from ws_ss_fs3d.core.paths import get_scannet_raw_root, setup_sys_path
+from ws_ss_fs3d.core.eval import map_raw_to_novel_labels
+
+setup_sys_path()
+from pointcept.datasets.transform import GridSample, CenterShift, NormalizeColor
+
+
+def load_scannet_labels(split_dir: str, scene_id: str) -> tuple:
+    p = os.path.join(get_scannet_raw_root(), split_dir, scene_id)
+    seg = np.load(os.path.join(p, "segment20.npy")).reshape(-1)
+    inst = np.load(os.path.join(p, "instance.npy")).reshape(-1)
+    return seg, inst
+
+
+def load_raw_scene(split_dir: str, scene_id: str) -> tuple:
+    p = os.path.join(get_scannet_raw_root(), split_dir, scene_id)
+    coord = np.load(os.path.join(p, "coord.npy")).astype(np.float32)
+    color = np.load(os.path.join(p, "color.npy")).astype(np.float32)
+    normal = np.load(os.path.join(p, "normal.npy")).astype(np.float32)
+    seg, inst = load_scannet_labels(split_dir, scene_id)
+    return coord, color, normal, seg, inst
+
+
+def extract_raw_voxel_feat(npz, layer: str) -> np.ndarray:
+    """Returns unnormalized voxel features for dec0 (64d), dec2 (128d), or dec0_dec2 (192d)."""
+    if layer == "dec0":
+        return npz["voxel_dec0"].astype(np.float16)
+    if layer == "dec2":
+        return npz["voxel_dec2"].astype(np.float16)
+    if layer == "dec0_dec2":
+        return np.concatenate([npz["voxel_dec0"].astype(np.float16), npz["voxel_dec2"].astype(np.float16)], axis=1)
+    raise ValueError(f"Unsupported layer: {layer}")
+
+
+def load_adapt_scene(args_tuple: tuple) -> tuple:
+    """Loads pre-extracted voxel features + superpoint IDs + ground-truth audit labels for a ScanNet train scene."""
+    sc, cache_dir, novel_ids, layer = args_tuple
+    npz = np.load(os.path.join(cache_dir, "train", f"{sc}.npz"))
+    h_vox = extract_raw_voxel_feat(npz, layer)
+    inv = npz["inverse_idx"]
+    sp_ids_full = npz["sp_ids"]
+    n_vox = h_vox.shape[0]
+    n_sp = int(npz["sp_sizes"].shape[0])
+    first_idx = np.zeros(n_vox, dtype=np.int32)
+    first_idx[inv] = np.arange(inv.shape[0], dtype=np.int32)
+    v_sp = sp_ids_full[first_idx].astype(np.int32)
+
+    raw_seg, raw_inst = load_scannet_labels("train", sc)
+    full_gt = map_raw_to_novel_labels(raw_seg, novel_ids)
+    v_raw = raw_seg[first_idx].astype(np.int16)
+    v_inst = raw_inst[first_idx].astype(np.int32)
+    v_gt = full_gt[first_idx].astype(np.int16)
+
+    sp_gt = np.full(n_sp, -1, dtype=np.int16)
+    valid_gt = v_gt >= 0
+    if valid_gt.any():
+        cnts = np.zeros((n_sp, len(novel_ids) + 1), dtype=np.int32)
+        np.add.at(cnts, (v_sp[valid_gt], v_gt[valid_gt]), 1)
+        has = cnts.sum(axis=1) > 0
+        sp_gt[has] = cnts[has].argmax(axis=1).astype(np.int16)
+
+    return sc, dict(
+        scene_id=sc, n_vox=n_vox, n_sp=n_sp, h_vox=h_vox, v_sp=v_sp,
+        v_raw=v_raw, v_inst=v_inst, v_gt=v_gt, sp_gt=sp_gt,
+    )
+
+
+def to_batch(aug_dict: dict, device: torch.device) -> dict:
+    c = torch.from_numpy(aug_dict["coord"]).to(device)
+    return dict(
+        coord=c,
+        grid_coord=torch.from_numpy(aug_dict["grid_coord"]).to(device),
+        feat=torch.from_numpy(aug_dict["feat"]).to(device),
+        offset=torch.tensor([c.shape[0]], dtype=torch.long, device=device),
+    )
+
+
+def voxelize_crop_with_weights(
+    coord: np.ndarray,
+    color: np.ndarray,
+    normal: np.ndarray,
+    labels: np.ndarray,
+    weights: np.ndarray = None,
+    grid_size: float = 0.02,
+    point_max: int = 65536,
+    rng: np.random.Generator = None,
+    center_on_fg: bool = False,
+) -> tuple:
+    """Canonical voxelization + SphereCrop tracking both labels and per-point weights."""
+    if rng is None:
+        rng = np.random.default_rng()
+    coord = coord.astype(np.float32)
+    coord = coord - coord.mean(axis=0, keepdims=True)
+    vc = np.floor((coord - coord.min(axis=0)) / grid_size).astype(np.int64)
+    dims = vc.max(axis=0) + 2
+    keys = vc[:, 0] * (dims[1] * dims[2]) + vc[:, 1] * dims[2] + vc[:, 2]
+    _, uniq_idx = np.unique(keys, return_index=True)
+
+    c_v = coord[uniq_idx]
+    col_v = color[uniq_idx].astype(np.float32)
+    nor_v = normal[uniq_idx].astype(np.float32)
+    lbl_v = labels[uniq_idx].copy()
+    w_v = weights[uniq_idx].copy() if weights is not None else np.ones(c_v.shape[0], dtype=np.float32)
+
+    if c_v.shape[0] > point_max:
+        if center_on_fg and (lbl_v > 0).any():
+            fg_idx = np.nonzero(lbl_v > 0)[0]
+            anchor = c_v[fg_idx[int(rng.integers(0, fg_idx.size))]]
+        else:
+            anchor = c_v[int(rng.integers(0, c_v.shape[0]))]
+        dist2 = ((c_v - anchor) ** 2).sum(axis=1)
+        keep = np.argpartition(dist2, point_max)[:point_max]
+        c_v, col_v, nor_v, lbl_v, w_v = c_v[keep], col_v[keep], nor_v[keep], lbl_v[keep], w_v[keep]
+    return c_v, col_v, nor_v, lbl_v, w_v
+
+
+def prepare_support_scenes(split_obj: dict, novel_ids: list) -> list:
+    by_scene = {}
+    for it in split_obj["support"]:
+        by_scene.setdefault(it["scene_id"], []).append(it)
+    out = []
+    for sc, items in by_scene.items():
+        coord, color, normal, raw_seg, raw_inst = load_raw_scene("train", sc)
+        full_gt = map_raw_to_novel_labels(raw_seg, novel_ids)
+        sup_lbl = np.full(raw_seg.shape[0], -1, dtype=np.int32)
+        sup_lbl[full_gt == 0] = 0
+        for it in items:
+            cid, iid, n_idx = it["orig_class_id"], it["instance_id"], it["novel_idx"]
+            m = ((raw_seg == cid) & (raw_inst == iid)) if iid >= 0 else (raw_seg == cid)
+            sup_lbl[m] = n_idx
+        out.append(dict(scene_id=sc, coord=coord, color=color, normal=normal, lbl=sup_lbl))
+    return out
+
+
+def preload_val_scenes(val_scenes: list, novel_ids: list, grid_size: float = 0.02) -> list:
+    """Pre-voxelizes official validation scenes into CPU RAM for fast exact full-resolution evaluation."""
+    cs1 = CenterShift(apply_z=True)
+    gs = GridSample(
+        grid_size=grid_size, hash_type="fnv", mode="train",
+        keys=("coord", "color", "normal"), return_grid_coord=True, return_inverse=True,
+    )
+    cs2 = CenterShift(apply_z=False)
+    nc = NormalizeColor()
+    out = []
+    for sc in val_scenes:
+        coord, color, normal, raw_seg, _ = load_raw_scene("val", sc)
+        d = nc(cs2(gs(cs1(dict(coord=coord.copy(), color=color.copy(), normal=normal.copy())))))
+        feat = np.concatenate([d["color"], d["normal"]], axis=1).astype(np.float32)
+        full_gt = map_raw_to_novel_labels(raw_seg, novel_ids).astype(np.int8)
+        out.append((d["coord"].astype(np.float32), d["grid_coord"].astype(np.int32), feat, d["inverse"].astype(np.int32), full_gt))
+    return out

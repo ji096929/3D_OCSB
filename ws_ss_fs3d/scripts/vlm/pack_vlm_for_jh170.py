@@ -4,14 +4,13 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, "/data01/jh/code/3D_OCSB_v2")
-sys.path.insert(0, "/tmp")
-from probe_vlm_ocsb import (
+from ws_ss_fs3d.scripts.vlm.extract_vlm_scannet import (
     CACHE_PT, FULL_SP_DIR, PREP_DIR, SPLITS_DIR, DATA_DIR,
     build_regionplc_scannet20, vlm_forward_pts, eval_pred, dev,
 )
-from probe_vlm_v4_diag import run_gfsvl_faithful
-from ws_ss_fs3d.ocsb_v1.ocsb_core import project_voxels, build_support_negative_controls_eq8
-from ws_ss_fs3d.ocsb_v2.ablate_zero_train import load_adapt_scene
+from ws_ss_fs3d.scripts.vlm.gfsvl_faithful_ref import run_gfsvl_faithful
+from ws_ss_fs3d.methods.prototypes import project_voxels, build_support_negative_controls_eq8
+from ws_ss_fs3d.data.datasets import load_adapt_scene
 from ws_ss_fs3d.core.eval import map_raw_to_novel_labels
 
 OUT_PACK = "/data01/jh/exp/vlm_probe/scannet20_vlm_s0_pack.pt"
