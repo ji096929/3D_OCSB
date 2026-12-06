@@ -69,6 +69,9 @@ def build_regionplc_s3dis(gfs_root: Path):
         sys.modules["pcseg.external_libs.softgroup_ops"] = sg_root_pkg
         sys.modules["pcseg.external_libs.softgroup_ops.ops"] = sg_ops_pkg
         sys.modules["pcseg.external_libs.softgroup_ops.ops.functions"] = sg_fn
+    if "pcseg.ops.pool_by_idx.pool_by_idx" not in sys.modules:
+        pb_mod = types.ModuleType("pcseg.ops.pool_by_idx.pool_by_idx")
+        sys.modules["pcseg.ops.pool_by_idx.pool_by_idx"] = pb_mod
 
     from pcseg.config import cfg, cfg_from_yaml_file, cfg_from_list
     from pcseg.models import build_vision_network, build_text_network
