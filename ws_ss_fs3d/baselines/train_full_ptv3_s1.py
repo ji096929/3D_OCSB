@@ -23,6 +23,7 @@ non-zero encoder & decoder gradients on step 1. Runs in fp32 (safe on both A6000
 
 import os
 import sys
+import glob
 import json
 import time
 import argparse
@@ -31,14 +32,19 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from ws_ss_fs3d.core.paths import setup_sys_path
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from ws_ss_fs3d.core.paths import setup_sys_path, get_scannet_raw_root
+from ws_ss_fs3d.core.exp_meta import MetricsLogger
 
 setup_sys_path()
 from pointcept.models.losses.lovasz import LovaszLoss
 from ws_ss_fs3d.core.ptv3_extractor import build_ptv3_model
-from ws_ss_fs3d.core.eval import map_raw_to_novel_labels
+from ws_ss_fs3d.core.eval import map_raw_to_novel_labels, resolve_class_names
 from ws_ss_fs3d.core.aug3d import base_voxelize_and_crop, apply_weak_3d_aug, apply_strong_3d_aug
-from ws_ss_fs3d.core.losses import weighted_pointwise_ce, weighted_balanced_ce
+from ws_ss_fs3d.core.losses import weighted_pointwise_ce, weighted_balanced_ce, joint_base_supervision_loss
 from ws_ss_fs3d.data.datasets import (
     load_raw_scene,
     to_batch,
@@ -52,6 +58,7 @@ from ws_ss_fs3d.engine.models import (
     FullBackbonePTv3,
     init_head_from_support,
     evaluate_full_res,
+    evaluate_generalized_full_res,
 )
 
 
@@ -98,6 +105,10 @@ def main():
     ap.add_argument("--burnin-steps", type=int, default=200)
     ap.add_argument("--rampup-steps", type=int, default=200)
     ap.add_argument("--ema-decay", type=float, default=0.99)
+    ap.add_argument("--joint-head", action="store_true", help="Use unified (B + N)-class cosine head and evaluate generalized metrics (mIoU-B/N/A/HM).")
+    ap.add_argument("--base-replay", type=float, default=0.0, help="Clean 40% D_base supervision weight for generalized base retention.")
+    ap.add_argument("--focal-base-replay", action="store_true")
+    ap.add_argument("--prep-cache", default="", help="Optional prep cache providing P_base10 when --joint-head is used with dec0_dec2.")
     ap.add_argument("--eval-every", type=int, default=0)
     ap.add_argument("--out-json", required=True)
     ap.add_argument("--save-ckpt", default="")
@@ -105,6 +116,8 @@ def main():
 
     t0 = time.time()
     cfg = json.load(open(args.split_json, "r", encoding="utf-8"))
+    base_ids = cfg["base_ids"]
+    base_names = resolve_class_names(base_ids, "scannet20")
     novel_ids = cfg["novel_ids"]
     novel_names = cfg["novel_names"]
     val_scenes = cfg["query_val_scenes"]
@@ -112,6 +125,18 @@ def main():
     sp_obj = cfg["splits"][args.split_id]
     u_scenes = sp_obj["unlabeled_all_scans"]
     device = torch.device("cuda:0")
+
+    all_base_scans = []
+    base_id_lut = {int(b): idx for idx, b in enumerate(base_ids)}
+    if args.base_replay > 0.0:
+        d_base_rooms = set(cfg["d_base_rooms"])
+        scannet_train_dir = os.path.join(get_scannet_raw_root(), "train")
+        all_base_scans = sorted([
+            os.path.basename(p) for p in glob.glob(os.path.join(scannet_train_dir, "scene*"))
+            if os.path.isdir(p) and os.path.basename(p).split("_")[0] in d_base_rooms
+        ])
+        adapt_set = set(u_scenes) | set(it["scene_id"] for it in sp_obj["support"])
+        assert len(set(all_base_scans) & adapt_set) == 0, "PROTOCOL VIOLATION: D_base overlaps D_adapt!"
 
     seed = 1000 + args.split_id
     torch.manual_seed(seed)
@@ -125,23 +150,31 @@ def main():
         pseudo_npz = np.load(args.pseudo_npz)
 
     sup_scenes = prepare_support_scenes(sp_obj, novel_ids)
-    val_cache = preload_val_scenes(val_scenes, novel_ids)
+    val_cache = preload_val_scenes(val_scenes, novel_ids, base_ids=base_ids if args.joint_head else None)
+    metrics_logger = MetricsLogger(args.out_json)
     print(
-        f"[START] method={args.method} layer={args.layer} u_loss={args.u_loss_mode} split={args.split_id} "
-        f"S_scenes={len(sup_scenes)} U_scans={len(u_scenes)} steps={args.steps}x{args.grad_accum} preload={time.time()-t0:.1f}s",
+        f"[START] method={args.method} layer={args.layer} joint={args.joint_head} base_rep={args.base_replay} u_loss={args.u_loss_mode} split={args.split_id} "
+        f"S_scenes={len(sup_scenes)} U_scans={len(u_scenes)} D_base={len(all_base_scans)} steps={args.steps}x{args.grad_accum} preload={time.time()-t0:.1f}s",
         flush=True,
     )
 
     seg_model = build_ptv3_model(args.ckpt, num_classes=10, device=device)
-    model = FullBackbonePTv3(seg_model.backbone, num_novel, layer=args.layer).to(device)
-    init_head_from_support(model, sup_scenes, num_novel, device, rng)
+    num_base_head = len(base_ids) if args.joint_head else 0
+    p_base_init = None
+    if args.joint_head:
+        if args.layer == "dec0" and hasattr(seg_model, "seg_head") and seg_model.seg_head.weight.shape == (num_base_head, 64):
+            p_base_init = F.normalize(seg_model.seg_head.weight.detach().float(), dim=-1)
+        elif args.prep_cache and os.path.isfile(args.prep_cache):
+            p_base_init = torch.load(args.prep_cache, map_location="cpu", weights_only=False)["P_base10"].to(device)
+    model = FullBackbonePTv3(seg_model.backbone, num_novel, layer=args.layer, num_base=num_base_head).to(device)
+    init_head_from_support(model, sup_scenes, num_novel, device, rng, p_base=p_base_init)
 
     # Independent EMA Teacher for online SSL (clean separate hooks, zero aliasing)
     teacher = None
     is_online_ssl = args.method in ("fixmatch_3d", "freematch_3d")
     if is_online_ssl:
         t_seg = build_ptv3_model(args.ckpt, num_classes=10, device=device)
-        teacher = FullBackbonePTv3(t_seg.backbone, num_novel, layer=args.layer).to(device)
+        teacher = FullBackbonePTv3(t_seg.backbone, num_novel, layer=args.layer, num_base=num_base_head).to(device)
         teacher.load_state_dict(model.state_dict())
         for p in teacher.parameters():
             p.requires_grad = False
@@ -183,6 +216,14 @@ def main():
     u_ptr = 0
     grad_checked = False
     base_u_scale = 1.0 if args.method == "oracle" else args.u_weight
+    if args.joint_head:
+        res0, gen0 = evaluate_generalized_full_res(model, val_cache, base_names, novel_names, device)
+        eval_history.append(dict(step=0, **res0, gen=gen0))
+        print(
+            f"  [INIT-EVAL step 0] mIoU-B={gen0['mIoU_B']:.2f}% mIoU-N={gen0['mIoU_N']:.2f}% "
+            f"mIoU-A={gen0['mIoU_A']:.2f}% HM={gen0['HM']:.2f}% | marg_N={res0['mIoU']:.2f}%",
+            flush=True,
+        )
 
     for step in range(1, args.steps + 1):
         model.train()
@@ -295,6 +336,23 @@ def main():
                     tot_loss_val += float(eff_u_scale * loss_u.item()) / float(args.grad_accum)
                     del lg_u, loss_u
 
+        if args.joint_head and args.base_replay > 0.0 and all_base_scans:
+            sc_b = all_base_scans[int(rng.integers(0, len(all_base_scans)))]
+            cb, colb, nrmb, raw_b, _ = load_raw_scene("train", sc_b)
+            yb = np.full(raw_b.shape[0], -1, dtype=np.int32)
+            for orig_id, b_idx in base_id_lut.items():
+                yb[raw_b == orig_id] = b_idx
+            cb_v, colb_v, norb_v, yb_v = base_voxelize_and_crop(cb, colb, nrmb, yb, point_max=65536, rng=rng, center_on_fg=False)
+            aug_b = apply_strong_3d_aug(cb_v, colb_v, norb_v, rng=rng)
+            yb_t = torch.from_numpy(yb_v[aug_b["keep_idx"]]).long().to(device)
+            mb = yb_t >= 0
+            if mb.any():
+                lg_b, _ = model.forward_joint(to_batch(aug_b, device))
+                loss_rep = joint_base_supervision_loss(lg_b[mb], yb_t[mb], num_base_head, args.base_replay, focal=args.focal_base_replay)
+                loss_rep.backward()
+                tot_loss_val += float(loss_rep.item())
+                del lg_b, loss_rep
+
         if not grad_checked:
             enc_gn = sum(float(p.grad.abs().sum().item()) for p in enc_params if p.grad is not None)
             dec_gn = sum(float(p.grad.abs().sum().item()) for p in dec_params if p.grad is not None)
@@ -318,19 +376,45 @@ def main():
                     for tb, sb in zip(teacher.buffers(), model.buffers()):
                         tb.copy_(sb)
 
-        if step % 100 == 0:
+        if step % 50 == 0 or step == args.steps:
             extra = ""
             if diag_fg_pass:
                 extra = f" | bg_p={100*np.mean(diag_bg_pass[-100:]):.1f}% fg_p={100*np.mean(diag_fg_pass[-100:]):.1f}% act_nv={np.mean(diag_act_nv[-100:]):.1f}"
             print(f"  [step {step:4d}/{args.steps}] loss={tot_loss_val:.3f} lr_enc={opt.param_groups[0]['lr']:.2e}{extra} ({time.time()-t0:.0f}s)", flush=True)
+            metrics_logger.log(dict(step=step, elapsed_sec=round(time.time() - t0, 1), lr=opt.param_groups[0]["lr"], loss=round(tot_loss_val, 4)))
 
         if args.eval_every > 0 and step % args.eval_every == 0 and step < args.steps:
-            res_mid = evaluate_full_res(model, val_cache, novel_names, device)
-            eval_history.append(dict(step=step, **res_mid))
-            print(f"  [MID-EVAL step {step}] mIoU={res_mid['mIoU']:.2f}% Prec={res_mid['prec']:.2f}% Rec={res_mid['rec']:.2f}% FP/TP={res_mid['fp_div_tp']:.2f}", flush=True)
+            if args.joint_head:
+                res_mid, gen_mid = evaluate_generalized_full_res(model, val_cache, base_names, novel_names, device)
+                eval_history.append(dict(step=step, **res_mid, gen=gen_mid))
+                metrics_logger.log(dict(
+                    step=step, val_miou=round(res_mid["mIoU"], 2), val_miou_b=round(gen_mid["mIoU_B"], 2),
+                    val_miou_n=round(gen_mid["mIoU_N"], 2), val_miou_a=round(gen_mid["mIoU_A"], 2), val_hm=round(gen_mid["HM"], 2),
+                ))
+                print(
+                    f"  [MID-EVAL step {step}] mIoU-B={gen_mid['mIoU_B']:.2f}% mIoU-N={gen_mid['mIoU_N']:.2f}% mIoU-A={gen_mid['mIoU_A']:.2f}% HM={gen_mid['HM']:.2f}% "
+                    f"| marg={res_mid['mIoU']:.2f}% (P={res_mid['prec']:.1f}% R={res_mid['rec']:.1f}%)",
+                    flush=True,
+                )
+            else:
+                res_mid = evaluate_full_res(model, val_cache, novel_names, device)
+                eval_history.append(dict(step=step, **res_mid))
+                print(f"  [MID-EVAL step {step}] mIoU={res_mid['mIoU']:.2f}% Prec={res_mid['prec']:.2f}% Rec={res_mid['rec']:.2f}% FP/TP={res_mid['fp_div_tp']:.2f}", flush=True)
 
-    res_final = evaluate_full_res(teacher if teacher is not None else model, val_cache, novel_names, device)
-    res_student = evaluate_full_res(model, val_cache, novel_names, device) if teacher is not None else None
+    gen_final = gen_student = None
+    if args.joint_head:
+        res_final, gen_final = evaluate_generalized_full_res(teacher if teacher is not None else model, val_cache, base_names, novel_names, device)
+        if teacher is not None:
+            res_student, gen_student = evaluate_generalized_full_res(model, val_cache, base_names, novel_names, device)
+        else:
+            res_student = None
+        metrics_logger.log(dict(
+            step=args.steps, val_miou=round(res_final["mIoU"], 2), val_miou_b=round(gen_final["mIoU_B"], 2),
+            val_miou_n=round(gen_final["mIoU_N"], 2), val_miou_a=round(gen_final["mIoU_A"], 2), val_hm=round(gen_final["HM"], 2),
+        ))
+    else:
+        res_final = evaluate_full_res(teacher if teacher is not None else model, val_cache, novel_names, device)
+        res_student = evaluate_full_res(model, val_cache, novel_names, device) if teacher is not None else None
     diag = {}
     if diag_fg_pass:
         diag = dict(
@@ -339,15 +423,26 @@ def main():
             act_nv=round(float(np.mean(diag_act_nv)), 2),
         )
     st_msg = f" (student={res_student['mIoU']:.2f}%)" if res_student is not None else ""
-    print(
-        f"[FINAL] method={args.method} split={args.split_id} | mIoU={res_final['mIoU']:.2f}%{st_msg} "
-        f"Prec={res_final['prec']:.2f}% Rec={res_final['rec']:.2f}% FP/TP={res_final['fp_div_tp']:.2f} "
-        f"({time.time()-t0:.1f}s)",
-        flush=True,
-    )
+    if gen_final is not None:
+        print(
+            f"[FINAL] method={args.method} split={args.split_id} | GEN B={gen_final['mIoU_B']:.2f}% N={gen_final['mIoU_N']:.2f}% A={gen_final['mIoU_A']:.2f}% HM={gen_final['HM']:.2f}% "
+            f"| mIoU={res_final['mIoU']:.2f}%{st_msg} Prec={res_final['prec']:.2f}% Rec={res_final['rec']:.2f}% ({time.time()-t0:.1f}s)",
+            flush=True,
+        )
+    else:
+        print(
+            f"[FINAL] method={args.method} split={args.split_id} | mIoU={res_final['mIoU']:.2f}%{st_msg} "
+            f"Prec={res_final['prec']:.2f}% Rec={res_final['rec']:.2f}% FP/TP={res_final['fp_div_tp']:.2f} "
+            f"({time.time()-t0:.1f}s)",
+            flush=True,
+        )
     os.makedirs(os.path.dirname(args.out_json), exist_ok=True)
+    payload = dict(args=vars(args), result=res_final, student_result=res_student, eval_history=eval_history, diag=diag)
+    if gen_final is not None:
+        payload["gen_result"] = gen_final
+        payload["student_gen_result"] = gen_student
     with open(args.out_json, "w", encoding="utf-8") as f:
-        json.dump(dict(args=vars(args), result=res_final, student_result=res_student, eval_history=eval_history, diag=diag), f, indent=2)
+        json.dump(payload, f, indent=2)
     if args.save_ckpt:
         os.makedirs(os.path.dirname(args.save_ckpt), exist_ok=True)
         save_m = teacher if teacher is not None else model

@@ -22,8 +22,9 @@ import torch
 from scipy.sparse import csr_matrix, diags
 from scipy.sparse.csgraph import connected_components
 
-_BASE = os.environ.get("WS_BASE_DIR", "/data01/jh")
-sys.path.insert(0, os.path.join(_BASE, "code/3D_OCSB_v2"))
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 from ws_ss_fs3d.core.eval import map_raw_to_novel_labels
 from ws_ss_fs3d.baselines.baseline_utils import (
     load_raw_labels,

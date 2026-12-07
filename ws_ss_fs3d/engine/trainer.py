@@ -276,11 +276,12 @@ def refresh_pseudo_bank_from_teacher(
         )
         del zvl_u
     else:
-        out = run_ocsb_bridging(z_u, val_u, p_fg, sub_banks, P10, neg_ctrl)
+        out = run_ocsb_bridging(z_u, val_u, p_fg, sub_banks, P10, neg_ctrl, no_bridge=args.no_bridge)
         p_sp, w_sp, role_sp = export_sp_pseudo_labels(
             out, val_u, num_novel, sp_vox,
             beta_omit=args.beta_omit, bg_ratio=args.bg_ratio_refresh,
             abs_prob_weight=args.abs_prob_weight, fg_damp=(not args.no_fg_damp),
+            no_bridge=args.no_bridge,
         )
 
     aud = audit_pseudo_bank(out, p_sp, sp_gt_all, u_list, offsets, num_novel)
@@ -315,6 +316,7 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--beta-omit", type=float, default=0.5)
     ap.add_argument("--abs-prob-weight", action="store_true")
     ap.add_argument("--no-fg-damp", action="store_true")
+    ap.add_argument("--no-bridge", action="store_true", help="Leave-one-out ablation: disable OASB+CSR bridging and use direct initial (B+N) prototype predictions.")
     ap.add_argument("--bg-ratio-init", type=float, default=0.0)
     ap.add_argument("--bg-ratio-refresh", type=float, default=0.0)
     ap.add_argument("--base-replay", type=float, default=0.5)
@@ -553,11 +555,12 @@ def main():
         )
         del zvl_u0
     else:
-        out0 = run_ocsb_bridging(z_u0, val_u0, p_fg0, sub_banks0, P10_0, neg_0)
+        out0 = run_ocsb_bridging(z_u0, val_u0, p_fg0, sub_banks0, P10_0, neg_0, no_bridge=args.no_bridge)
         p_sp0, w_sp0, role_sp0 = export_sp_pseudo_labels(
             out0, val_u0, num_novel, sp_vox0,
             beta_omit=args.beta_omit, bg_ratio=args.bg_ratio_init,
             abs_prob_weight=args.abs_prob_weight, fg_damp=(not args.no_fg_damp),
+            no_bridge=args.no_bridge,
         )
 
     if args.oracle_mode != "none":
@@ -591,7 +594,7 @@ def main():
     del ck_prep, z_u0, val_u0, out0, neg_0
     torch.cuda.empty_cache()
 
-    run_mode_tag = args.oracle_mode if args.oracle_mode != "none" else args.vlm_mode
+    run_mode_tag = args.oracle_mode if args.oracle_mode != "none" else ("nobridge" if (args.vlm_mode == "none" and args.no_bridge) else args.vlm_mode)
     refresh_audits = [dict(step=0, **aud0)]
     metrics_logger = MetricsLogger(args.out_json)
     print(

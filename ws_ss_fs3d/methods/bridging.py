@@ -46,6 +46,7 @@ def run_ocsb_bridging(
     top_k_bridge: int = 16,
     max_bridges: int = 2048,
     chunk_size: int = 4096,
+    no_bridge: bool = False,
 ) -> dict:
     """Pure-3D 3D-OCSB: 10-base background prototypes + quantile bridge selection + Top-K counterfactual CSR."""
     R, N = z_sp.shape[0], p_glob.shape[0]
@@ -56,6 +57,18 @@ def run_ocsb_bridging(
     s0 = torch.cat([s0_bg.unsqueeze(1), s_fg], dim=1)
     q_R = F.softmax(s0, dim=1)
     c0_hat = q_R.argmax(dim=1)
+
+    if no_bridge:
+        return dict(
+            c0_hat=c0_hat, c_bar_hat=c0_hat, q_R=q_R, P_bar=q_R,
+            tau_b=torch.full((N,), 0.5, dtype=z_sp.dtype, device=device),
+            bridges={c: torch.zeros((0,), dtype=torch.long, device=device) for c in range(1, N + 1)},
+            eta={c: torch.zeros((0,), dtype=z_sp.dtype, device=device) for c in range(1, N + 1)},
+            w_C=torch.zeros((R, N + 1), dtype=z_sp.dtype, device=device),
+            w_B={c: torch.zeros((0,), dtype=z_sp.dtype, device=device) for c in range(1, N + 1)},
+            alpha0_stats={c: 0.0 for c in range(1, N + 1)},
+            no_bridge=True,
+        )
 
     tau_b = torch.zeros((N,), dtype=z_sp.dtype, device=device)
     for c in range(1, N + 1):
@@ -216,6 +229,7 @@ def export_sp_pseudo_labels(
     bg_ratio: float = 0.0,
     abs_prob_weight: bool = True,
     fg_damp: bool = True,
+    no_bridge: bool = False,
 ) -> tuple:
     """Exports superpoint pseudo-labels, confidence weights, and roles (0=BG, 1=bridge/med, 2=omitted C)."""
     c0_np = res["c0_hat"].detach().cpu().numpy()
@@ -229,45 +243,52 @@ def export_sp_pseudo_labels(
     w_sp = np.zeros(R, dtype=np.float32)
     role_sp = np.full(R, -1, dtype=np.int8)
 
-    w_C_nv = w_C_np[:, 1:]
-    c_rec_val = w_C_nv.max(axis=1)
-    c_rec_cls = w_C_nv.argmax(axis=1) + 1
-    m_rec = val_np & (c_rec_val > 0)
+    if no_bridge or res.get("no_bridge", False):
+        keep_fg = val_np & (c0_np > 0)
+        if keep_fg.any():
+            p_sp[keep_fg] = c0_np[keep_fg].astype(np.int8)
+            w_sp[keep_fg] = P_bar[keep_fg, c0_np[keep_fg]].astype(np.float32)
+            role_sp[keep_fg] = 1
+    else:
+        w_C_nv = w_C_np[:, 1:]
+        c_rec_val = w_C_nv.max(axis=1)
+        c_rec_cls = w_C_nv.argmax(axis=1) + 1
+        m_rec = val_np & (c_rec_val > 0)
 
-    for c in range(1, num_novel + 1):
-        mc_med = m_rec & (c_rec_cls == c) & (c0_np == c)
-        if mc_med.any():
-            p_sp[mc_med] = np.int8(c)
-            if abs_prob_weight:
-                w_sp[mc_med] = P_bar[mc_med, c].astype(np.float32)
-            else:
-                wc = c_rec_val[mc_med]
-                w_sp[mc_med] = np.clip(wc / max(float(np.percentile(wc, 75)), 1e-8), 0.5, 1.0).astype(np.float32)
-            role_sp[mc_med] = 1
-        mc_omit = m_rec & (c_rec_cls == c) & (c0_np != c)
-        if mc_omit.any():
-            p_sp[mc_omit] = np.int8(c)
-            if abs_prob_weight:
-                w_sp[mc_omit] = np.minimum(c_rec_val[mc_omit] * (1.0 + beta_omit), 1.0).astype(np.float32)
-            else:
-                w_sp[mc_omit] = np.clip(c_rec_val[mc_omit] * (1.0 + beta_omit), 0.05, 0.75).astype(np.float32)
-            role_sp[mc_omit] = 2
+        for c in range(1, num_novel + 1):
+            mc_med = m_rec & (c_rec_cls == c) & (c0_np == c)
+            if mc_med.any():
+                p_sp[mc_med] = np.int8(c)
+                if abs_prob_weight:
+                    w_sp[mc_med] = P_bar[mc_med, c].astype(np.float32)
+                else:
+                    wc = c_rec_val[mc_med]
+                    w_sp[mc_med] = np.clip(wc / max(float(np.percentile(wc, 75)), 1e-8), 0.5, 1.0).astype(np.float32)
+                role_sp[mc_med] = 1
+            mc_omit = m_rec & (c_rec_cls == c) & (c0_np != c)
+            if mc_omit.any():
+                p_sp[mc_omit] = np.int8(c)
+                if abs_prob_weight:
+                    w_sp[mc_omit] = np.minimum(c_rec_val[mc_omit] * (1.0 + beta_omit), 1.0).astype(np.float32)
+                else:
+                    w_sp[mc_omit] = np.clip(c_rec_val[mc_omit] * (1.0 + beta_omit), 0.05, 0.75).astype(np.float32)
+                role_sp[mc_omit] = 2
 
-    for c in range(1, num_novel + 1):
-        b_idx = res["bridges"][c].detach().cpu().numpy()
-        if b_idx.size == 0:
-            continue
-        wb = res["w_B"][c].detach().cpu().numpy()
-        keep = wb > 0
-        if not keep.any():
-            continue
-        p_sp[b_idx[keep]] = np.int8(c)
-        if abs_prob_weight:
-            w_sp[b_idx[keep]] = P_bar[b_idx[keep], c].astype(np.float32)
-        else:
-            wb_pos = wb[keep]
-            w_sp[b_idx[keep]] = np.clip(wb_pos / max(float(np.percentile(wb_pos, 75)), 1e-8), 0.5, 1.0).astype(np.float32)
-        role_sp[b_idx[keep]] = 1
+        for c in range(1, num_novel + 1):
+            b_idx = res["bridges"][c].detach().cpu().numpy()
+            if b_idx.size == 0:
+                continue
+            wb = res["w_B"][c].detach().cpu().numpy()
+            keep = wb > 0
+            if not keep.any():
+                continue
+            p_sp[b_idx[keep]] = np.int8(c)
+            if abs_prob_weight:
+                w_sp[b_idx[keep]] = P_bar[b_idx[keep], c].astype(np.float32)
+            else:
+                wb_pos = wb[keep]
+                w_sp[b_idx[keep]] = np.clip(wb_pos / max(float(np.percentile(wb_pos, 75)), 1e-8), 0.5, 1.0).astype(np.float32)
+            role_sp[b_idx[keep]] = 1
 
     cls_vols = [int(sp_vox_sizes[p_sp == c].sum()) for c in range(1, num_novel + 1)]
     pos_vols = [v for v in cls_vols if v > 0]
