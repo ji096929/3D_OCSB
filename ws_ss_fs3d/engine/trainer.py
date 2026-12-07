@@ -7,6 +7,7 @@ clean 40% D_base background supervision, ELR, and novel classifier head orthogon
 
 import os
 import sys
+import copy
 import glob
 import json
 import time
@@ -394,7 +395,9 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--temporal-refresh", action="store_true", help="Stabilize Step-350 OCSB v2 refresh via 0.5*P_bar_0 + 0.5*P_bar_350 (novel-only export).")
     ap.add_argument("--dbase-mix-sup", action="store_true", help="Paste clean height-aligned Support S novel instances into 40% D_base crops for omission-free (B+N) supervision.")
     ap.add_argument("--dbase-mix-prob", type=float, default=0.75, help="Probability of pasting Support novel instances into each D_base crop.")
+    ap.add_argument("--dbase-mix-n", type=int, default=1, help="Number of Support novel instances pasted per mixed D_base crop.")
     ap.add_argument("--dbase-mix-weight", type=float, default=0.5, help="Class-balanced (B+N) CE weight on pasted Support novel instances in D_base crops.")
+    ap.add_argument("--base-kd", type=float, default=0.0, help="Stage-1 frozen teacher base feature + inter-base KL retention weight on clean D_base points.")
     ap.add_argument("--trizone-z2-conf", type=float, default=0.90, help="Posterior threshold for Base-Manifold-Certified Zone II superpoints on U.")
     ap.add_argument("--base-lovasz", type=float, default=0.0, help="Optional Lovasz IoU loss weight on legal 40% D_base supervision.")
     ap.add_argument("--dbase-sp-pt", default="", help="Pre-extracted legal 40% D_base superpoint bank .pt for Step-0 3D-OCSB v2.")
@@ -773,6 +776,10 @@ def main():
     for p in teacher.parameters():
         p.requires_grad = False
     teacher.eval()
+    ref_base_teacher = copy.deepcopy(teacher).eval() if (args.joint_head and args.base_kd > 0.0) else None
+    if ref_base_teacher is not None:
+        for p in ref_base_teacher.parameters():
+            p.requires_grad = False
 
     enc_params, dec_params, head_params = [], [], model.head_parameters()
     base_aux_head = torch.nn.Linear(model.feat_dim, len(base_ids)).to(device) if (args.base_replay > 0.0 and not args.joint_head) else None
@@ -1028,7 +1035,7 @@ def main():
                 spb_v = None
                 if dbase_inst_pool is not None and args.joint_head and (rng.random() < args.dbase_mix_prob):
                     cb_v, colb_v, norb_v, yb_v = mix_novel_instances_into_dbase_crop(
-                        cb_v, colb_v, norb_v, yb_v, dbase_inst_pool, num_base_head, rng, n_paste=2,
+                        cb_v, colb_v, norb_v, yb_v, dbase_inst_pool, num_base_head, rng, n_paste=args.dbase_mix_n,
                     )
             aug_b = apply_strong_3d_aug(cb_v, colb_v, norb_v, rng=rng)
             kidx_b = aug_b["keep_idx"]
@@ -1038,12 +1045,20 @@ def main():
             mb = mb_base
             if mb_base.any() or mb_mix.any():
                 if args.joint_head:
-                    lg_b, z_b, z_sem_b = model.forward_joint_with_sem(to_batch(aug_b, device))
+                    b_b = to_batch(aug_b, device)
+                    lg_b, z_b, z_sem_b = model.forward_joint_with_sem(b_b)
                     loss_rep = lg_b.sum() * 0.0
                     if mb_base.any():
                         loss_rep = loss_rep + joint_base_supervision_loss(lg_b[mb_base], yb_t[mb_base], num_base_head, args.base_replay, focal=args.focal_base_replay, balanced_base=args.balanced_base)
                         if args.base_lovasz > 0.0:
                             loss_rep = loss_rep + args.base_lovasz * lovasz_fn(lg_b[mb_base, :num_base_head], yb_t[mb_base])
+                        if ref_base_teacher is not None and args.base_kd > 0.0:
+                            with torch.no_grad():
+                                ref_lg, ref_zb = ref_base_teacher.forward_joint(b_b)
+                            z_cos_l = (1.0 - (F.normalize(z_b[mb_base], dim=-1) * F.normalize(ref_zb[mb_base], dim=-1)).sum(dim=-1)).mean()
+                            p_ref_b = F.softmax(ref_lg[mb_base, :num_base_head], dim=-1)
+                            kl_b = F.kl_div(F.log_softmax(lg_b[mb_base, :num_base_head], dim=-1), p_ref_b, reduction="batchmean")
+                            loss_rep = loss_rep + args.base_kd * (z_cos_l + 0.5 * kl_b)
                     if mb_mix.any() and args.dbase_mix_weight > 0.0:
                         mix_cls_l = []
                         for cid_m in torch.unique(yb_t[mb_mix]):
