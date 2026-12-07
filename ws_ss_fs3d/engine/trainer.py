@@ -475,10 +475,49 @@ def main():
     u_map, sp_cache = ck_prep["u_light_map"], ck_prep["sp_cache"]
     P10_0 = ck_prep["P_base10"].to(device).detach()
 
+    def _load_or_extract_adapt(sc_list: list) -> dict:
+        cached_sc, online_sc = [], []
+        for sc_k in sc_list:
+            npzp = os.path.join(args.full_cache_dir, "train", f"{sc_k}.npz")
+            has_v = os.path.isfile(npzp) and ("voxel_dec0" in np.load(npzp).files)
+            (cached_sc if has_v else online_sc).append(sc_k)
+        out_m = {}
+        if cached_sc:
+            with ThreadPoolExecutor(max_workers=4) as ex:
+                out_m.update(dict(ex.map(load_adapt_scene, [(sc_k, args.full_cache_dir, novel_ids, args.layer) for sc_k in cached_sc])))
+        if online_sc:
+            s0_ext = FullBackbonePTv3(
+                build_ptv3_model(args.ckpt, num_classes=10, device=device).backbone,
+                num_novel, layer=args.layer, num_base=0,
+            ).to(device).eval()
+            with torch.no_grad():
+                for sc_k, c, gc, ft, fidx, raw_seg, raw_inst in map(_load_scene_for_teacher, online_sc):
+                    z_v = s0_ext.extract_feat(dict(
+                        coord=torch.from_numpy(c).to(device),
+                        grid_coord=torch.from_numpy(gc).to(device),
+                        feat=torch.from_numpy(ft).to(device),
+                        offset=torch.tensor([c.shape[0]], dtype=torch.long, device=device),
+                    )).cpu().numpy().astype(np.float16)
+                    sp_full = np.load(os.path.join(args.full_cache_dir, "train", f"{sc_k}.npz"))["sp_ids"]
+                    n_sp = int(sp_full.max()) + 1
+                    v_sp = sp_full[fidx].astype(np.int32)
+                    full_gt = map_raw_to_novel_labels(raw_seg, novel_ids)
+                    v_raw, v_inst, v_gt = raw_seg[fidx].astype(np.int16), raw_inst[fidx].astype(np.int32), full_gt[fidx].astype(np.int16)
+                    sp_gt = np.full(n_sp, -1, dtype=np.int16)
+                    valid_gt = v_gt >= 0
+                    if valid_gt.any():
+                        cnts = np.zeros((n_sp, len(novel_ids) + 1), dtype=np.int32)
+                        np.add.at(cnts, (v_sp[valid_gt], v_gt[valid_gt]), 1)
+                        has = cnts.sum(axis=1) > 0
+                        sp_gt[has] = cnts[has].argmax(axis=1).astype(np.int16)
+                    out_m[sc_k] = dict(scene_id=sc_k, n_vox=z_v.shape[0], n_sp=n_sp, h_vox=z_v, v_sp=v_sp, v_raw=v_raw, v_inst=v_inst, v_gt=v_gt, sp_gt=sp_gt)
+            del s0_ext
+            torch.cuda.empty_cache()
+        return out_m
+
     missing_u = [sc for sc in u_scenes if sc not in sp_cache or sc not in u_map]
     if missing_u:
-        with ThreadPoolExecutor(max_workers=4) as ex:
-            miss_mem = dict(ex.map(load_adapt_scene, [(sc, args.full_cache_dir, novel_ids, args.layer) for sc in missing_u]))
+        miss_mem = _load_or_extract_adapt(missing_u)
         for sc in missing_u:
             it_m = miss_mem[sc]
             zs, vs, _ = pool_superpoints_eq1(project_voxels(torch.from_numpy(it_m["h_vox"].astype(np.float32)).to(device)), torch.from_numpy(it_m["v_sp"]).to(device), int(it_m["n_sp"]))
@@ -486,8 +525,7 @@ def main():
             u_map[sc] = dict(v_sp=it_m["v_sp"], n_sp=int(it_m["n_sp"]), sp_gt=it_m["sp_gt"], v_gt=it_m["v_gt"])
 
     sup_sc_set = sorted(set(it["scene_id"] for it in sp_obj["support"]))
-    with ThreadPoolExecutor(max_workers=4) as ex:
-        sup_mem0 = dict(ex.map(load_adapt_scene, [(sc, args.full_cache_dir, novel_ids, args.layer) for sc in sup_sc_set]))
+    sup_mem0 = _load_or_extract_adapt(sup_sc_set)
     by_sc0 = {}
     for it_s in sp_obj["support"]:
         by_sc0.setdefault(it_s["scene_id"], []).append(it_s)
