@@ -468,7 +468,13 @@ def main():
             args, args.s3dis_root, args.cache_dir, args.prep_pt, sp_obj, base_ids, novel_ids, u_scenes, device, vlm_pack=vlm_pack, d_base_rooms=d_base_rooms,
         )
     elif args.joint_head and args.prep_pt:
-        P_base_cpu = torch.load(args.prep_pt, map_location="cpu", weights_only=False)["P_base10"]
+        ck_p = torch.load(args.prep_pt, map_location="cpu", weights_only=False)
+        P_base_cpu = ck_p["P_base10"]
+        if args.dual_head:
+            sp_c = ck_p["sp_cache"]
+            extra_s0["z_u0"] = torch.cat([sp_c[s][0] for s in u_scenes], dim=0).cpu()
+            extra_s0["val_u0"] = torch.cat([sp_c[s][1] for s in u_scenes], dim=0).cpu()
+        del ck_p
 
     clut_ctx = extra_s0.get("clut_ctx")
     eff_base_ids = clut_ctx["eff_base_ids"] if clut_ctx is not None else list(base_ids)
@@ -630,13 +636,31 @@ def main():
                 u_ctr += 1
                 c_u, col_u, nrm_u, raw_seg_u, _ = load_s3dis_raw(args.s3dis_root, sc_u)
                 if args.method == "oracle":
-                    cu_v, colu_v, noru_v, lblu_v = base_voxelize_and_crop(c_u, col_u, nrm_u, map_raw_to_novel_labels(raw_seg_u, novel_ids), grid_size=args.grid_size, point_max=65536, rng=rng, center_on_fg=False)
+                    use_or_al = (args.vlm_align > 0.0 and model.vlm_proj is not None and vlm_pack is not None)
+                    if use_or_al:
+                        sp_full_o = np.load(os.path.join(args.cache_dir, f"{sc_to_fname(sc_u)}.npz"))["sp_ids"].astype(np.int32)
+                        cu_v, colu_v, noru_v, lblu_v, _, spu_v = voxelize_crop_with_weights(c_u, col_u, nrm_u, map_raw_to_novel_labels(raw_seg_u, novel_ids), grid_size=args.grid_size, point_max=65536, rng=rng, center_on_fg=False, extra_ids=sp_full_o)
+                    else:
+                        cu_v, colu_v, noru_v, lblu_v = base_voxelize_and_crop(c_u, col_u, nrm_u, map_raw_to_novel_labels(raw_seg_u, novel_ids), grid_size=args.grid_size, point_max=65536, rng=rng, center_on_fg=False)
+                        spu_v = None
                     aug_st = apply_strong_3d_aug(cu_v, colu_v, noru_v, grid_size=args.grid_size, rng=rng)
-                    y_u = torch.from_numpy(lblu_v[aug_st["keep_idx"]]).long().to(device)
-                    lg_u = model(to_batch(aug_st, device))
+                    kidx = aug_st["keep_idx"]
+                    y_u = torch.from_numpy(lblu_v[kidx]).long().to(device)
+                    lg_u_j, _, z_sem_u = model.forward_joint_with_sem(to_batch(aug_st, device))
+                    lg_u = model.marginalize_to_novel(lg_u_j)
                     loss_u = eff_u * (weighted_balanced_ce(lg_u, y_u, torch.ones_like(y_u, dtype=torch.float32), num_novel) + (0.5 * lovasz_fn(lg_u, y_u) if (y_u > 0).any() else 0.0))
+                    if use_or_al and z_sem_u is not None and spu_v is not None:
+                        zvl_sc = vlm_pack["sp_vlm"][sc_u]
+                        sp_t = torch.from_numpy(spu_v[kidx]).long()
+                        m_in = (sp_t >= 0) & (sp_t < zvl_sc.shape[0])
+                        if m_in.any():
+                            zvl_k = zvl_sc[sp_t[m_in]].float().to(device)
+                            m_nz = zvl_k.norm(dim=-1) > 0.1
+                            if m_nz.any():
+                                zv_t = F.normalize(F.normalize(zvl_k[m_nz], dim=-1) - mu_vlm_dev, dim=-1) if mu_vlm_dev is not None else F.normalize(zvl_k[m_nz], dim=-1)
+                                loss_u = loss_u + (args.vlm_align * ramp) * centered_semantic_align_loss(z_sem_u[m_in.to(device)][m_nz], zv_t)
                     (loss_u / float(args.grad_accum)).backward()
-                    uv = float(loss_u.item()) / float(args.grad_accum); u_v += uv; tot_v += uv; del lg_u, loss_u
+                    uv = float(loss_u.item()) / float(args.grad_accum); u_v += uv; tot_v += uv; del lg_u_j, lg_u, loss_u
                 elif is_online:
                     cu_v, colu_v, noru_v, _ = base_voxelize_and_crop(c_u, col_u, nrm_u, np.zeros(c_u.shape[0], dtype=np.int32), grid_size=args.grid_size, point_max=65536, rng=rng, center_on_fg=False)
                     aug_w = apply_weak_3d_aug(cu_v, colu_v, noru_v, grid_size=args.grid_size, rng=rng)

@@ -271,12 +271,10 @@ def run_ctb_bridging(
     zvl_u_n = F.normalize(zvl_u, dim=-1)
 
     with torch.no_grad():
-        # Bayesian shot-adaptive text prior: stronger text shrinkage at K=1 (0.80), visual-dominant at K=5 (0.44)
-        eff_alpha = 1.0 / (1.0 + 0.25 * float(max(1, shot)))
+        # Strong open-vocabulary text prior (default alpha_txt=0.75) + targeted 1-shot starvation guard
         s_init = compute_dual_init_scores(
-            z3_u, zvl_u_n, val_u, p3_fg, sb3, P3_bg, pvl_fg, sbvl, Pvl_bg, T_b, T_n, alpha_txt=eff_alpha,
+            z3_u, zvl_u_n, val_u, p3_fg, sb3, P3_bg, pvl_fg, sbvl, Pvl_bg, T_b, T_n, alpha_txt=alpha_txt,
         )
-        # Targeted 1-shot starvation + negative visual-text consistency guard (never downweights healthy or 5-shot classes)
         st_raw = zvl_u_n @ T_ord.T
         sc_t = float(
             (s_init - s_init.mean(dim=1, keepdim=True))[val_u].std().item()
@@ -291,7 +289,7 @@ def run_ctb_bridging(
             pred0 = s_init[val_u].argmax(dim=1)
             for c in range(N):
                 frac_c = float((pred0 == (B + c)).float().mean().item())
-                if frac_c < 0.008 and float(txt_self[c].item()) < float(txt_bg[c].item()):
+                if frac_c < 0.015 and float(txt_self[c].item()) < float(txt_bg[c].item()):
                     s_cal[:, B + c] = st_m[:, B + c]
                     sup_cls_weights[c] = 0.20
 

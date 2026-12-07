@@ -154,11 +154,5 @@ def centered_semantic_align_loss(
     sem_text: torch.Tensor = None,
     tau: float = 12.0,
 ) -> torch.Tensor:
-    """Centered direction cosine alignment + class-axis semantic logit KL alignment (zero extra params)."""
-    loss_dir = (1.0 - (z_sem * zv_t).sum(dim=-1)).mean()
-    if sem_text is None:
-        return loss_dir
-    with torch.no_grad():
-        p_vl = F.softmax((zv_t @ sem_text.T) * tau, dim=-1)
-    log_p_s = F.log_softmax((z_sem @ sem_text.T) * tau, dim=-1)
-    return loss_dir + 0.5 * F.kl_div(log_p_s, p_vl, reduction="batchmean")
+    """Centered cross-modal direction cosine alignment (removes CLIP anisotropy cone)."""
+    return (1.0 - (z_sem * zv_t).sum(dim=-1)).mean()
