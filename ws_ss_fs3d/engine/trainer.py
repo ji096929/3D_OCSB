@@ -39,6 +39,7 @@ from ws_ss_fs3d.core.losses import (
     head_orthogonality_loss,
     base_bg_supervision_loss,
     soft_balanced_joint_distill_loss,
+    centered_semantic_align_loss,
 )
 from ws_ss_fs3d.data.datasets import (
     load_raw_scene,
@@ -281,6 +282,7 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--mix-sup", action="store_true", help="Contextual Support-to-Unlabeled compact object mixing (CTB-Mix).")
     ap.add_argument("--vlm-align", type=float, default=0.0, help="Training-only cross-modal feature alignment weight to frozen 3D-VLM.")
     ap.add_argument("--sup-weight", type=float, default=1.0, help="Support S branch loss multiplier.")
+    ap.add_argument("--sup-weight-end", type=float, default=-1.0, help="If >=0, cosine-anneals sup_weight -> sup_weight_end.")
     ap.add_argument("--cb-u-sample", action="store_true", help="50/50 natural + rare-novel class-balanced U scene sampling.")
     ap.add_argument("--ctb-temp", type=float, default=0.65, help="Initial target calibration temperature for CTB.")
     ap.add_argument("--ctb-no-mlp", action="store_true", help="Ablation: linear-only CTB without residual MLP.")
@@ -668,6 +670,11 @@ def main():
         model.train()
         opt.zero_grad(set_to_none=True)
         eff_u_scale = args.u_weight * min(1.0, float(step) / 100.0)
+        if args.sup_weight_end >= 0.0:
+            prog_s = float(step - 1) / float(max(1, args.steps - 1))
+            eff_sup_w = args.sup_weight_end + 0.5 * (args.sup_weight - args.sup_weight_end) * (1.0 + np.cos(np.pi * prog_s))
+        else:
+            eff_sup_w = args.sup_weight
         tot_loss_val = sup_loss_val = u_loss_val = bg_loss_val = elr_loss_val = orth_loss_val = 0.0
 
         for _ in range(args.grad_accum):
@@ -680,7 +687,7 @@ def main():
             loss_s = weighted_balanced_ce(lg_s, y_s, torch.ones_like(y_s, dtype=torch.float32), num_novel, cls_weights=sup_cls_w)
             if args.lovasz_w > 0 and (y_s > 0).any():
                 loss_s = loss_s + args.lovasz_w * lovasz_fn(lg_s, y_s)
-            loss_s = args.sup_weight * loss_s
+            loss_s = eff_sup_w * loss_s
             (loss_s / float(args.grad_accum)).backward()
             sv = float(loss_s.item()) / float(args.grad_accum)
             sup_loss_val += sv; tot_loss_val += sv
@@ -694,7 +701,7 @@ def main():
                 w_u = torch.from_numpy(wu_k).float().to(device)
                 m_valid = (y_u >= 0) & (w_u > 0)
                 if m_valid.any():
-                    lg_u_joint, feat_u = model.forward_joint(to_batch(aug_st, device))
+                    lg_u_joint, feat_u, z_sem_u = model.forward_joint_with_sem(to_batch(aug_st, device))
                     lg_u = model.marginalize_to_novel(lg_u_joint)
                     if sp_prob_bank is not None and spu_k is not None:
                         P_sc = sp_prob_bank[sc_u_id]
@@ -714,8 +721,7 @@ def main():
                         else:
                             u_loss = lg_u.sum() * 0.0
                         if args.u_lovasz_w > 0.0 and ((y_u > 0) & (w_u >= 0.5)).any():
-                            m_lov = ((y_u > 0) & (w_u >= 0.5)) | ((y_u == 0) & (w_u >= 0.80))
-                            y_lov = torch.where(m_lov, y_u, torch.full_like(y_u, -1))
+                            y_lov = torch.where((y_u >= 0) & (w_u >= 0.5), y_u, torch.full_like(y_u, -1))
                             u_loss = u_loss + args.u_lovasz_w * lovasz_fn(lg_u, y_lov)
                     else:
                         if args.u_balanced_ce:
@@ -730,8 +736,8 @@ def main():
                     uv = float(loss_u.item()) / float(args.grad_accum)
                     u_loss_val += uv; tot_loss_val += uv
 
-                    # Training-only centered cross-modal feature alignment (removes CLIP cone mean; discarded at test time)
-                    if args.vlm_align > 0.0 and model.vlm_proj is not None and spu_k is not None:
+                    # Centered direction + class-axis semantic logit KL alignment (uses dec0+dec2+dec3 via z_sem_u)
+                    if args.vlm_align > 0.0 and z_sem_u is not None and spu_k is not None:
                         zvl_sc = vlm_pack["sp_vlm"][sc_u_id]
                         sp_t = torch.from_numpy(spu_k).long()
                         m_in = (sp_t >= 0) & (sp_t < zvl_sc.shape[0])
@@ -739,10 +745,10 @@ def main():
                             zvl_k = zvl_sc[sp_t[m_in]].float().to(device)
                             m_nz = zvl_k.norm(dim=-1) > 0.1
                             if m_nz.any():
-                                z3_p = F.normalize(model.vlm_proj(feat_u[m_in.to(device)][m_nz]), dim=-1)
+                                z3_p = z_sem_u[m_in.to(device)][m_nz]
                                 zv_raw = F.normalize(zvl_k[m_nz], dim=-1)
                                 zv_t = F.normalize(zv_raw - mu_vlm_dev, dim=-1) if mu_vlm_dev is not None else zv_raw
-                                loss_al = (args.vlm_align * min(1.0, float(step) / 100.0)) * (1.0 - (z3_p * zv_t).sum(dim=-1)).mean()
+                                loss_al = (args.vlm_align * min(1.0, float(step) / 100.0)) * centered_semantic_align_loss(z3_p, zv_t, model.sem_text)
                                 av = float(loss_al.item()) / float(args.grad_accum)
                                 elr_loss_val += av; tot_loss_val += av
                                 loss_u = loss_u + loss_al
@@ -777,10 +783,12 @@ def main():
             yb_t = torch.from_numpy(yb_v[kidx_b]).long().to(device)
             mb = yb_t >= 0
             if mb.any():
-                z_b = model.extract_feat(to_batch(aug_b, device))
                 if args.joint_head:
-                    loss_rep = args.base_replay * F.cross_entropy(model.forward_head(z_b[mb]), yb_t[mb])
+                    lg_b, z_b, z_sem_b = model.forward_joint_with_sem(to_batch(aug_b, device))
+                    loss_rep = args.base_replay * F.cross_entropy(lg_b[mb], yb_t[mb])
                 else:
+                    z_b = model.extract_feat(to_batch(aug_b, device))
+                    z_sem_b = None
                     loss_rep = base_bg_supervision_loss(model.head(z_b[mb]), base_aux_head(z_b[mb]), yb_t[mb], args.base_replay, focal=args.focal_base_replay)
                 if use_b_al and spb_v is not None:
                     zvl_sc_b = vlm_pack["sp_vlm"][sc_b]
@@ -790,10 +798,10 @@ def main():
                         zvl_kb = zvl_sc_b[sp_bt[m_in_b]].float().to(device)
                         m_nzb = zvl_kb.norm(dim=-1) > 0.1
                         if m_nzb.any():
-                            z3_pb = F.normalize(model.vlm_proj(z_b[m_in_b.to(device)][m_nzb]), dim=-1)
+                            z3_pb = z_sem_b[m_in_b.to(device)][m_nzb] if z_sem_b is not None else F.normalize(model.vlm_proj(z_b[m_in_b.to(device)][m_nzb]), dim=-1)
                             zv_rb = F.normalize(zvl_kb[m_nzb], dim=-1)
                             zv_tb = F.normalize(zv_rb - mu_vlm_dev, dim=-1) if mu_vlm_dev is not None else zv_rb
-                            loss_rep = loss_rep + (0.5 * args.vlm_align * min(1.0, float(step) / 100.0)) * (1.0 - (z3_pb * zv_tb).sum(dim=-1)).mean()
+                            loss_rep = loss_rep + (0.5 * args.vlm_align * min(1.0, float(step) / 100.0)) * centered_semantic_align_loss(z3_pb, zv_tb, model.sem_text)
                 loss_rep.backward()
                 bv = float(loss_rep.item())
                 bg_loss_val += bv; tot_loss_val += bv

@@ -26,12 +26,15 @@ class BalancedCosineHead(nn.Module):
 
 
 class PTv3TrainHooks:
-    """Differentiable forward hooks capturing dec0 (64d) and/or upsampled dec2 (128d) with gradients intact."""
+    """Differentiable forward hooks capturing dec0 (64d), upsampled dec2 (128d), and optional dec3 (256d) room context."""
 
-    def __init__(self, backbone: nn.Module, layer: str = "dec0"):
+    def __init__(self, backbone: nn.Module, layer: str = "dec0", capture_ctx: bool = False):
         self.layer = layer
+        self.capture_ctx = bool(capture_ctx and hasattr(backbone.dec, "dec3"))
         self.buf = {}
         self.handles = []
+        if self.capture_ctx:
+            self.handles.append(backbone.dec.dec3.register_forward_hook(self._hook("dec3")))
         if layer in ("dec2", "dec0_dec2"):
             self.handles.append(backbone.dec.dec2.register_forward_hook(self._hook("dec2")))
             self.handles.append(backbone.dec.dec1.register_forward_hook(self._hook("dec1")))
@@ -63,6 +66,15 @@ class PTv3TrainHooks:
         self.buf.clear()
         return dec0, dec2_up
 
+    def get_dec0_dec2_ctx(self) -> tuple:
+        dec0 = self.buf["dec0_feat"]
+        d1_inv = self.buf["dec1_inv"]
+        d2_inv = self.buf["dec2_inv"]
+        dec2_up = self.buf["dec2_feat"][d2_inv][d1_inv]
+        dec3_up = self.buf["dec3_feat"][self.buf["dec3_inv"]][d2_inv][d1_inv] if "dec3_feat" in self.buf else None
+        self.buf.clear()
+        return dec0, dec2_up, dec3_up
+
     def close(self):
         for h in self.handles:
             h.remove()
@@ -80,7 +92,7 @@ class FullBackbonePTv3(nn.Module):
         self.num_novel = int(num_novel)
         self.dual_head = bool(dual_head and vlm_dim > 0)
         self.backbone = backbone
-        self.hooks = PTv3TrainHooks(backbone, layer=layer)
+        self.hooks = PTv3TrainHooks(backbone, layer=layer, capture_ctx=(self.dual_head and layer == "dec0_dec2"))
         head_classes = (self.num_base + self.num_novel) if self.num_base > 0 else (self.num_novel + 1)
         self.head = BalancedCosineHead(self.feat_dim, head_classes, scale=12.0)
         if vlm_dim > 0:
@@ -93,10 +105,18 @@ class FullBackbonePTv3(nn.Module):
         else:
             self.vlm_proj = None
         if self.dual_head:
+            self.vlm_ctx_proj = nn.Sequential(
+                nn.Linear(256, vlm_dim),
+                nn.LayerNorm(vlm_dim),
+                nn.GELU(),
+                nn.Linear(vlm_dim, vlm_dim, bias=False),
+            )
+            nn.init.zeros_(self.vlm_ctx_proj[-1].weight)
             self.register_buffer("sem_text", torch.zeros(head_classes, vlm_dim))
             self.sem_delta = nn.Parameter(torch.zeros(head_classes, vlm_dim))
             self.sem_scale = nn.Parameter(torch.full((head_classes,), 8.0))
         else:
+            self.vlm_ctx_proj = None
             self.sem_text = None
             self.sem_delta = None
             self.sem_scale = None
@@ -105,14 +125,22 @@ class FullBackbonePTv3(nn.Module):
         params = list(self.head.parameters())
         if self.vlm_proj is not None:
             params.extend(list(self.vlm_proj.parameters()))
+        if self.vlm_ctx_proj is not None:
+            params.extend(list(self.vlm_ctx_proj.parameters()))
         if self.dual_head:
             params.extend([self.sem_delta, self.sem_scale])
         return params
 
-    def forward_head(self, feat: torch.Tensor) -> torch.Tensor:
+    def predict_sem(self, feat: torch.Tensor, ctx: torch.Tensor = None) -> torch.Tensor:
+        out = self.vlm_proj(feat)
+        if ctx is not None and self.vlm_ctx_proj is not None:
+            out = out + self.vlm_ctx_proj(ctx)
+        return F.normalize(out, dim=-1)
+
+    def forward_head(self, feat: torch.Tensor, ctx: torch.Tensor = None) -> torch.Tensor:
         lg = self.head(feat)
         if self.dual_head and self.vlm_proj is not None:
-            z_sem = F.normalize(self.vlm_proj(feat), dim=-1)
+            z_sem = self.predict_sem(feat, ctx)
             w_sem = F.normalize(self.sem_text + self.sem_delta, dim=-1)
             lg = lg + self.sem_scale.clamp(0.0, 16.0).unsqueeze(0) * (z_sem @ w_sem.T)
         return lg
@@ -126,17 +154,38 @@ class FullBackbonePTv3(nn.Module):
         dec0, dec2 = self.hooks.get_dec0_dec2()
         return F.normalize(torch.cat([F.normalize(dec0, dim=-1), F.normalize(dec2, dim=-1)], dim=-1), dim=-1)
 
+    def extract_feat_and_ctx(self, batch: dict) -> tuple:
+        if self.dual_head and self.layer == "dec0_dec2":
+            _ = self.backbone(batch)
+            dec0, dec2, dec3 = self.hooks.get_dec0_dec2_ctx()
+            feat = F.normalize(torch.cat([F.normalize(dec0, dim=-1), F.normalize(dec2, dim=-1)], dim=-1), dim=-1)
+            ctx = F.normalize(dec3, dim=-1) if dec3 is not None else None
+            return feat, ctx
+        return self.extract_feat(batch), None
+
     def marginalize_to_novel(self, lg_joint: torch.Tensor) -> torch.Tensor:
         if self.num_base <= 0:
             return lg_joint
         return torch.cat([torch.logsumexp(lg_joint[:, :self.num_base], dim=-1, keepdim=True), lg_joint[:, self.num_base:]], dim=-1)
 
     def forward_joint(self, batch: dict) -> tuple:
-        feat = self.extract_feat(batch)
-        return self.forward_head(feat), feat
+        feat, ctx = self.extract_feat_and_ctx(batch)
+        return self.forward_head(feat, ctx), feat
+
+    def forward_joint_with_sem(self, batch: dict) -> tuple:
+        feat, ctx = self.extract_feat_and_ctx(batch)
+        lg = self.head(feat)
+        z_sem = None
+        if self.vlm_proj is not None:
+            z_sem = self.predict_sem(feat, ctx)
+            if self.dual_head:
+                w_sem = F.normalize(self.sem_text + self.sem_delta, dim=-1)
+                lg = lg + self.sem_scale.clamp(0.0, 16.0).unsqueeze(0) * (z_sem @ w_sem.T)
+        return lg, feat, z_sem
 
     def forward(self, batch: dict) -> torch.Tensor:
-        return self.marginalize_to_novel(self.forward_head(self.extract_feat(batch)))
+        feat, ctx = self.extract_feat_and_ctx(batch)
+        return self.marginalize_to_novel(self.forward_head(feat, ctx))
 
 
 @torch.no_grad()

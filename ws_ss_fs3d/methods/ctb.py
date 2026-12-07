@@ -292,8 +292,8 @@ def run_ctb_bridging(
             for c in range(N):
                 frac_c = float((pred0 == (B + c)).float().mean().item())
                 if frac_c < 0.008 and float(txt_self[c].item()) < float(txt_bg[c].item()):
-                    s_cal[:, B + c] = 0.25 * s_init[:, B + c] + 0.75 * st_m[:, B + c]
-                    sup_cls_weights[c] = 0.35
+                    s_cal[:, B + c] = st_m[:, B + c]
+                    sup_cls_weights[c] = 0.20
 
         P_tgt = F.softmax(s_cal / temp_init, dim=1)
         top2 = torch.topk(P_tgt, k=2, dim=1).values

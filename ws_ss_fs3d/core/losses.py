@@ -137,15 +137,28 @@ def soft_balanced_joint_distill_loss(
             nv_losses.append((ce[mc] * wc).sum() / wc.sum().clamp_min(1e-6))
     m_bg = pred11 == 0
     if m_bg.any() and nv_losses:
-        w_bg = (2.0 * q_bg[m_bg] - 1.0).clamp_min(0.0).pow(2)
-        if w_bg.sum() > 1e-4:
-            bg_l = (ce[m_bg] * w_bg).sum() / w_bg.sum().clamp_min(1e-6)
-            return 0.5 * bg_l + torch.stack(nv_losses).mean()
-        return torch.stack(nv_losses).mean()
+        w_bg = q_bg[m_bg]
+        bg_l = (ce[m_bg] * w_bg).sum() / w_bg.sum().clamp_min(1e-6)
+        return 0.5 * bg_l + torch.stack(nv_losses).mean()
     if nv_losses:
         return torch.stack(nv_losses).mean()
     if m_bg.any():
-        w_bg = (2.0 * q_bg[m_bg] - 1.0).clamp_min(0.0).pow(2)
-        if w_bg.sum() > 1e-4:
-            return (ce[m_bg] * w_bg).sum() / w_bg.sum().clamp_min(1e-6)
+        w_bg = q_bg[m_bg]
+        return (ce[m_bg] * w_bg).sum() / w_bg.sum().clamp_min(1e-6)
     return logits_joint.sum() * 0.0
+
+
+def centered_semantic_align_loss(
+    z_sem: torch.Tensor,
+    zv_t: torch.Tensor,
+    sem_text: torch.Tensor = None,
+    tau: float = 12.0,
+) -> torch.Tensor:
+    """Centered direction cosine alignment + class-axis semantic logit KL alignment (zero extra params)."""
+    loss_dir = (1.0 - (z_sem * zv_t).sum(dim=-1)).mean()
+    if sem_text is None:
+        return loss_dir
+    with torch.no_grad():
+        p_vl = F.softmax((zv_t @ sem_text.T) * tau, dim=-1)
+    log_p_s = F.log_softmax((z_sem @ sem_text.T) * tau, dim=-1)
+    return loss_dir + 0.5 * F.kl_div(log_p_s, p_vl, reduction="batchmean")
