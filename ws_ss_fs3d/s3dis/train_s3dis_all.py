@@ -429,6 +429,7 @@ def main():
     ap.add_argument("--sup-weight", type=float, default=1.0)
     ap.add_argument("--sup-weight-end", type=float, default=-1.0)
     ap.add_argument("--ema-decay", type=float, default=0.99)
+    ap.add_argument("--ema-distill", type=float, default=0.0)
     ap.add_argument("--elr-weight", type=float, default=1.0)
     ap.add_argument("--orth-head", type=float, default=0.2)
     ap.add_argument("--joint-head", action="store_true")
@@ -704,7 +705,7 @@ def main():
                             cu_v, colu_v, noru_v, lblu_v, wu_v, spu_v, sup_inst_pool, rng, n_paste=2,
                         )
                     aug_st = apply_strong_3d_aug(cu_v, colu_v, noru_v, grid_size=args.grid_size, rng=rng)
-                    aug_w = apply_weak_3d_aug(cu_v, colu_v, noru_v, grid_size=args.grid_size, rng=rng) if args.elr_weight > 0.0 else None
+                    aug_w = apply_weak_3d_aug(cu_v, colu_v, noru_v, grid_size=args.grid_size, rng=rng) if (args.elr_weight > 0.0 or args.ema_distill > 0.0) else None
                     kidx = aug_st["keep_idx"]
                     y_u = torch.from_numpy(lblu_v[kidx]).long().to(device)
                     w_u = torch.from_numpy(wu_v[kidx]).float().to(device)
@@ -720,17 +721,32 @@ def main():
                             m_mix = (sp_t <= -2) & (w_u.cpu() > 0)
                             m_use = m_sp | m_mix
                             if m_use.any():
+                                m_use_dev = m_use.to(device)
                                 q_full = torch.zeros((sp_t.shape[0], num_base_head + num_novel), dtype=torch.float32)
                                 if m_sp.any():
                                     q_full[m_sp] = torch.from_numpy(P_sc[sp_t[m_sp].numpy()].astype(np.float32))
                                 if m_mix.any():
                                     cls_mix = (-sp_t[m_mix] - 2).clamp(0, num_novel - 1)
                                     q_full[m_mix, num_base_head + cls_mix] = 1.0
-                                u_loss = soft_balanced_joint_distill_loss(lg_u_joint[m_use.to(device)], q_full[m_use].to(device), num_base_head, num_novel)
+                                q_u = q_full[m_use].to(device)
+                                if args.ema_distill > 0.0 and step > 250 and aug_w is not None and teacher is not None:
+                                    gamma_e = args.ema_distill * min(1.0, float(step - 250) / 500.0)
+                                    teacher.eval()
+                                    with torch.no_grad():
+                                        lg_tw, _ = teacher.forward_joint(to_batch(aug_w, device))
+                                        p_ema_j = F.softmax(lg_tw, dim=-1)[torch.from_numpy(kidx).long().to(device)]
+                                    q_u = (1.0 - gamma_e) * q_u + gamma_e * p_ema_j[m_use_dev]
+                                    del lg_tw, p_ema_j
+                                u_loss = soft_balanced_joint_distill_loss(lg_u_joint[m_use_dev], q_u, num_base_head, num_novel)
+                                if args.u_lovasz_w > 0.0:
+                                    p_mq = torch.cat([q_u[:, :num_base_head].sum(dim=-1, keepdim=True), q_u[:, num_base_head:]], dim=-1)
+                                    conf_q, pred_q = p_mq.max(dim=-1)
+                                    y_lov = torch.full((lg_u.shape[0],), -1, dtype=torch.long, device=device)
+                                    y_lov[m_use_dev] = torch.where(conf_q >= 0.5, pred_q, torch.full_like(pred_q, -1))
+                                    if (y_lov > 0).any():
+                                        u_loss = u_loss + args.u_lovasz_w * lovasz_fn(lg_u, y_lov)
                             else:
                                 u_loss = lg_u.sum() * 0.0
-                            if args.u_lovasz_w > 0.0 and ((y_u > 0) & (w_u >= 0.5)).any():
-                                u_loss = u_loss + args.u_lovasz_w * lovasz_fn(lg_u, torch.where((y_u >= 0) & (w_u >= 0.5), y_u, torch.full_like(y_u, -1)))
                         else:
                             if args.u_balanced_ce:
                                 u_loss = fg_class_balanced_weighted_ce(lg_u, y_u, w_u, num_novel)

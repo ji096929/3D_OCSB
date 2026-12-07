@@ -283,6 +283,7 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--vlm-align", type=float, default=0.0, help="Training-only cross-modal feature alignment weight to frozen 3D-VLM.")
     ap.add_argument("--sup-weight", type=float, default=1.0, help="Support S branch loss multiplier.")
     ap.add_argument("--sup-weight-end", type=float, default=-1.0, help="If >=0, cosine-anneals sup_weight -> sup_weight_end.")
+    ap.add_argument("--ema-distill", type=float, default=0.0, help="Progressive online voxel EMA posterior blending weight (0->ema_distill after step 250).")
     ap.add_argument("--cb-u-sample", action="store_true", help="50/50 natural + rare-novel class-balanced U scene sampling.")
     ap.add_argument("--ctb-temp", type=float, default=0.65, help="Initial target calibration temperature for CTB.")
     ap.add_argument("--ctb-no-mlp", action="store_true", help="Ablation: linear-only CTB without residual MLP.")
@@ -622,7 +623,7 @@ def main():
                 cu_v, colu_v, noru_v, lblu_v, wu_v, spu_v, sup_inst_pool, sub_rng, n_paste=2,
             )
         aug_st = apply_strong_3d_aug(cu_v, colu_v, noru_v, rng=sub_rng)
-        aug_w = apply_weak_3d_aug(cu_v, colu_v, noru_v, rng=sub_rng) if args.elr_weight > 0.0 else None
+        aug_w = apply_weak_3d_aug(cu_v, colu_v, noru_v, rng=sub_rng) if (args.elr_weight > 0.0 or args.ema_distill > 0.0) else None
         kidx = aug_st["keep_idx"]
         sp_k = spu_v[kidx] if spu_v is not None else None
         return sc_id, aug_st, aug_w, kidx, lblu_v[kidx], wu_v[kidx], sp_k
@@ -717,12 +718,25 @@ def main():
                             if m_mix.any():
                                 cls_mix = (-sp_t[m_mix] - 2).clamp(0, num_novel - 1)
                                 q_full[m_mix, num_base_head + cls_mix] = 1.0
-                            u_loss = soft_balanced_joint_distill_loss(lg_u_joint[m_use_dev], q_full[m_use].to(device), num_base_head, num_novel)
+                            q_u = q_full[m_use].to(device)
+                            if args.ema_distill > 0.0 and step > 250 and aug_w is not None:
+                                gamma_e = args.ema_distill * min(1.0, float(step - 250) / 500.0)
+                                teacher.eval()
+                                with torch.no_grad():
+                                    lg_tw, _ = teacher.forward_joint(to_batch(aug_w, device))
+                                    p_ema_j = F.softmax(lg_tw, dim=-1)[torch.from_numpy(kidx_u).long().to(device)]
+                                q_u = (1.0 - gamma_e) * q_u + gamma_e * p_ema_j[m_use_dev]
+                                del lg_tw, p_ema_j
+                            u_loss = soft_balanced_joint_distill_loss(lg_u_joint[m_use_dev], q_u, num_base_head, num_novel)
+                            if args.u_lovasz_w > 0.0:
+                                p_mq = torch.cat([q_u[:, :num_base_head].sum(dim=-1, keepdim=True), q_u[:, num_base_head:]], dim=-1)
+                                conf_q, pred_q = p_mq.max(dim=-1)
+                                y_lov = torch.full((lg_u.shape[0],), -1, dtype=torch.long, device=device)
+                                y_lov[m_use_dev] = torch.where(conf_q >= 0.5, pred_q, torch.full_like(pred_q, -1))
+                                if (y_lov > 0).any():
+                                    u_loss = u_loss + args.u_lovasz_w * lovasz_fn(lg_u, y_lov)
                         else:
                             u_loss = lg_u.sum() * 0.0
-                        if args.u_lovasz_w > 0.0 and ((y_u > 0) & (w_u >= 0.5)).any():
-                            y_lov = torch.where((y_u >= 0) & (w_u >= 0.5), y_u, torch.full_like(y_u, -1))
-                            u_loss = u_loss + args.u_lovasz_w * lovasz_fn(lg_u, y_lov)
                     else:
                         if args.u_balanced_ce:
                             u_loss = fg_class_balanced_weighted_ce(lg_u, y_u, w_u, num_novel)
