@@ -545,14 +545,14 @@ def main():
         del ck_p
 
     clut_ctx = extra_s0.get("clut_ctx")
-    eff_base_ids = clut_ctx["eff_base_ids"] if clut_ctx is not None else list(base_ids)
+    eff_base_ids = clut_ctx["eff_base_ids"] if (clut_ctx is not None and "eff_base_ids" in clut_ctx) else list(base_ids)
     sup_cls_w = None
     bad_1s_classes = set()
     sem_scale_init = None
     if args.method in ("ctb3d", "ocsb_soft", "nobridge_soft") and vlm_pack is not None:
         pvl_fg0 = F.normalize(vlm_pack["sup_glob_vl"][(args.fold, args.shot)].float(), dim=-1)
         Pvl_bg0 = F.normalize(vlm_pack["P_vl_base"][args.fold].float(), dim=-1)
-        if clut_ctx is not None:
+        if clut_ctx is not None and "pvl_clut" in clut_ctx:
             Pvl_bg0 = torch.cat([Pvl_bg0, F.normalize(clut_ctx["pvl_clut"].float(), dim=-1)], dim=0)
         Tn0 = F.normalize(vlm_pack["T20"][novel_ids].float(), dim=-1)
         txt_margin0 = (pvl_fg0 * Tn0).sum(dim=-1) - (Pvl_bg0 @ Tn0.T).max(dim=0).values
