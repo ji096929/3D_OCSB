@@ -650,8 +650,59 @@ def run_ocsb_v2_bridging(
 
     out_dict = dict(
         c0_hat=c0_hat, c_bar_hat=c_bar_hat, q_R=q0, P_bar=P_bar,
+        Q_joint=F.softmax(lg_jf, dim=1), rho_u=rho_u, base_hi=base_hi,
         bridges=last_bridges, eta=last_eta,
         w_C=torch.zeros((R, num_novel + 1), device=device),
         w_B={c: torch.ones((last_bridges[c].numel(),), device=device) for c in range(1, num_novel + 1)},
     )
     return p_sp, w_sp, role_sp, out_dict
+
+
+def build_trizone_prob_bank(
+    Q_joint: torch.Tensor,
+    rho_u: torch.Tensor,
+    base_hi: float,
+    val_u: torch.Tensor,
+    num_base: int,
+    num_novel: int,
+    u_scenes: list,
+    offs: list,
+    c0_hat: torch.Tensor = None,
+    z2_conf: float = 0.90,
+) -> tuple:
+    """Omission-Aware Tri-Zone Decomposition on unlabeled superpoints U:
+    - Zone I  (Verified Novel Bridges & 3D Omission Recovery): argmax_marg(Q) > 0 -> full (B+N) soft Q_joint.
+    - Zone II (Base-Manifold-Certified Safe Base): argmax_marg == 0 & Q_base >= z2_conf & rho_u >= base_hi -> safe (B+N) base Q_joint.
+    - Zone III (Omission-Ambiguous Zone): remaining bg superpoints -> abstained (p=-1, w=0), protecting omitted novel objects.
+    """
+    Q_cpu = Q_joint.detach().float().cpu()
+    Q_cpu = Q_cpu / Q_cpu.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+    P_marg = torch.cat([Q_cpu[:, :num_base].sum(dim=-1, keepdim=True), Q_cpu[:, num_base:]], dim=-1)
+    cb_np = P_marg.argmax(dim=-1).numpy()
+    pm_np = P_marg.numpy()
+    val_np = val_u.detach().cpu().numpy().astype(bool)
+    rho_np = rho_u.detach().cpu().numpy()
+    c0_np = c0_hat.detach().cpu().numpy() if c0_hat is not None else cb_np
+
+    R = cb_np.shape[0]
+    p_sp = np.full(R, -1, dtype=np.int8)
+    w_sp = np.zeros(R, dtype=np.float32)
+    role_sp = np.full(R, -1, dtype=np.int8)
+
+    # Zone I: verified novel superpoints
+    m_z1 = val_np & (cb_np > 0)
+    if m_z1.any():
+        p_sp[m_z1] = cb_np[m_z1].astype(np.int8)
+        w_sp[m_z1] = pm_np[m_z1, cb_np[m_z1]].astype(np.float32)
+        role_sp[m_z1] = np.where(c0_np[m_z1] == cb_np[m_z1], np.int8(1), np.int8(2))
+
+    # Zone II: base-manifold-certified safe background (zero omission risk)
+    m_z2 = val_np & (cb_np == 0) & (pm_np[:, 0] >= float(z2_conf)) & (rho_np >= float(base_hi))
+    if m_z2.any():
+        p_sp[m_z2] = 0
+        w_sp[m_z2] = pm_np[m_z2, 0].astype(np.float32)
+        role_sp[m_z2] = 0
+
+    Q_np16 = Q_cpu.numpy().astype(np.float16)
+    sp_prob_bank = {sc: Q_np16[offs[i]:offs[i + 1]].copy() for i, sc in enumerate(u_scenes)}
+    return p_sp, w_sp, role_sp, sp_prob_bank

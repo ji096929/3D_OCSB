@@ -60,7 +60,7 @@ from ws_ss_fs3d.methods.prototypes import (
     build_support_negative_controls_eq8,
     build_clean_support_multiprotos,
 )
-from ws_ss_fs3d.methods.bridging import run_ocsb_bridging, run_ocsb_v2_bridging, export_sp_pseudo_labels, audit_pseudo_bank
+from ws_ss_fs3d.methods.bridging import run_ocsb_bridging, run_ocsb_v2_bridging, build_trizone_prob_bank, export_sp_pseudo_labels, audit_pseudo_bank
 from ws_ss_fs3d.methods.multimodal import run_mm_ocsb_bridging, run_gfsvl_plus, load_gfsvl_standard, run_centered_ocsb_soft
 from ws_ss_fs3d.methods.ctb import load_dbase_vlm_superpoints, collect_support_sp_samples, run_ctb_bridging
 
@@ -310,6 +310,18 @@ def refresh_pseudo_bank_from_teacher(
             edges_per_scene=edges_r, offs=offsets, n_em_rounds=(0 if args.no_bridge else 2),
             fg_damp=(not args.no_fg_damp), seed=42 + fold * 10 + k_shot,
         )
+        if args.ocsb_trizone:
+            Q_cur = out["Q_joint"].cpu()
+            if ctb_ctx is not None and "Q_joint_0" in ctb_ctx and ctb_ctx["Q_joint_0"].shape == Q_cur.shape:
+                Q_stab = 0.5 * ctb_ctx["Q_joint_0"] + 0.5 * Q_cur
+                rho_ref, bh_ref = ctb_ctx["rho_u_0"], ctb_ctx["base_hi_0"]
+            else:
+                Q_stab = Q_cur
+                rho_ref, bh_ref = out["rho_u"].cpu(), float(out["base_hi"])
+            p_sp, w_sp, role_sp, sp_prob_bank = build_trizone_prob_bank(
+                Q_stab, rho_ref, bh_ref, val_u, len(base_ids), num_novel, u_scans, offsets,
+                c0_hat=out["c0_hat"], z2_conf=args.trizone_z2_conf,
+            )
     else:
         out = run_ocsb_bridging(z_u, val_u, p_fg, sub_banks, P10, neg_ctrl, no_bridge=args.no_bridge)
         p_sp, w_sp, role_sp = export_sp_pseudo_labels(
@@ -353,6 +365,9 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--no-fg-damp", action="store_true")
     ap.add_argument("--no-bridge", action="store_true", help="Leave-one-out ablation: disable OASB+CSR bridging and use direct initial (B+N) prototype predictions.")
     ap.add_argument("--ocsb-v2", action="store_true", help="Enable Pure-3D 3D-OCSB v2 (Within-Class Base-Debiased Metric + Counterfactual Bridge EM + 1-Way 3D Edges).")
+    ap.add_argument("--ocsb-trizone", action="store_true", help="Enable Omission-Aware Tri-Zone (B+N) soft-posterior distillation + Temporal Posterior Stabilization on U.")
+    ap.add_argument("--trizone-z2-conf", type=float, default=0.90, help="Posterior threshold for Base-Manifold-Certified Zone II superpoints on U.")
+    ap.add_argument("--base-lovasz", type=float, default=0.0, help="Optional Lovasz IoU loss weight on legal 40% D_base supervision.")
     ap.add_argument("--dbase-sp-pt", default="", help="Pre-extracted legal 40% D_base superpoint bank .pt for Step-0 3D-OCSB v2.")
     ap.add_argument("--edge-dir", default="", help="Directory of 3D superpoint adjacency edge .npz files for 1-way 3D omission recovery.")
     ap.add_argument("--balanced-base", action="store_true", help="Use 50/50 pointwise + per-class balanced base CE inside joint_base_supervision_loss.")
@@ -621,6 +636,15 @@ def main():
             edges_per_scene=edges_u, offs=offs, n_em_rounds=(0 if args.no_bridge else 2),
             fg_damp=(not args.no_fg_damp), seed=42 + args.fold * 10 + args.shot,
         )
+        if args.ocsb_trizone:
+            ctb_ctx["Q_joint_0"] = out0["Q_joint"].detach().float().cpu()
+            ctb_ctx["rho_u_0"] = out0["rho_u"].detach().float().cpu()
+            ctb_ctx["base_hi_0"] = float(out0["base_hi"])
+            p_sp0, w_sp0, role_sp0, sp_prob_bank = build_trizone_prob_bank(
+                out0["Q_joint"], out0["rho_u"], out0["base_hi"], val_u0,
+                len(base_ids), num_novel, u_scenes, offs,
+                c0_hat=out0["c0_hat"], z2_conf=args.trizone_z2_conf,
+            )
         del dbp0
     else:
         out0 = run_ocsb_bridging(z_u0, val_u0, p_fg0, sub_banks0, P10_0, neg_0, no_bridge=args.no_bridge)
@@ -662,7 +686,7 @@ def main():
     del ck_prep, z_u0, val_u0, out0, neg_0
     torch.cuda.empty_cache()
 
-    run_mode_tag = args.oracle_mode if args.oracle_mode != "none" else (("ocsb_v2_noem" if args.no_bridge else "ocsb_v2") if (args.vlm_mode == "none" and args.ocsb_v2) else ("nobridge" if (args.vlm_mode == "none" and args.no_bridge) else args.vlm_mode))
+    run_mode_tag = args.oracle_mode if args.oracle_mode != "none" else (("ocsb_v3_noem" if args.no_bridge else "ocsb_v3") if (args.vlm_mode == "none" and args.ocsb_v2 and args.ocsb_trizone) else (("ocsb_v2_noem" if args.no_bridge else "ocsb_v2") if (args.vlm_mode == "none" and args.ocsb_v2) else ("nobridge" if (args.vlm_mode == "none" and args.no_bridge) else args.vlm_mode)))
     refresh_audits = [dict(step=0, **aud0)]
     metrics_logger = MetricsLogger(args.out_json)
     print(
@@ -975,6 +999,8 @@ def main():
                 if args.joint_head:
                     lg_b, z_b, z_sem_b = model.forward_joint_with_sem(to_batch(aug_b, device))
                     loss_rep = joint_base_supervision_loss(lg_b[mb], yb_t[mb], num_base_head, args.base_replay, focal=args.focal_base_replay, balanced_base=args.balanced_base)
+                    if args.base_lovasz > 0.0:
+                        loss_rep = loss_rep + args.base_lovasz * lovasz_fn(lg_b[mb, :num_base_head], yb_t[mb])
                 else:
                     z_b = model.extract_feat(to_batch(aug_b, device))
                     z_sem_b = None
