@@ -361,3 +361,297 @@ def audit_pseudo_bank(out, p_sp: np.ndarray, sp_gt_all: np.ndarray, u_list: list
         bg_pass=round(100.0 * bg_tot / max(bg_gt, 1), 2),
         active_nv=int((per_tp[1:] + per_fp[1:] > 0).sum()),
     )
+
+
+@torch.no_grad()
+def _topk_mean_sim(z_q: torch.Tensor, z_ref: torch.Tensor, k: int = 16, chunk: int = 4096) -> torch.Tensor:
+    if z_ref.shape[0] == 0:
+        return torch.zeros((z_q.shape[0],), device=z_q.device, dtype=z_q.dtype)
+    k_eff = min(k, z_ref.shape[0])
+    out = torch.empty((z_q.shape[0],), device=z_q.device, dtype=z_q.dtype)
+    for st in range(0, z_q.shape[0], chunk):
+        ed = min(st + chunk, z_q.shape[0])
+        zq = z_q[st:ed]
+        top_s = None
+        for dst in range(0, z_ref.shape[0], chunk):
+            ded = min(dst + chunk, z_ref.shape[0])
+            ct = torch.topk(zq @ z_ref[dst:ded].T, k=min(k_eff, ded - dst), dim=1).values
+            top_s = ct if top_s is None else torch.topk(torch.cat([top_s, ct], dim=1), k=k_eff, dim=1).values
+        out[st:ed] = top_s.mean(dim=1)
+    return out
+
+
+@torch.no_grad()
+def compute_dbase_within_metric(z_db: torch.Tensor, y_db: torch.Tensor, num_base: int) -> torch.Tensor:
+    """Computes legal 40% D_base Within-Class Covariance Metric A = (Sigma_W + lambda I)^{-1/2}.
+
+    Uses finite-sample dimension-to-sample shrinkage lambda = clip(0.25 + 5*D / N_db, 0.25, 0.60)
+    so the exact same formula automatically regularizes both large (ScanNet) and smaller (S3DIS) pools.
+    """
+    z = z_db.float()
+    D = z.shape[1]
+    centered = []
+    for b in range(num_base):
+        mb = y_db == b
+        if int(mb.sum().item()) > 1:
+            zb = z[mb]
+            centered.append(zb - zb.mean(dim=0, keepdim=True))
+    if not centered:
+        return torch.eye(D, device=z.device, dtype=torch.float32)
+    zc = torch.cat(centered, dim=0)
+    n = float(zc.shape[0])
+    cov_w = (zc.T @ zc) / n
+    mu_tr = torch.trace(cov_w) / float(D)
+    eff_sh = float(np.clip(0.25 + (5.0 * float(D)) / max(n, 1.0), 0.25, 0.60))
+    cov_reg = (1.0 - eff_sh) * cov_w + eff_sh * mu_tr * torch.eye(D, device=z.device, dtype=torch.float32)
+    evals, evecs = torch.linalg.eigh(cov_reg)
+    return evecs @ torch.diag(evals.clamp_min(1e-5).rsqrt()) @ evecs.T
+
+
+def _fit_anchored_bn_discriminator(
+    base_pools: list,
+    sup_pools: list,
+    bridge_pools: list,
+    bridge_weights: list,
+    num_base: int,
+    num_novel: int,
+    device: torch.device,
+    br_frac: float = 0.5,
+    steps: int = 160,
+    lr: float = 0.05,
+    wd: float = 1e-2,
+    w_init: torch.Tensor = None,
+    b_init: torch.Tensor = None,
+) -> tuple:
+    """Support-anchored balanced (B+N) cosine discriminator for Counterfactual Bridge EM."""
+    D = base_pools[0].shape[1]
+    if w_init is None:
+        w_list = [
+            F.normalize(p.mean(dim=0), dim=-1) if p.shape[0] > 0 else torch.zeros((D,), device=device)
+            for p in (base_pools + sup_pools)
+        ]
+        W = torch.stack(w_list, dim=0).clone().detach().requires_grad_(True)
+        bias = torch.zeros((num_base + num_novel,), device=device, requires_grad=True)
+    else:
+        W = w_init.clone().detach().requires_grad_(True)
+        bias = b_init.clone().detach().requires_grad_(True)
+
+    opt = torch.optim.AdamW([W, bias], lr=lr, weight_decay=wd)
+    br_probs = []
+    for c in range(num_novel):
+        bw = bridge_weights[c] if (bridge_weights is not None and c < len(bridge_weights)) else None
+        if bw is not None and bw.numel() > 0:
+            p = bw.clamp_min(1e-4)
+            br_probs.append(p / p.sum())
+        else:
+            br_probs.append(None)
+
+    with torch.enable_grad():
+        for _ in range(steps):
+            xs, ys, ws = [], [], []
+            for b in range(num_base):
+                pb = base_pools[b]
+                if pb.shape[0] == 0:
+                    continue
+                k1 = min(64, pb.shape[0])
+                xs.append(pb[torch.randint(0, pb.shape[0], (k1,), device=device)])
+                ys.append(torch.full((k1,), b, dtype=torch.long, device=device))
+                ws.append(torch.ones((k1,), device=device))
+            for c in range(num_novel):
+                ps = sup_pools[c]
+                pbc = bridge_pools[c] if (bridge_pools is not None and c < len(bridge_pools)) else None
+                if pbc is not None and pbc.shape[0] >= 4 and br_frac > 0.0:
+                    k_br = max(4, int(round(64 * br_frac)))
+                    k_sup = 64 - k_br
+                    if ps.shape[0] > 0:
+                        xs.append(ps[torch.randint(0, ps.shape[0], (k_sup,), device=device)])
+                        ys.append(torch.full((k_sup,), num_base + c, dtype=torch.long, device=device))
+                        ws.append(torch.ones((k_sup,), device=device))
+                    if br_probs[c] is not None:
+                        bi = torch.multinomial(br_probs[c], k_br, replacement=True)
+                        wb = bridge_weights[c][bi]
+                    else:
+                        bi = torch.randint(0, pbc.shape[0], (k_br,), device=device)
+                        wb = torch.ones((k_br,), device=device)
+                    xs.append(pbc[bi])
+                    ys.append(torch.full((k_br,), num_base + c, dtype=torch.long, device=device))
+                    ws.append(wb)
+                elif ps.shape[0] > 0:
+                    k1 = min(64, ps.shape[0])
+                    xs.append(ps[torch.randint(0, ps.shape[0], (k1,), device=device)])
+                    ys.append(torch.full((k1,), num_base + c, dtype=torch.long, device=device))
+                    ws.append(torch.ones((k1,), device=device))
+            xb, yb, wb = torch.cat(xs, dim=0), torch.cat(ys, dim=0), torch.cat(ws, dim=0)
+            lg = 12.0 * (F.normalize(xb, dim=-1) @ F.normalize(W, dim=-1).T) + bias
+            ce = F.cross_entropy(lg, yb, reduction="none")
+            loss = (ce * wb).sum() / wb.sum().clamp_min(1e-6)
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+    return F.normalize(W.detach(), dim=-1), bias.detach()
+
+
+def run_ocsb_v2_bridging(
+    z_u: torch.Tensor,
+    val_u: torch.Tensor,
+    z_db: torch.Tensor,
+    y_db: torch.Tensor,
+    z_sfg: torch.Tensor,
+    y_sfg: torch.Tensor,
+    sub_banks: list,
+    neg_sup: dict,
+    num_base: int,
+    num_novel: int,
+    sp_vox_sizes: np.ndarray,
+    edges_per_scene: list = None,
+    offs: list = None,
+    n_em_rounds: int = 2,
+    fg_damp: bool = True,
+    seed: int = 42,
+) -> tuple:
+    """Pure-3D 3D-OCSB v2 (Within-Class Base-Debiased Metric + Counterfactual Bridge EM + 1-Way 3D Edges).
+
+    Returns (p_sp, w_sp, role_sp, out_dict) fully compatible with audit_pseudo_bank & trainer loops.
+    """
+    device = z_u.device
+    R = z_u.shape[0]
+    torch.manual_seed(seed)
+
+    # 1. Legal 40% D_base Within-Class Covariance Metric A = (Sigma_W + lambda I)^{-1/2}
+    A = compute_dbase_within_metric(z_db.to(device), y_db.to(device), num_base)
+
+    def _tr(x: torch.Tensor) -> torch.Tensor:
+        return F.normalize(x.float().to(device) @ A, dim=-1) if x.shape[0] > 0 else x.float().to(device)
+
+    zu = _tr(z_u)
+    zdb_full = _tr(z_db)
+    y_db_dev = y_db.long().to(device)
+    zsfg = _tr(z_sfg)
+    y_sfg_dev = y_sfg.long().to(device)
+    sbs = [_tr(sb) for sb in sub_banks]
+    nsup = {c: _tr(neg_sup[c]) if neg_sup[c].shape[0] > 0 else torch.zeros((0, zu.shape[1]), device=device) for c in range(1, num_novel + 1)}
+    zdb_sub = zdb_full[torch.linspace(0, zdb_full.shape[0] - 1, min(16000, zdb_full.shape[0])).long()] if zdb_full.shape[0] > 0 else zdb_full
+
+    base_pools = [zdb_full[y_db_dev == b] for b in range(num_base)]
+    sup_pools = [zsfg[y_sfg_dev == c] for c in range(1, num_novel + 1)]
+
+    # 2. Initial generalized (B+N) Support+D_base discriminative anchor
+    W_cur, b_cur = _fit_anchored_bn_discriminator(base_pools, sup_pools, None, None, num_base, num_novel, device, br_frac=0.0, steps=180)
+
+    with torch.no_grad():
+        rho_db = _topk_mean_sim(zdb_sub[:min(4000, zdb_sub.shape[0])], zdb_sub, k=17) if zdb_sub.shape[0] > 1 else torch.zeros((1,), device=device)
+        base_hi = float(torch.quantile(rho_db, 0.50).item()) if rho_db.numel() > 0 else 0.85
+        rho_u = _topk_mean_sim(zu, zdb_sub, k=16)
+
+        lg_j0 = 12.0 * (zu @ W_cur.T) + b_cur
+        lg_m0 = torch.cat([torch.logsumexp(lg_j0[:, :num_base], dim=1, keepdim=True), lg_j0[:, num_base:]], dim=1)
+        q0 = F.softmax(lg_m0, dim=1)
+        c0_hat = q0.argmax(dim=1)
+
+    val_np = val_u.detach().cpu().numpy()
+    zu_np = zu.detach().cpu().numpy()
+    rho_np = rho_u.detach().cpu().numpy()
+    last_bridges = {c: torch.zeros((0,), dtype=torch.long, device=device) for c in range(1, num_novel + 1)}
+    last_eta = {c: torch.zeros((0,), device=device) for c in range(1, num_novel + 1)}
+
+    # 3. Counterfactual 3D Omission-Aware Bridge EM (OASB + CSR + 1-Way 3D Physical Edges)
+    for _ in range(n_em_rounds):
+        with torch.no_grad():
+            lg_j = 12.0 * (zu @ W_cur.T) + b_cur
+            lg_m = torch.cat([torch.logsumexp(lg_j[:, :num_base], dim=1, keepdim=True), lg_j[:, num_base:]], dim=1)
+            q_m = F.softmax(lg_m, dim=1)
+            c_m = q_m.argmax(dim=1)
+
+            br_pools, br_wts = [], []
+            for c in range(1, num_novel + 1):
+                idx = torch.nonzero(val_u & (c_m == c) & (q_m[:, c] >= 0.50), as_tuple=False).squeeze(-1)
+                if idx.numel() > 2048:
+                    idx = idx[torch.argsort(q_m[idx, c])[torch.linspace(0, idx.numel() - 1, 2048, device=device).long()]]
+                last_bridges[c] = idx
+                if idx.numel() == 0:
+                    last_eta[c] = torch.zeros((0,), device=device)
+                    br_pools.append(torch.zeros((0, zu.shape[1]), device=device))
+                    br_wts.append(torch.zeros((0,), device=device))
+                    continue
+                z_B = zu[idx]
+                pos_s = (z_B @ sbs[c - 1].T).max(dim=1).values
+                neg_s = rho_u[idx]
+                if nsup[c].shape[0] > 0:
+                    neg_s = torch.maximum(neg_s, _topk_mean_sim(z_B, nsup[c], k=16))
+                cf_risk = neg_s - pos_s
+                last_eta[c] = cf_risk
+                keep = (cf_risk <= torch.quantile(cf_risk, 0.70)) if idx.numel() >= 8 else torch.ones_like(cf_risk, dtype=torch.bool)
+                zk = z_B[keep]
+                wk = q_m[idx[keep], c] * torch.sigmoid((pos_s[keep] - neg_s[keep]) / 0.10)
+                br_pools.append(zk)
+                br_wts.append(wk)
+
+            # One-way 3D physical adjacency omission recovery (gated by D_base manifold density)
+            if edges_per_scene is not None and offs is not None:
+                p_cur_np = np.where(val_np & (c_m.cpu().numpy() > 0), c_m.cpu().numpy(), -1).astype(np.int8)
+                q_np = q_m.cpu().numpy()
+                geo_by_c = [[] for _ in range(num_novel)]
+                for r_i, (src, dst, ncos) in enumerate(edges_per_scene):
+                    if src.size == 0:
+                        continue
+                    st, ed = offs[r_i], offs[r_i + 1]
+                    pl, ql, zl, rl = p_cur_np[st:ed], q_np[st:ed], zu_np[st:ed], rho_np[st:ed]
+                    if not (pl > 0).any():
+                        continue
+                    sim_e = (zl[src] * zl[dst]).sum(axis=1)
+                    ok_e = (sim_e >= 0.72) & (ncos >= 0.40)
+                    if not ok_e.any():
+                        continue
+                    se, de = src[ok_e], dst[ok_e]
+                    for u_n, v_n in ((se, de), (de, se)):
+                        m_g = (pl[u_n] > 0) & (ql[u_n, np.maximum(pl[u_n], 0)] >= 0.60) & (pl[v_n] < 0) & (rl[v_n] < base_hi)
+                        if m_g.any():
+                            for cc_u, vv_n in zip(pl[u_n[m_g]], v_n[m_g]):
+                                geo_by_c[int(cc_u) - 1].append(st + int(vv_n))
+                for c in range(num_novel):
+                    if geo_by_c[c]:
+                        gi = torch.tensor(list(set(geo_by_c[c])), dtype=torch.long, device=device)
+                        br_pools[c] = torch.cat([br_pools[c], zu[gi]], dim=0)
+                        br_wts[c] = torch.cat([br_wts[c], torch.full((gi.numel(),), 0.75, device=device)], dim=0)
+
+        W_cur, b_cur = _fit_anchored_bn_discriminator(
+            base_pools, sup_pools, br_pools, br_wts, num_base, num_novel, device,
+            br_frac=0.5, steps=120, w_init=W_cur, b_init=b_cur,
+        )
+
+    # 4. Final posterior & clean reliability-weighted pseudo-label export
+    with torch.no_grad():
+        lg_jf = 12.0 * (zu @ W_cur.T) + b_cur
+        lg_mf = torch.cat([torch.logsumexp(lg_jf[:, :num_base], dim=1, keepdim=True), lg_jf[:, num_base:]], dim=1)
+        P_bar = F.softmax(lg_mf, dim=1)
+        c_bar_hat = P_bar.argmax(dim=1)
+
+    cb_np = c_bar_hat.cpu().numpy()
+    c0_np = c0_hat.cpu().numpy()
+    pb_np = P_bar.cpu().numpy()
+    p_sp = np.full(R, -1, dtype=np.int8)
+    w_sp = np.zeros(R, dtype=np.float32)
+    role_sp = np.full(R, -1, dtype=np.int8)
+
+    keep_fg = val_np & (cb_np > 0)
+    if keep_fg.any():
+        p_sp[keep_fg] = cb_np[keep_fg].astype(np.int8)
+        w_sp[keep_fg] = pb_np[keep_fg, cb_np[keep_fg]].astype(np.float32)
+        role_sp[keep_fg] = np.where(c0_np[keep_fg] == cb_np[keep_fg], np.int8(1), np.int8(2))
+
+    if fg_damp:
+        cls_vols = [int(sp_vox_sizes[p_sp == c].sum()) for c in range(1, num_novel + 1)]
+        pos_vols = [v for v in cls_vols if v > 0]
+        med_v = float(np.median(pos_vols)) if pos_vols else 0.0
+        if med_v > 0:
+            for c, v in enumerate(cls_vols, start=1):
+                if v > med_v:
+                    w_sp[p_sp == c] *= float(np.sqrt(med_v / float(v)))
+
+    out_dict = dict(
+        c0_hat=c0_hat, c_bar_hat=c_bar_hat, q_R=q0, P_bar=P_bar,
+        bridges=last_bridges, eta=last_eta,
+        w_C=torch.zeros((R, num_novel + 1), device=device),
+        w_B={c: torch.ones((last_bridges[c].numel(),), device=device) for c in range(1, num_novel + 1)},
+    )
+    return p_sp, w_sp, role_sp, out_dict

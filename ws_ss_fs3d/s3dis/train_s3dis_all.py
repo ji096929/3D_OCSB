@@ -50,7 +50,7 @@ from ws_ss_fs3d.methods.prototypes import (
     compute_support_prototypes_eq2,
     build_support_negative_controls_eq8,
 )
-from ws_ss_fs3d.methods.bridging import run_ocsb_bridging, export_sp_pseudo_labels, audit_pseudo_bank
+from ws_ss_fs3d.methods.bridging import run_ocsb_bridging, run_ocsb_v2_bridging, export_sp_pseudo_labels, audit_pseudo_bank
 from ws_ss_fs3d.methods.multimodal import run_mm_ocsb_bridging, run_gfsvl_plus, load_gfsvl_standard, run_centered_ocsb_soft
 from ws_ss_fs3d.methods.ctb import collect_support_sp_samples, run_ctb_bridging
 from ws_ss_fs3d.s3dis.extract_s3dis_cache import sc_to_fname, load_s3dis_raw
@@ -152,6 +152,7 @@ def build_s3dis_step0_bank(
         by_sc.setdefault(it["scene_id"], []).append(it)
     sup_sc_ord = sorted(by_sc.keys())
     z_sl, y_sl, r_sl, vsp_sl, nsp_sl = [], [], [], [], []
+    sup_fg_z0, sup_fg_y0 = [], []
     cls_inst = {c: [] for c in range(1, num_novel + 1)}
     for sc in sup_sc_ord:
         npz = np.load(os.path.join(cache_dir, f"{sc_to_fname(sc)}.npz"))
@@ -175,7 +176,12 @@ def build_s3dis_step0_bank(
             m = ((v_raw == cid) & (v_inst == iid)) if iid >= 0 else (v_raw == cid)
             sup_lbl[m] = n_idx
             if m.any():
-                cls_inst[n_idx].append(F.normalize(zv[torch.from_numpy(np.nonzero(m)[0]).to(device)].mean(dim=0), dim=-1))
+                idx_m = np.nonzero(m)[0]
+                cls_inst[n_idx].append(F.normalize(zv[torch.from_numpy(idx_m).to(device)].mean(dim=0), dim=-1))
+                if args.ocsb_v2:
+                    sub_i = idx_m[np.linspace(0, idx_m.size - 1, min(512, idx_m.size)).astype(int)]
+                    sup_fg_z0.append(zv[torch.from_numpy(sub_i).to(device)])
+                    sup_fg_y0.append(torch.full((sub_i.size,), n_idx, dtype=torch.long, device=device))
         z_sl.append(zv); y_sl.append(torch.from_numpy(sup_lbl).to(device))
         r_sl.append(torch.from_numpy(v_raw.astype(np.int32)).to(device))
         vsp_sl.append(torch.from_numpy(v_sp).to(device)); nsp_sl.append(int(npz["sp_sizes"].shape[0]))
@@ -280,6 +286,25 @@ def build_s3dis_step0_bank(
             sp_vox0, alpha_txt=args.vlm_alpha_txt, fg_damp=(not args.no_fg_damp),
             bg_ratio=args.bg_ratio, no_bridge=(args.method == "mm_nobridge"),
         )
+    elif args.ocsb_v2:
+        assert args.dbase_sp_pt and os.path.isfile(args.dbase_sp_pt), f"Missing --dbase-sp-pt {args.dbase_sp_pt}"
+        dbp0 = torch.load(args.dbase_sp_pt, map_location="cpu", weights_only=False)
+        edges_u = []
+        for sc_e in u_scenes:
+            epz = np.load(os.path.join(cache_dir, f"{sc_to_fname(sc_e)}.npz"))
+            if "edge_src" in epz:
+                edges_u.append((epz["edge_src"].astype(np.int32), epz["edge_dst"].astype(np.int32), epz["edge_normal_cos"].astype(np.float32)))
+            else:
+                edges_u.append((np.zeros(0, np.int32), np.zeros(0, np.int32), np.zeros(0, np.float32)))
+        clut_ctx = dict(edges_per_scene=edges_u)
+        p_sp0, w_sp0, role_sp0, out0 = run_ocsb_v2_bridging(
+            z_u0, val_u0, dbp0["z_sp"].float(), dbp0["y_b"].long(),
+            torch.cat(sup_fg_z0, dim=0), torch.cat(sup_fg_y0, dim=0),
+            sub_banks, neg_0, len(eff_base_ids), num_novel, sp_vox0,
+            edges_per_scene=edges_u, offs=offs, n_em_rounds=(0 if args.no_bridge else 2),
+            fg_damp=(not args.no_fg_damp), seed=42 + args.fold * 10 + args.shot,
+        )
+        del dbp0
     else:
         out0 = run_ocsb_bridging(z_u0, val_u0, p_fg, sub_banks, P_base, neg_0, no_bridge=args.no_bridge)
         p_sp0, w_sp0, role_sp0 = export_sp_pseudo_labels(out0, val_u0, num_novel, sp_vox0, beta_omit=0.5, bg_ratio=args.bg_ratio, abs_prob_weight=True, fg_damp=(not args.no_fg_damp), no_bridge=args.no_bridge)
@@ -326,6 +351,8 @@ def refresh_s3dis_bank(
     D = teacher.feat_dim
     base_sums = torch.zeros((len(base_ids), D), dtype=torch.float64, device=device)
     base_cnts = torch.zeros((len(base_ids),), dtype=torch.float64, device=device)
+    bid_lut_r = {int(b): i for i, b in enumerate(base_ids)}
+    z_db_l, y_db_l = [], []
     for sc in base_rooms:
         z_vox, fidx, raw_seg, _ = extract_sc(sc)
         v_raw = raw_seg[fidx]
@@ -334,6 +361,24 @@ def refresh_s3dis_bank(
             if idx.size > 0:
                 base_sums[bi] += z_vox[torch.from_numpy(idx).to(device)].double().sum(dim=0)
                 base_cnts[bi] += float(idx.size)
+        if args.ocsb_v2:
+            npz_b = np.load(os.path.join(cache_dir, f"{sc_to_fname(sc)}.npz"))
+            v_sp_b = npz_b["sp_ids"][fidx].astype(np.int64)
+            n_sp_b = int(npz_b["sp_sizes"].shape[0])
+            zs_b, vs_b, _ = pool_superpoints_eq1(z_vox, torch.from_numpy(v_sp_b).to(device), n_sp_b)
+            v_b = np.full(v_raw.shape[0], -1, dtype=np.int32)
+            for oid, bi in bid_lut_r.items():
+                v_b[v_raw == oid] = bi
+            tot_b = np.bincount(v_sp_b, minlength=n_sp_b)
+            vb_m = v_b >= 0
+            if vb_m.any():
+                cnts_b = np.zeros((n_sp_b, len(base_ids)), dtype=np.int32)
+                np.add.at(cnts_b, (v_sp_b[vb_m], v_b[vb_m]), 1)
+                maj_b = cnts_b.argmax(axis=1)
+                keep_b = vs_b.cpu().numpy() & (tot_b >= 5) & (cnts_b.max(axis=1) >= 0.8 * tot_b)
+                if keep_b.any():
+                    z_db_l.append(zs_b.cpu()[keep_b])
+                    y_db_l.append(torch.from_numpy(maj_b[keep_b].astype(np.int64)))
     P_base = F.normalize((base_sums / base_cnts.clamp_min(1.0).unsqueeze(1)).float(), dim=-1)
 
     by_sc = {}
@@ -341,6 +386,7 @@ def refresh_s3dis_bank(
         by_sc.setdefault(it["scene_id"], []).append(it)
     sup_sc_ord = sorted(by_sc.keys())
     z_sl, y_sl, r_sl, vsp_sl, nsp_sl = [], [], [], [], []
+    sup_fg_zr, sup_fg_yr = [], []
     cls_inst = {c: [] for c in range(1, num_novel + 1)}
     for sc in sup_sc_ord:
         z_vox, fidx, raw_seg, raw_inst = extract_sc(sc)
@@ -354,7 +400,12 @@ def refresh_s3dis_bank(
             m = ((v_raw == cid) & (v_inst == iid)) if iid >= 0 else (v_raw == cid)
             sup_lbl[m] = n_idx
             if m.any():
-                cls_inst[n_idx].append(F.normalize(z_vox[torch.from_numpy(np.nonzero(m)[0]).to(device)].mean(dim=0), dim=-1))
+                idx_m = np.nonzero(m)[0]
+                cls_inst[n_idx].append(F.normalize(z_vox[torch.from_numpy(idx_m).to(device)].mean(dim=0), dim=-1))
+                if args.ocsb_v2:
+                    sub_i = idx_m[np.linspace(0, idx_m.size - 1, min(512, idx_m.size)).astype(int)]
+                    sup_fg_zr.append(z_vox[torch.from_numpy(sub_i).to(device)])
+                    sup_fg_yr.append(torch.full((sub_i.size,), n_idx, dtype=torch.long, device=device))
         z_sl.append(z_vox); y_sl.append(torch.from_numpy(sup_lbl).to(device)); r_sl.append(torch.from_numpy(v_raw.astype(np.int32)).to(device))
         vsp_sl.append(torch.from_numpy(v_sp).to(device)); nsp_sl.append(int(npz["sp_sizes"].shape[0]))
     p_fg = compute_support_prototypes_eq2(z_sl, y_sl, num_novel + 1, device)[1:]
@@ -459,6 +510,15 @@ def refresh_s3dis_bank(
             sp_vox, alpha_txt=args.vlm_alpha_txt, fg_damp=(not args.no_fg_damp),
             bg_ratio=args.bg_ratio, no_bridge=(args.method == "mm_nobridge"),
         )
+    elif args.ocsb_v2 and z_db_l and sup_fg_zr:
+        edges_r = clut_ctx.get("edges_per_scene") if clut_ctx is not None else None
+        p_sp, w_sp, role_sp, out = run_ocsb_v2_bridging(
+            z_u, val_u, torch.cat(z_db_l, dim=0), torch.cat(y_db_l, dim=0),
+            torch.cat(sup_fg_zr, dim=0), torch.cat(sup_fg_yr, dim=0),
+            sub_banks, neg_ctrl, len(base_ids), num_novel, sp_vox,
+            edges_per_scene=edges_r, offs=offs, n_em_rounds=(0 if args.no_bridge else 2),
+            fg_damp=(not args.no_fg_damp), seed=42 + args.fold * 10 + args.shot,
+        )
     else:
         out = run_ocsb_bridging(z_u, val_u, p_fg, sub_banks, P_base, neg_ctrl, no_bridge=args.no_bridge)
         p_sp, w_sp, role_sp = export_sp_pseudo_labels(out, val_u, num_novel, sp_vox, beta_omit=0.5, bg_ratio=args.bg_ratio, abs_prob_weight=True, fg_damp=(not args.no_fg_damp), no_bridge=args.no_bridge)
@@ -494,6 +554,9 @@ def main():
     ap.add_argument("--lr-head", type=float, default=3e-3)
     ap.add_argument("--no-fg-damp", action="store_true")
     ap.add_argument("--no-bridge", action="store_true")
+    ap.add_argument("--ocsb-v2", action="store_true")
+    ap.add_argument("--dbase-sp-pt", default="")
+    ap.add_argument("--balanced-base", action="store_true")
     ap.add_argument("--layer", default="", choices=["", "dec0", "dec2", "dec0_dec2"])
     ap.add_argument("--refresh-steps", type=int, nargs="*", default=[350])
     ap.add_argument("--base-replay", type=float, default=0.5)
@@ -946,7 +1009,7 @@ def main():
                 if args.joint_head:
                     b_b = to_batch(aug_b, device)
                     lg_b, z_b, z_sem_b = model.forward_joint_with_sem(b_b)
-                    loss_rep = joint_base_supervision_loss(lg_b[mb], yb_t[mb], num_base_head, args.base_replay, focal=args.focal_base_replay)
+                    loss_rep = joint_base_supervision_loss(lg_b[mb], yb_t[mb], num_base_head, args.base_replay, focal=args.focal_base_replay, balanced_base=args.balanced_base)
                     if args.method == "pifs" and ref_teacher is not None:
                         with torch.no_grad():
                             ref_b, _ = ref_teacher.forward_joint(b_b)

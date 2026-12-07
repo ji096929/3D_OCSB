@@ -60,7 +60,7 @@ from ws_ss_fs3d.methods.prototypes import (
     build_support_negative_controls_eq8,
     build_clean_support_multiprotos,
 )
-from ws_ss_fs3d.methods.bridging import run_ocsb_bridging, export_sp_pseudo_labels, audit_pseudo_bank
+from ws_ss_fs3d.methods.bridging import run_ocsb_bridging, run_ocsb_v2_bridging, export_sp_pseudo_labels, audit_pseudo_bank
 from ws_ss_fs3d.methods.multimodal import run_mm_ocsb_bridging, run_gfsvl_plus, load_gfsvl_standard, run_centered_ocsb_soft
 from ws_ss_fs3d.methods.ctb import load_dbase_vlm_superpoints, collect_support_sp_samples, run_ctb_bridging
 
@@ -113,12 +113,14 @@ def refresh_pseudo_bank_from_teacher(
             offset=torch.tensor([coord.shape[0]], dtype=torch.long, device=device),
         ))
 
-    # 1. Adapted 10 base prototypes strictly from 40% D_base
+    # 1. Adapted 10 base prototypes (+ pure-base superpoints for 3D-OCSB v2) strictly from 40% D_base
     base_sums = torch.zeros((len(base_ids), D), dtype=torch.float64, device=device)
     base_cnts = torch.zeros((len(base_ids),), dtype=torch.float64, device=device)
+    bid_lut_r = {int(b): i for i, b in enumerate(base_ids)}
+    z_db_l, y_db_l = [], []
     rng = np.random.default_rng(42)
     with ThreadPoolExecutor(max_workers=2) as ex:
-        for _, c, gc, ft, fidx, raw_seg, _ in ex.map(_load_scene_for_teacher, base_scans):
+        for sc_b, c, gc, ft, fidx, raw_seg, _ in ex.map(_load_scene_for_teacher, base_scans):
             z_vox = extract_feat(c, gc, ft)
             v_raw = raw_seg[fidx]
             for bi, bid in enumerate(base_ids):
@@ -128,6 +130,24 @@ def refresh_pseudo_bank_from_teacher(
                         idx = rng.choice(idx, 400, replace=False)
                     base_sums[bi] += z_vox[torch.from_numpy(idx).to(device)].double().sum(dim=0)
                     base_cnts[bi] += float(idx.size)
+            if args.ocsb_v2:
+                sp_ids_b = np.load(os.path.join(full_cache_fold, "train", f"{sc_b}.npz"))["sp_ids"]
+                v_sp_b = sp_ids_b[fidx].astype(np.int64)
+                n_sp_b = int(sp_ids_b.max()) + 1
+                zs_b, vs_b, _ = pool_superpoints_eq1(z_vox, torch.from_numpy(v_sp_b).to(device), n_sp_b)
+                v_b = np.full(v_raw.shape[0], -1, dtype=np.int32)
+                for oid, bi in bid_lut_r.items():
+                    v_b[v_raw == oid] = bi
+                tot_b = np.bincount(v_sp_b, minlength=n_sp_b)
+                vb_m = v_b >= 0
+                if vb_m.any():
+                    cnts_b = np.zeros((n_sp_b, len(base_ids)), dtype=np.int32)
+                    np.add.at(cnts_b, (v_sp_b[vb_m], v_b[vb_m]), 1)
+                    maj_b = cnts_b.argmax(axis=1)
+                    keep_b = vs_b.cpu().numpy() & (tot_b >= 5) & (cnts_b.max(axis=1) >= 0.8 * tot_b)
+                    if keep_b.any():
+                        z_db_l.append(zs_b.cpu()[keep_b])
+                        y_db_l.append(torch.from_numpy(maj_b[keep_b].astype(np.int64)))
     P10 = F.normalize((base_sums / base_cnts.clamp_min(1.0).unsqueeze(1)).float(), dim=-1)
 
     # 2. Adapted Support S prototypes & clean negative controls N_c
@@ -135,6 +155,7 @@ def refresh_pseudo_bank_from_teacher(
     for it in sp_obj["support"]:
         by_sc.setdefault(it["scene_id"], []).append(it)
     z_sup_l, y_sup_l, r_sup_l, vsp_sup_l, nsp_sup_l = [], [], [], [], []
+    sup_fg_zr, sup_fg_yr = [], []
     cls_inst = {c: [] for c in range(1, num_novel + 1)}
     with ThreadPoolExecutor(max_workers=2) as ex:
         for sc, c, gc, ft, fidx, raw_seg, raw_inst in ex.map(_load_scene_for_teacher, sorted(by_sc.keys())):
@@ -150,7 +171,12 @@ def refresh_pseudo_bank_from_teacher(
                 m = ((v_raw == cid) & (v_inst == iid)) if iid >= 0 else (v_raw == cid)
                 sup_lbl[m] = n_idx
                 if m.any():
-                    cls_inst[n_idx].append(F.normalize(z_vox[torch.from_numpy(np.nonzero(m)[0]).to(device)].mean(dim=0), dim=-1))
+                    idx_m = np.nonzero(m)[0]
+                    cls_inst[n_idx].append(F.normalize(z_vox[torch.from_numpy(idx_m).to(device)].mean(dim=0), dim=-1))
+                    if args.ocsb_v2:
+                        sub_i = idx_m[np.linspace(0, idx_m.size - 1, min(512, idx_m.size)).astype(int)]
+                        sup_fg_zr.append(z_vox[torch.from_numpy(sub_i).to(device)])
+                        sup_fg_yr.append(torch.full((sub_i.size,), n_idx, dtype=torch.long, device=device))
             z_sup_l.append(z_vox)
             y_sup_l.append(torch.from_numpy(sup_lbl).to(device))
             r_sup_l.append(torch.from_numpy(v_raw.astype(np.int32)).to(device))
@@ -275,6 +301,15 @@ def refresh_pseudo_bank_from_teacher(
             fg_damp=(not args.no_fg_damp), no_bridge=(args.vlm_mode == "mm_nobridge"),
         )
         del zvl_u
+    elif args.ocsb_v2 and z_db_l and sup_fg_zr:
+        edges_r = ctb_ctx.get("edges_per_scene") if ctb_ctx is not None else None
+        p_sp, w_sp, role_sp, out = run_ocsb_v2_bridging(
+            z_u, val_u, torch.cat(z_db_l, dim=0), torch.cat(y_db_l, dim=0),
+            torch.cat(sup_fg_zr, dim=0), torch.cat(sup_fg_yr, dim=0),
+            sub_banks, neg_ctrl, len(base_ids), num_novel, sp_vox,
+            edges_per_scene=edges_r, offs=offsets, n_em_rounds=(0 if args.no_bridge else 2),
+            fg_damp=(not args.no_fg_damp), seed=42 + fold * 10 + k_shot,
+        )
     else:
         out = run_ocsb_bridging(z_u, val_u, p_fg, sub_banks, P10, neg_ctrl, no_bridge=args.no_bridge)
         p_sp, w_sp, role_sp = export_sp_pseudo_labels(
@@ -317,6 +352,10 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--abs-prob-weight", action="store_true")
     ap.add_argument("--no-fg-damp", action="store_true")
     ap.add_argument("--no-bridge", action="store_true", help="Leave-one-out ablation: disable OASB+CSR bridging and use direct initial (B+N) prototype predictions.")
+    ap.add_argument("--ocsb-v2", action="store_true", help="Enable Pure-3D 3D-OCSB v2 (Within-Class Base-Debiased Metric + Counterfactual Bridge EM + 1-Way 3D Edges).")
+    ap.add_argument("--dbase-sp-pt", default="", help="Pre-extracted legal 40% D_base superpoint bank .pt for Step-0 3D-OCSB v2.")
+    ap.add_argument("--edge-dir", default="", help="Directory of 3D superpoint adjacency edge .npz files for 1-way 3D omission recovery.")
+    ap.add_argument("--balanced-base", action="store_true", help="Use 50/50 pointwise + per-class balanced base CE inside joint_base_supervision_loss.")
     ap.add_argument("--bg-ratio-init", type=float, default=0.0)
     ap.add_argument("--bg-ratio-refresh", type=float, default=0.0)
     ap.add_argument("--base-replay", type=float, default=0.5)
@@ -406,6 +445,7 @@ def main():
     for it_s in sp_obj["support"]:
         by_sc0.setdefault(it_s["scene_id"], []).append(it_s)
     z_sl, y_sl, r_sl, vsp_sl, nsp_sl = [], [], [], [], []
+    sup_fg_z0, sup_fg_y0 = [], []
     for sc in sup_sc_set:
         it_sc = sup_mem0[sc]
         zv = project_voxels(torch.from_numpy(it_sc["h_vox"].astype(np.float32)).to(device))
@@ -414,7 +454,13 @@ def main():
         sup_lbl[map_raw_to_novel_labels(v_raw, novel_ids) == 0] = 0
         for s_it in by_sc0[sc]:
             cid, iid, n_idx = s_it["orig_class_id"], s_it["instance_id"], s_it["novel_idx"]
-            sup_lbl[((v_raw == cid) & (v_inst == iid)) if iid >= 0 else (v_raw == cid)] = n_idx
+            m_s = ((v_raw == cid) & (v_inst == iid)) if iid >= 0 else (v_raw == cid)
+            sup_lbl[m_s] = n_idx
+            if args.ocsb_v2 and m_s.any():
+                idx_m = np.nonzero(m_s)[0]
+                sub_i = idx_m[np.linspace(0, idx_m.size - 1, min(512, idx_m.size)).astype(int)]
+                sup_fg_z0.append(zv[torch.from_numpy(sub_i).to(device)])
+                sup_fg_y0.append(torch.full((sub_i.size,), n_idx, dtype=torch.long, device=device))
         z_sl.append(zv)
         y_sl.append(torch.from_numpy(sup_lbl).to(device))
         r_sl.append(torch.from_numpy(v_raw.astype(np.int32)).to(device))
@@ -554,6 +600,28 @@ def main():
             bg_ratio=args.bg_ratio_init, no_bridge=(args.vlm_mode == "mm_nobridge"),
         )
         del zvl_u0
+    elif args.ocsb_v2:
+        assert args.dbase_sp_pt and os.path.isfile(args.dbase_sp_pt), f"Missing --dbase-sp-pt {args.dbase_sp_pt}"
+        dbp0 = torch.load(args.dbase_sp_pt, map_location="cpu", weights_only=False)
+        edges_u = None
+        if args.edge_dir and os.path.isdir(args.edge_dir):
+            edges_u = []
+            for sc_e in u_scenes:
+                ep = os.path.join(args.edge_dir, f"{sc_e}.npz")
+                if os.path.isfile(ep):
+                    edz = np.load(ep)
+                    edges_u.append((edz["edge_src"].astype(np.int32), edz["edge_dst"].astype(np.int32), edz["edge_normal_cos"].astype(np.float32)))
+                else:
+                    edges_u.append((np.zeros(0, np.int32), np.zeros(0, np.int32), np.zeros(0, np.float32)))
+        ctb_ctx = dict(edges_per_scene=edges_u)
+        p_sp0, w_sp0, role_sp0, out0 = run_ocsb_v2_bridging(
+            z_u0, val_u0, dbp0["z_sp"].float(), dbp0["y_b"].long(),
+            torch.cat(sup_fg_z0, dim=0), torch.cat(sup_fg_y0, dim=0),
+            sub_banks0, neg_0, len(base_ids), num_novel, sp_vox0,
+            edges_per_scene=edges_u, offs=offs, n_em_rounds=(0 if args.no_bridge else 2),
+            fg_damp=(not args.no_fg_damp), seed=42 + args.fold * 10 + args.shot,
+        )
+        del dbp0
     else:
         out0 = run_ocsb_bridging(z_u0, val_u0, p_fg0, sub_banks0, P10_0, neg_0, no_bridge=args.no_bridge)
         p_sp0, w_sp0, role_sp0 = export_sp_pseudo_labels(
@@ -594,7 +662,7 @@ def main():
     del ck_prep, z_u0, val_u0, out0, neg_0
     torch.cuda.empty_cache()
 
-    run_mode_tag = args.oracle_mode if args.oracle_mode != "none" else ("nobridge" if (args.vlm_mode == "none" and args.no_bridge) else args.vlm_mode)
+    run_mode_tag = args.oracle_mode if args.oracle_mode != "none" else (("ocsb_v2_noem" if args.no_bridge else "ocsb_v2") if (args.vlm_mode == "none" and args.ocsb_v2) else ("nobridge" if (args.vlm_mode == "none" and args.no_bridge) else args.vlm_mode))
     refresh_audits = [dict(step=0, **aud0)]
     metrics_logger = MetricsLogger(args.out_json)
     print(
@@ -906,7 +974,7 @@ def main():
             if mb.any():
                 if args.joint_head:
                     lg_b, z_b, z_sem_b = model.forward_joint_with_sem(to_batch(aug_b, device))
-                    loss_rep = joint_base_supervision_loss(lg_b[mb], yb_t[mb], num_base_head, args.base_replay, focal=args.focal_base_replay)
+                    loss_rep = joint_base_supervision_loss(lg_b[mb], yb_t[mb], num_base_head, args.base_replay, focal=args.focal_base_replay, balanced_base=args.balanced_base)
                 else:
                     z_b = model.extract_feat(to_batch(aug_b, device))
                     z_sem_b = None
