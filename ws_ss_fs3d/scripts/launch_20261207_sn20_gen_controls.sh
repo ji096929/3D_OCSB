@@ -40,8 +40,10 @@ mine_if_needed () {
   if [ ! -f "$ODIR/sp0/scope_adapted.npz" ]; then
     CUDA_VISIBLE_DEVICES=$GPU $PY -u "$REPO/ws_ss_fs3d/baselines/mine_u_pseudo_s1.py" \
       --split-json "$REPO/ws_ss_fs3d/splits_s1/scannet20_s1_f${FOLD}_k${SHOT}.json" \
-      --cache-dir "/6TB/jh/ws_local/data/ws_ss_cache_s1/f${FOLD}" \
-      --out-dir "$ODIR" --layer dec0 --splits 0 --only-baselines \
+      --cache-dir "$ROOT/data/scannet_full_sp/f${FOLD}" \
+      --prep-cache "$ROOT/exp/scannet_prep/prep_f${FOLD}_dec0_dec2.pt" \
+      --edge-dir "$ROOT/data/scannet_edges" \
+      --out-dir "$ODIR" --layer dec0 --splits 0 --only-scope \
       > "$OUT_SC/mine_f${FOLD}_k${SHOT}.log" 2>&1 &
     MINE_PIDS+=($!)
   fi

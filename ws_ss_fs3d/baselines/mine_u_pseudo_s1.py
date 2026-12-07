@@ -525,6 +525,40 @@ def mine_dual_bridge(head_s, s_protos, u_items: list, num_novel: int, device, ta
     )
 
 
+def load_u_superpoints_from_prep(prep_cache: str, edge_dir: str, u_scenes: list, layer: str):
+    """Loads U superpoint features/graphs from compact local prep_cache + edge_dir (zero voxel npz I/O)."""
+    ck = torch.load(prep_cache, map_location="cpu", weights_only=False)
+    sp_cache, u_map = ck["sp_cache"], ck["u_light_map"]
+    items = []
+    for sc in u_scenes:
+        z_sp = sp_cache[sc][0].float()
+        if layer == "dec0":
+            sf = z_sp[:, :64]
+        elif layer == "dec2":
+            sf = z_sp[:, 64:]
+        else:
+            sf = z_sp
+        sf = (sf / sf.norm(dim=-1, keepdim=True).clamp_min(1e-6)).numpy().astype(np.float32)
+        it = u_map[sc]
+        v_sp = it["v_sp"].astype(np.int32)
+        n_sp = int(it["n_sp"])
+        sp_sizes = np.bincount(v_sp, minlength=n_sp).astype(np.int32)
+        ep = os.path.join(edge_dir, f"{sc}.npz") if edge_dir else ""
+        if ep and os.path.isfile(ep):
+            ed = np.load(ep)
+            edge_src, edge_dst = ed["edge_src"].astype(np.int32), ed["edge_dst"].astype(np.int32)
+            edge_contact, edge_ncos = ed["edge_contact"].astype(np.int32), ed["edge_normal_cos"].astype(np.float32)
+        else:
+            edge_src = edge_dst = edge_contact = np.zeros(0, dtype=np.int32)
+            edge_ncos = np.zeros(0, dtype=np.float32)
+        items.append(dict(
+            scene_id=sc, n_vox=int(v_sp.shape[0]), sp_feat=sf, sp_sizes=sp_sizes,
+            v_sp_ids=v_sp, v_gt=it["v_gt"].astype(np.int16),
+            edge_src=edge_src, edge_dst=edge_dst, edge_contact=edge_contact, edge_normal_cos=edge_ncos,
+        ))
+    return items
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--split-json", required=True)
@@ -533,6 +567,9 @@ def main():
     ap.add_argument("--layer", default="dec0")
     ap.add_argument("--splits", type=int, nargs="+", default=[0, 1, 2, 3, 4])
     ap.add_argument("--only-baselines", action="store_true", help="Only mine attmpti_3d, gfsvl_3d, scope_adapted (skips point_conf & dual_bridge for 4x speedup)")
+    ap.add_argument("--only-scope", action="store_true", help="Only mine scope_adapted & attmpti_3d (superpoint-only, compatible with --prep-cache)")
+    ap.add_argument("--prep-cache", default="", help="Optional prep_f*_dec0_dec2.pt providing U superpoint features locally")
+    ap.add_argument("--edge-dir", default="", help="Optional scannet_edges directory providing superpoint adjacency edges")
     args = ap.parse_args()
 
     cfg = json.load(open(args.split_json, "r", encoding="utf-8"))
@@ -548,7 +585,10 @@ def main():
         print(f"\n[Mine S1] {os.path.basename(args.split_json)} split={sp_id} U_scans={len(u_scenes)}", flush=True)
 
         s_x, s_y = load_support_voxels("scannet20", args.cache_dir, sp_obj, novel_ids, args.layer)
-        u_items = load_u_superpoints_light(args.cache_dir, u_scenes, novel_ids, args.layer)
+        if args.prep_cache:
+            u_items = load_u_superpoints_from_prep(args.prep_cache, args.edge_dir, u_scenes, args.layer)
+        else:
+            u_items = load_u_superpoints_light(args.cache_dir, u_scenes, novel_ids, args.layer)
 
         s_protos = np.zeros((num_novel + 1, s_x.shape[1]), dtype=np.float32)
         for c in range(num_novel + 1):
@@ -563,16 +603,17 @@ def main():
 
         banks = {}
         t_m = time.time()
-        if not args.only_baselines:
+        if not args.only_baselines and not args.only_scope:
             banks["point_conf"] = mine_point_conf(head_s, args.cache_dir, u_items, args.layer, device)
             print(f"    point_conf {time.time()-t_m:.1f}s", flush=True); t_m = time.time()
         banks["attmpti_3d"] = mine_attmpti_3d(s_x, s_y, u_items, num_novel, device)
         print(f"    attmpti_3d {time.time()-t_m:.1f}s", flush=True); t_m = time.time()
-        banks["gfsvl_3d"] = mine_gfsvl_3d(s_x, s_y, args.cache_dir, u_items, num_novel, args.layer, device)
-        print(f"    gfsvl_3d {time.time()-t_m:.1f}s", flush=True); t_m = time.time()
+        if not args.only_scope:
+            banks["gfsvl_3d"] = mine_gfsvl_3d(s_x, s_y, args.cache_dir, u_items, num_novel, args.layer, device)
+            print(f"    gfsvl_3d {time.time()-t_m:.1f}s", flush=True); t_m = time.time()
         banks["scope_adapted"] = mine_scope_adapted(head_s, s_protos, u_items, num_novel, device)
         print(f"    scope_adapted {time.time()-t_m:.1f}s", flush=True); t_m = time.time()
-        if not args.only_baselines:
+        if not args.only_baselines and not args.only_scope:
             p_feat, p_spat, p_dual = mine_dual_bridge(head_s, s_protos, u_items, num_novel, device)
             print(f"    dual_bridge {time.time()-t_m:.1f}s", flush=True)
             banks["feat_bridge"] = p_feat
