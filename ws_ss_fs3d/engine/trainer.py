@@ -60,7 +60,7 @@ from ws_ss_fs3d.methods.prototypes import (
     build_clean_support_multiprotos,
 )
 from ws_ss_fs3d.methods.bridging import run_ocsb_bridging, export_sp_pseudo_labels, audit_pseudo_bank
-from ws_ss_fs3d.methods.multimodal import run_mm_ocsb_bridging, run_gfsvl_plus, load_gfsvl_standard
+from ws_ss_fs3d.methods.multimodal import run_mm_ocsb_bridging, run_gfsvl_plus, load_gfsvl_standard, run_centered_ocsb_soft
 from ws_ss_fs3d.methods.ctb import load_dbase_vlm_superpoints, collect_support_sp_samples, run_ctb_bridging
 
 
@@ -208,6 +208,27 @@ def refresh_pseudo_bank_from_teacher(
         if args.joint_head and not args.ctb_hard_labels:
             sp_prob_bank = {sc: P_joint[offsets[i]:offsets[i + 1]].copy() for i, sc in enumerate(u_scans)}
         del zvl_u, X3_sup, Xvl_sup, y_sup, X3_neg, Xvl_neg, P_joint
+    elif vlm_pack is not None and args.vlm_mode in ("ocsb_soft", "nobridge_soft"):
+        zvl_u = torch.cat([vlm_pack["sp_vlm"][sc].float() for sc in u_scans], dim=0).to(device)
+        sup_sc_ord = sorted(by_sc.keys())
+        _, _, _, X3_neg, Xvl_neg = collect_support_sp_samples(
+            sup_sc_ord, z_sup_l, y_sup_l, vsp_sup_l, nsp_sup_l,
+            vlm_pack["sp_vlm"], len(base_ids), num_novel, device,
+        )
+        P_joint, p_sp, w_sp, role_sp = run_centered_ocsb_soft(
+            z_u, zvl_u, val_u, p_fg, sub_banks, P10,
+            vlm_pack["sup_glob_vl"][(fold, k_shot)].to(device),
+            [t.to(device) for t in vlm_pack["sup_inst_vl"][(fold, k_shot)]],
+            vlm_pack["P_vl_base"][fold].to(device),
+            vlm_pack["T20"][base_ids].to(device),
+            vlm_pack["T20"][novel_ids].to(device),
+            X3_neg, Xvl_neg,
+            alpha_txt=args.vlm_alpha_txt, shot=k_shot,
+            no_bridge=(args.vlm_mode == "nobridge_soft"),
+        )
+        if args.joint_head and not args.ctb_hard_labels:
+            sp_prob_bank = {sc: P_joint[offsets[i]:offsets[i + 1]].copy() for i, sc in enumerate(u_scans)}
+        del zvl_u, X3_neg, Xvl_neg, P_joint
     elif vlm_pack is not None and args.vlm_mode in ("mm_ocsb", "mm_nobridge"):
         zvl_u = torch.cat([vlm_pack["sp_vlm"][sc].float() for sc in u_scans], dim=0).to(device)
         p_sp, w_sp, role_sp, out = run_mm_ocsb_bridging(
@@ -275,7 +296,7 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--refresh-steps", type=int, nargs="*", default=[350])
     ap.add_argument("--dbase-sample", type=int, default=120)
     ap.add_argument("--vlm-pack", default="")
-    ap.add_argument("--vlm-mode", default="none", choices=["none", "gfsvl", "gfsvl_plus", "mm_nobridge", "mm_ocsb", "ctb3d"])
+    ap.add_argument("--vlm-mode", default="none", choices=["none", "gfsvl", "gfsvl_plus", "mm_nobridge", "mm_ocsb", "ctb3d", "ocsb_soft", "nobridge_soft"])
     ap.add_argument("--vlm-alpha-txt", type=float, default=0.6)
     ap.add_argument("--joint-head", action="store_true", help="Use unified (B + N)-class semantic head instead of collapsed (N + 1) head.")
     ap.add_argument("--dual-head", action="store_true", help="Enable pure-3D dual-space hallucinated semantic mirror head at train & test time.")
@@ -385,11 +406,7 @@ def main():
     sup_cls_w = None
     bad_1s_classes = set()
     sem_scale_init = None
-    if args.vlm_mode == "ctb3d" and vlm_pack is not None:
-        zvl_db_cpu, y_db_cpu = load_dbase_vlm_superpoints(
-            d_base_rooms, base_ids, args.full_cache_dir, vlm_pack, scannet_train_dir, max_scans=160,
-        )
-        ctb_ctx = dict(zvl_db=zvl_db_cpu, y_db=y_db_cpu)
+    if args.vlm_mode in ("ctb3d", "ocsb_soft", "nobridge_soft") and vlm_pack is not None:
         zvl_u0 = torch.cat([vlm_pack["sp_vlm"][sc].float() for sc in u_scenes], dim=0).to(device)
         X3_sup0, Xvl_sup0, y_sup0, X3_neg0, Xvl_neg0 = collect_support_sp_samples(
             sup_sc_set, z_sl, y_sl, vsp_sl, nsp_sl, vlm_pack["sp_vlm"], len(base_ids), num_novel, device,
@@ -398,18 +415,34 @@ def main():
         Pvl_bg0 = F.normalize(vlm_pack["P_vl_base"][args.fold].float().to(device), dim=-1)
         Tn0 = F.normalize(vlm_pack["T20"][novel_ids].float().to(device), dim=-1)
         txt_margin0 = (pvl_fg0 * Tn0).sum(dim=-1) - (Pvl_bg0 @ Tn0.T).max(dim=0).values
-        P_joint0, p_sp0, w_sp0, role_sp0 = run_ctb_bridging(
-            z_u0, zvl_u0, val_u0, offs, p_fg0, sub_banks0, P10_0,
-            vlm_pack["sup_glob_vl"][(args.fold, args.shot)].to(device),
-            [t.to(device) for t in vlm_pack["sup_inst_vl"][(args.fold, args.shot)]],
-            vlm_pack["P_vl_base"][args.fold].to(device),
-            vlm_pack["T20"][base_ids].to(device), vlm_pack["T20"][novel_ids].to(device),
-            X3_sup0, Xvl_sup0, y_sup0, X3_neg0, Xvl_neg0,
-            zvl_db_cpu.to(device), y_db_cpu.to(device),
-            alpha_txt=args.vlm_alpha_txt, temp_init=args.ctb_temp,
-            use_mlp=(not args.ctb_no_mlp), use_diff=(not args.ctb_no_diff),
-            shot=args.shot,
-        )
+        if args.vlm_mode == "ctb3d":
+            zvl_db_cpu, y_db_cpu = load_dbase_vlm_superpoints(
+                d_base_rooms, base_ids, args.full_cache_dir, vlm_pack, scannet_train_dir, max_scans=160,
+            )
+            ctb_ctx = dict(zvl_db=zvl_db_cpu, y_db=y_db_cpu)
+            P_joint0, p_sp0, w_sp0, role_sp0 = run_ctb_bridging(
+                z_u0, zvl_u0, val_u0, offs, p_fg0, sub_banks0, P10_0,
+                vlm_pack["sup_glob_vl"][(args.fold, args.shot)].to(device),
+                [t.to(device) for t in vlm_pack["sup_inst_vl"][(args.fold, args.shot)]],
+                vlm_pack["P_vl_base"][args.fold].to(device),
+                vlm_pack["T20"][base_ids].to(device), vlm_pack["T20"][novel_ids].to(device),
+                X3_sup0, Xvl_sup0, y_sup0, X3_neg0, Xvl_neg0,
+                zvl_db_cpu.to(device), y_db_cpu.to(device),
+                alpha_txt=args.vlm_alpha_txt, temp_init=args.ctb_temp,
+                use_mlp=(not args.ctb_no_mlp), use_diff=(not args.ctb_no_diff),
+                shot=args.shot,
+            )
+        else:
+            P_joint0, p_sp0, w_sp0, role_sp0 = run_centered_ocsb_soft(
+                z_u0, zvl_u0, val_u0, p_fg0, sub_banks0, P10_0,
+                vlm_pack["sup_glob_vl"][(args.fold, args.shot)].to(device),
+                [t.to(device) for t in vlm_pack["sup_inst_vl"][(args.fold, args.shot)]],
+                vlm_pack["P_vl_base"][args.fold].to(device),
+                vlm_pack["T20"][base_ids].to(device), vlm_pack["T20"][novel_ids].to(device),
+                X3_neg0, Xvl_neg0,
+                alpha_txt=args.vlm_alpha_txt, shot=args.shot,
+                no_bridge=(args.vlm_mode == "nobridge_soft"),
+            )
         # Only damp a 1-shot support class if its visual prototype has negative text margin and low coverage
         if args.shot == 1:
             sup_w_list = []

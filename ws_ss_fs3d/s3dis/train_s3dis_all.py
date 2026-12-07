@@ -50,7 +50,7 @@ from ws_ss_fs3d.methods.prototypes import (
     build_support_negative_controls_eq8,
 )
 from ws_ss_fs3d.methods.bridging import run_ocsb_bridging, export_sp_pseudo_labels, audit_pseudo_bank
-from ws_ss_fs3d.methods.multimodal import run_mm_ocsb_bridging, run_gfsvl_plus, load_gfsvl_standard
+from ws_ss_fs3d.methods.multimodal import run_mm_ocsb_bridging, run_gfsvl_plus, load_gfsvl_standard, run_centered_ocsb_soft
 from ws_ss_fs3d.methods.ctb import collect_support_sp_samples, run_ctb_bridging
 from ws_ss_fs3d.s3dis.extract_s3dis_cache import sc_to_fname, load_s3dis_raw
 
@@ -190,33 +190,48 @@ def build_s3dis_step0_bank(
 
     out0, sp_prob_bank, clut_ctx, trans_p3_nv = None, None, None, None
     eff_base_ids = list(base_ids)
-    if args.method == "ctb3d" and vlm_pack is not None:
+    if args.method in ("ctb3d", "ocsb_soft", "nobridge_soft") and vlm_pack is not None:
         zvl_u0 = torch.cat([vlm_pack["sp_vlm"][sc].float() for sc in u_scenes], dim=0).to(device)
-        zvl_db, y_db = vlm_pack["dbase_vlm_sp"][args.fold]
         Pvl_bg = vlm_pack["P_vl_base"][args.fold].float().to(device)
-        if args.use_clutter_bg and args.joint_head and d_base_rooms and (12 not in eff_base_ids) and (12 not in novel_ids):
-            p3_clut, pvl_clut, clut_vlm = build_s3dis_clutter_dbase(d_base_rooms, cache_dir, s3dis_root, vlm_pack, device)
-            P_base = torch.cat([P_base, p3_clut], dim=0)
-            Pvl_bg = torch.cat([Pvl_bg, pvl_clut], dim=0)
-            zvl_db = torch.cat([zvl_db.float(), clut_vlm], dim=0)
-            y_db = torch.cat([y_db.long(), torch.full((clut_vlm.shape[0],), len(eff_base_ids), dtype=torch.long)], dim=0)
-            eff_base_ids = eff_base_ids + [12]
-            clut_ctx = dict(pvl_clut=pvl_clut.cpu(), clut_vlm=clut_vlm, eff_base_ids=eff_base_ids)
         X3_sup, Xvl_sup, y_sup, X3_neg, Xvl_neg = collect_support_sp_samples(
             sup_sc_ord, z_sl, y_sl, vsp_sl, nsp_sl, vlm_pack["sp_vlm"], len(eff_base_ids), num_novel, device,
         )
-        P_joint0, p_sp0, w_sp0, role_sp0 = run_ctb_bridging(
-            z_u0, zvl_u0, val_u0, offs, p_fg, sub_banks, P_base,
-            vlm_pack["sup_glob_vl"][(args.fold, args.shot)].to(device),
-            [t.to(device) for t in vlm_pack["sup_inst_vl"][(args.fold, args.shot)]],
-            Pvl_bg,
-            vlm_pack["T20"][eff_base_ids].to(device), vlm_pack["T20"][novel_ids].to(device),
-            X3_sup, Xvl_sup, y_sup, X3_neg, Xvl_neg,
-            zvl_db.float().to(device), y_db.to(device),
-            alpha_txt=args.vlm_alpha_txt, temp_init=args.ctb_temp,
-            use_mlp=(not args.ctb_no_mlp), use_diff=(not args.ctb_no_diff),
-            shot=args.shot,
-        )
+        if args.method == "ctb3d":
+            zvl_db, y_db = vlm_pack["dbase_vlm_sp"][args.fold]
+            if args.use_clutter_bg and args.joint_head and d_base_rooms and (12 not in eff_base_ids) and (12 not in novel_ids):
+                p3_clut, pvl_clut, clut_vlm = build_s3dis_clutter_dbase(d_base_rooms, cache_dir, s3dis_root, vlm_pack, device)
+                P_base = torch.cat([P_base, p3_clut], dim=0)
+                Pvl_bg = torch.cat([Pvl_bg, pvl_clut], dim=0)
+                zvl_db = torch.cat([zvl_db.float(), clut_vlm], dim=0)
+                y_db = torch.cat([y_db.long(), torch.full((clut_vlm.shape[0],), len(eff_base_ids), dtype=torch.long)], dim=0)
+                eff_base_ids = eff_base_ids + [12]
+                clut_ctx = dict(pvl_clut=pvl_clut.cpu(), clut_vlm=clut_vlm, eff_base_ids=eff_base_ids)
+                X3_sup, Xvl_sup, y_sup, X3_neg, Xvl_neg = collect_support_sp_samples(
+                    sup_sc_ord, z_sl, y_sl, vsp_sl, nsp_sl, vlm_pack["sp_vlm"], len(eff_base_ids), num_novel, device,
+                )
+            P_joint0, p_sp0, w_sp0, role_sp0 = run_ctb_bridging(
+                z_u0, zvl_u0, val_u0, offs, p_fg, sub_banks, P_base,
+                vlm_pack["sup_glob_vl"][(args.fold, args.shot)].to(device),
+                [t.to(device) for t in vlm_pack["sup_inst_vl"][(args.fold, args.shot)]],
+                Pvl_bg,
+                vlm_pack["T20"][eff_base_ids].to(device), vlm_pack["T20"][novel_ids].to(device),
+                X3_sup, Xvl_sup, y_sup, X3_neg, Xvl_neg,
+                zvl_db.float().to(device), y_db.to(device),
+                alpha_txt=args.vlm_alpha_txt, temp_init=args.ctb_temp,
+                use_mlp=(not args.ctb_no_mlp), use_diff=(not args.ctb_no_diff),
+                shot=args.shot,
+            )
+        else:
+            P_joint0, p_sp0, w_sp0, role_sp0 = run_centered_ocsb_soft(
+                z_u0, zvl_u0, val_u0, p_fg, sub_banks, P_base,
+                vlm_pack["sup_glob_vl"][(args.fold, args.shot)].to(device),
+                [t.to(device) for t in vlm_pack["sup_inst_vl"][(args.fold, args.shot)]],
+                Pvl_bg,
+                vlm_pack["T20"][eff_base_ids].to(device), vlm_pack["T20"][novel_ids].to(device),
+                X3_neg, Xvl_neg,
+                alpha_txt=args.vlm_alpha_txt, shot=args.shot,
+                no_bridge=(args.method == "nobridge_soft"),
+            )
         if args.joint_head:
             sp_prob_bank = {sc: P_joint0[offs[i]:offs[i + 1]].copy() for i, sc in enumerate(u_scenes)}
             P_nv_t = torch.from_numpy(P_joint0[:, len(eff_base_ids):].astype(np.float32)).to(device)
@@ -241,6 +256,24 @@ def build_s3dis_step0_bank(
             vlm_pack["T20"][base_ids].to(device), vlm_pack["T20"][novel_ids].to(device),
             offs, sp_vox0, alpha_txt=args.vlm_alpha_txt, bg_ratio=args.bg_ratio,
         )
+    elif args.method in ("ocsb_soft", "nobridge_soft") and vlm_pack is not None:
+        zvl_u = torch.cat([vlm_pack["sp_vlm"][sc].float() for sc in u_scenes], dim=0).to(device)
+        Pvl_bg = vlm_pack["P_vl_base"][args.fold].float().to(device)
+        _, _, _, X3_neg, Xvl_neg = collect_support_sp_samples(
+            sup_sc_ord, z_sl, y_sl, vsp_sl, nsp_sl, vlm_pack["sp_vlm"], len(base_ids), num_novel, device,
+        )
+        P_joint, p_sp, w_sp, role_sp = run_centered_ocsb_soft(
+            z_u, zvl_u, val_u, p_fg, sub_banks, P_base,
+            vlm_pack["sup_glob_vl"][(args.fold, args.shot)].to(device),
+            [t.to(device) for t in vlm_pack["sup_inst_vl"][(args.fold, args.shot)]],
+            Pvl_bg,
+            vlm_pack["T20"][base_ids].to(device), vlm_pack["T20"][novel_ids].to(device),
+            X3_neg, Xvl_neg,
+            alpha_txt=args.vlm_alpha_txt, shot=args.shot,
+            no_bridge=(args.method == "nobridge_soft"),
+        )
+        if args.joint_head:
+            sp_prob_bank = {sc: P_joint[offs[i]:offs[i + 1]].copy() for i, sc in enumerate(u_scenes)}
     elif args.method in ("mm_ocsb", "mm_nobridge") and vlm_pack is not None:
         zvl_u0 = torch.cat([vlm_pack["sp_vlm"][sc].float() for sc in u_scenes], dim=0).to(device)
         p_sp0, w_sp0, role_sp0, out0 = run_mm_ocsb_bridging(
@@ -373,6 +406,24 @@ def refresh_s3dis_bank(
         )
         if args.joint_head:
             sp_prob_bank = {sc: P_joint[offs[i]:offs[i + 1]].copy() for i, sc in enumerate(u_scenes)}
+    elif args.method in ("ocsb_soft", "nobridge_soft") and vlm_pack is not None:
+        zvl_u = torch.cat([vlm_pack["sp_vlm"][sc].float() for sc in u_scenes], dim=0).to(device)
+        Pvl_bg = vlm_pack["P_vl_base"][args.fold].float().to(device)
+        _, _, _, X3_neg, Xvl_neg = collect_support_sp_samples(
+            sup_sc_ord, z_sl, y_sl, vsp_sl, nsp_sl, vlm_pack["sp_vlm"], len(base_ids), num_novel, device,
+        )
+        P_joint, p_sp, w_sp, role_sp = run_centered_ocsb_soft(
+            z_u, zvl_u, val_u, p_fg, sub_banks, P_base,
+            vlm_pack["sup_glob_vl"][(args.fold, args.shot)].to(device),
+            [t.to(device) for t in vlm_pack["sup_inst_vl"][(args.fold, args.shot)]],
+            Pvl_bg,
+            vlm_pack["T20"][base_ids].to(device), vlm_pack["T20"][novel_ids].to(device),
+            X3_neg, Xvl_neg,
+            alpha_txt=args.vlm_alpha_txt, shot=args.shot,
+            no_bridge=(args.method == "nobridge_soft"),
+        )
+        if args.joint_head:
+            sp_prob_bank = {sc: P_joint[offs[i]:offs[i + 1]].copy() for i, sc in enumerate(u_scenes)}
     elif args.method in ("mm_ocsb", "mm_nobridge") and vlm_pack is not None:
         zvl_u = torch.cat([vlm_pack["sp_vlm"][sc].float() for sc in u_scenes], dim=0).to(device)
         p_sp, w_sp, role_sp, out = run_mm_ocsb_bridging(
@@ -399,7 +450,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--method", required=True, choices=[
         "s_only", "fixmatch_3d", "freematch_3d", "attmpti_3d", "gfsvl_3d", "scope_adapted",
-        "oracle", "ocsb_v3", "gfsvl", "gfsvl_plus", "mm_nobridge", "mm_ocsb", "ctb3d",
+        "oracle", "ocsb_v3", "gfsvl", "gfsvl_plus", "mm_nobridge", "mm_ocsb", "ctb3d", "ocsb_soft", "nobridge_soft",
     ])
     ap.add_argument("--fold", type=int, required=True, choices=[0, 1])
     ap.add_argument("--shot", type=int, required=True, choices=[1, 5])
@@ -447,7 +498,7 @@ def main():
     args = ap.parse_args()
 
     t0 = time.time()
-    is_mm = args.method in ("gfsvl", "gfsvl_plus", "mm_nobridge", "mm_ocsb", "ctb3d")
+    is_mm = args.method in ("gfsvl", "gfsvl_plus", "mm_nobridge", "mm_ocsb", "ctb3d", "ocsb_soft", "nobridge_soft")
     layer = "dec0_dec2" if (args.method == "ocsb_v3" or is_mm or args.joint_head) else "dec0"
     cfg = json.load(open(args.split_json, "r", encoding="utf-8"))
     novel_ids, novel_names, base_ids = cfg["novel_ids"], cfg["novel_names"], cfg["base_ids"]
@@ -482,7 +533,7 @@ def main():
     sup_cls_w = None
     bad_1s_classes = set()
     sem_scale_init = None
-    if args.method == "ctb3d" and vlm_pack is not None:
+    if args.method in ("ctb3d", "ocsb_soft", "nobridge_soft") and vlm_pack is not None:
         pvl_fg0 = F.normalize(vlm_pack["sup_glob_vl"][(args.fold, args.shot)].float(), dim=-1)
         Pvl_bg0 = F.normalize(vlm_pack["P_vl_base"][args.fold].float(), dim=-1)
         if clut_ctx is not None:
@@ -492,7 +543,7 @@ def main():
         sem_scale_init = torch.full((len(eff_base_ids) + num_novel,), 8.0, dtype=torch.float32)
         for c_i in range(num_novel):
             if float(txt_margin0[c_i].item()) < 0.0:
-                sem_scale_init[len(eff_base_ids) + c_i] = 3.0
+                sem_scale_init[len(eff_base_ids) + c_i] = 4.0
 
     sup_scenes = prepare_s3dis_support(args.s3dis_root, sp_obj, novel_ids)
     val_cache = preload_s3dis_val(args.s3dis_root, val_scenes, novel_ids, grid_size=args.grid_size)
@@ -583,7 +634,7 @@ def main():
         print(f"  [CTB_MIX] Extracted {n_mix_i} compact support instances across {n_mix_c}/{num_novel} classes", flush=True)
     fm_tau, fm_p = 0.85, np.full(num_novel + 1, 1.0 / (num_novel + 1), dtype=np.float64)
     u_order, u_ptr, u_ctr = rng.permutation(len(u_scenes)), 0, 0
-    refresh_set = set(args.refresh_steps) if args.method in ("ocsb_v3", "mm_ocsb", "mm_nobridge", "ctb3d") else set()
+    refresh_set = set(args.refresh_steps) if args.method in ("ocsb_v3", "mm_ocsb", "mm_nobridge", "ctb3d", "ocsb_soft", "nobridge_soft") else set()
     eval_history, refresh_audits = [], ([dict(step=0, **aud0)] if aud0 is not None else [])
     t_tr = time.time()
     acc_tot = acc_sup = acc_u = acc_bg = acc_elr = acc_orth = 0.0

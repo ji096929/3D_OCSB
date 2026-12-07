@@ -2,6 +2,7 @@
 
 > **更新日期**：2026-12-07 | **唯一开发仓库**：`E:\files\matser_stage\experiment\3D_OCSB`（分支 **`feat/ws-ss-fs3d`**）
 > 本页只保留“离开对话框后 1 分钟内自主同步、跑实验、看全部结果”所需的全部核心信息。
+> **必读长期台账（有效机制 + 已证伪失败教训，防止压缩后重复踩坑）**：`ws_ss_fs3d/docs/EXPERIMENTS_AND_LESSONS.md`
 
 ---
 
