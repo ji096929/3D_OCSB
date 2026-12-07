@@ -21,7 +21,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from ws_ss_fs3d.methods.prototypes import pool_superpoints_eq1
+from ws_ss_fs3d.methods.prototypes import pool_superpoints_eq1, score_fg_local_global
 
 
 def load_dbase_vlm_superpoints(
@@ -143,27 +143,34 @@ def compute_dual_init_scores(
     T_n: torch.Tensor,
     alpha_txt: float = 0.6,
     tau: float = 0.15,
-) -> torch.Tensor:
-    """Memory-efficient variance-matched (B + N)-class initial dual-space scores without 704d allocation."""
-    sv_b = (0.5 * (z3_u @ P3_bg.T + zvl_u @ Pvl_bg.T)) / tau
-    fg_cols = []
-    for c in range(p3_fg.shape[0]):
-        sim_g = 0.5 * (z3_u @ p3_fg[c] + zvl_u @ pvl_fg[c])
-        b3, bv = sb3[c], sbvl[c]
-        if b3.shape[0] == bv.shape[0] and b3.shape[0] > 1:
-            sim_k = 0.5 * (z3_u @ b3.T + zvl_u @ bv.T)
-            att = F.softmax(sim_k / tau, dim=1)
-            fg_cols.append((0.5 * sim_g + 0.5 * (att * sim_k).sum(dim=1)) / tau)
-        else:
-            fg_cols.append(sim_g / tau)
-    sv = torch.cat([sv_b, torch.stack(fg_cols, dim=1)], dim=1)
+    target_gap_3d: float = None,
+    base_3d_shift: float = 0.0,
+    sc_t_fixed: float = None,
+    return_stats: bool = False,
+):
+    """Decoupled 3D + VLM multi-prototype visual & variance-matched CLIP text (B + N)-class scorer."""
+    s3_b = (z3_u @ P3_bg.T) / tau
+    s3_f = score_fg_local_global(z3_u, p3_fg, sb3, tau=tau, tau_p=tau)
+    gap_3d = float(s3_b[val_u].mean().item() - s3_f[val_u].mean().item()) if val_u.any() else 0.0
+    shift_3d = (gap_3d - float(target_gap_3d)) if (target_gap_3d is not None and val_u.any()) else float(base_3d_shift)
+    s3_b_adj = s3_b - shift_3d
+
+    svl_b = (zvl_u @ Pvl_bg.T) / tau
+    svl_f = score_fg_local_global(zvl_u, pvl_fg, sbvl, tau=tau, tau_p=tau)
+    sv = 0.5 * torch.cat([s3_b_adj, s3_f], dim=1) + 0.5 * torch.cat([svl_b, svl_f], dim=1)
     st = torch.cat([zvl_u @ T_b.T, zvl_u @ T_n.T], dim=1)
-    sc_t = float(
-        (sv - sv.mean(dim=1, keepdim=True))[val_u].std().item()
-        / max(1e-6, (st - st.mean(dim=1, keepdim=True))[val_u].std().item())
-    )
+    if sc_t_fixed is None:
+        sc_t = float(
+            (sv - sv.mean(dim=1, keepdim=True))[val_u].std().item()
+            / max(1e-6, (st - st.mean(dim=1, keepdim=True))[val_u].std().item())
+        )
+    else:
+        sc_t = float(sc_t_fixed)
     st_m = (st - st.mean(dim=1, keepdim=True)) * sc_t + sv.mean(dim=1, keepdim=True)
-    return (1.0 - alpha_txt) * sv + alpha_txt * st_m
+    s0 = (1.0 - alpha_txt) * sv + alpha_txt * st_m
+    if return_stats:
+        return s0, st_m, dict(gap_3d=gap_3d, shift_3d=shift_3d, sc_t=sc_t)
+    return s0
 
 
 @torch.no_grad()

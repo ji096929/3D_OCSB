@@ -367,7 +367,7 @@ def run_centered_ocsb_soft(
     tau: float = 0.15,
     kappa: float = 1.0,
     neg_quantile: float = 0.999,
-    top_k_neg: int = 8,
+    top_k_neg: int = 32,
     top_k_bridge: int = 16,
     max_bridges: int = 1536,
     shot: int = 1,
@@ -378,21 +378,28 @@ def run_centered_ocsb_soft(
     zvl_db: torch.Tensor = None,
     y_db: torch.Tensor = None,
     prob_affine: bool = True,
+    sharpen_gamma: float = 2.0,
+    target_gap_3d: float = None,
+    out_stats: dict = None,
 ) -> tuple:
-    """Centered Counterfactual OCSB outputting calibrated (B+N)-class soft posteriors P_bar (zero MLP).
+    """Centered Probability-Space Counterfactual 3D-OCSB outputting (B+N)-class soft posteriors (zero MLP).
 
     When prob_affine=True (default):
-      - Keeps raw s0 and exact -log(1 + q_B) axiom untouched;
+      - Keeps raw decoupled multi-prototype s0 and exact -log(1 + q_B) axiom untouched;
       - Aligns centered bridge similarity to s0's mean/std (capped at 1/tau) to fix scale mismatch (2b);
-      - Evaluates counterfactual selectivity in posterior probability space Delta_p_c over complete
-        negative controls N_c = S_bg U S_{c'!=c} [U D_base] to eliminate deep-background logit paradox (2a).
-    Setting no_bridge=True yields the exact leave-one-out control (initial q_R soft posteriors only).
+      - Evaluates counterfactual selectivity in posterior probability space Delta_p_c over real
+        per-superpoint negative controls N_c = S_bg U S_{c'!=c} (adaptive top-2%) to fix (2a);
+      - Applies exact monotonic marginalized power sharpening (sharpen_gamma) preserving argmax 100%
+        while removing flat T=1.0 background tail drag during soft distillation.
     """
     from ws_ss_fs3d.methods.ctb import compute_dual_init_scores
 
     device = z3_u.device
     R = z3_u.shape[0]
     B, N = P3_bg.shape[0], p3_fg.shape[0]
+    val_eff = val_u & (zvl_u.float().norm(dim=-1) > 0.1)
+    if not val_eff.any():
+        val_eff = val_u
     z3_n = F.normalize(z3_u.float(), dim=-1)
     zvl_n = F.normalize(zvl_u.float(), dim=-1)
     T_bn = F.normalize(T_b.float(), dim=-1)
@@ -404,29 +411,24 @@ def run_centered_ocsb_soft(
     sb3_n = [F.normalize(t.float(), dim=-1) for t in sb3]
     sbvl_n = [F.normalize(t.float(), dim=-1) for t in sbvl]
 
-    s0 = compute_dual_init_scores(
-        z3_n, zvl_n, val_u, p3_fgn, sb3_n, P3_bgn, pvl_fgn, sbvl_n, Pvl_bgn, T_bn, T_nn,
-        alpha_txt=alpha_txt, tau=tau,
+    s0, st_m, sc_stats = compute_dual_init_scores(
+        z3_n, zvl_n, val_eff, p3_fgn, sb3_n, P3_bgn, pvl_fgn, sbvl_n, Pvl_bgn, T_bn, T_nn,
+        alpha_txt=alpha_txt, tau=tau, target_gap_3d=target_gap_3d, return_stats=True,
     )
+    if out_stats is not None:
+        out_stats.update(sc_stats)
     if shot == 1:
-        T_ord = torch.cat([T_bn, T_nn], dim=0)
-        st_raw = zvl_n @ T_ord.T
-        sc_t = float(
-            (s0 - s0.mean(dim=1, keepdim=True))[val_u].std().item()
-            / max(1e-6, (st_raw - st_raw.mean(dim=1, keepdim=True))[val_u].std().item())
-        )
-        st_m = (st_raw - st_raw.mean(dim=1, keepdim=True)) * sc_t + s0.mean(dim=1, keepdim=True)
         txt_self = (pvl_fgn * T_nn).sum(dim=-1)
         txt_bg = (Pvl_bgn @ T_nn.T).max(dim=0).values
-        pred0 = s0[val_u].argmax(dim=1)
+        pred0 = s0[val_eff].argmax(dim=1)
         for c in range(N):
             if float((pred0 == (B + c)).float().mean().item()) < 0.015 and float(txt_self[c].item()) < float(txt_bg[c].item()):
                 s0[:, B + c] = st_m[:, B + c]
 
     s_bar = s0.clone()
     if not no_bridge:
-        mu_3 = z3_n[val_u].mean(dim=0, keepdim=True)
-        mu_v = zvl_n[val_u].mean(dim=0, keepdim=True)
+        mu_3 = z3_n[val_eff].mean(dim=0, keepdim=True)
+        mu_v = zvl_n[val_eff].mean(dim=0, keepdim=True)
         z3_m = F.normalize(z3_n - mu_3, dim=-1)
         zvl_m = F.normalize(zvl_n - mu_v, dim=-1)
 
@@ -434,14 +436,14 @@ def run_centered_ocsb_soft(
         q_m = torch.cat([q_j[:, :B].sum(dim=1, keepdim=True), q_j[:, B:]], dim=1)
 
         if prob_affine:
-            s0_mean = float(s0[val_u].mean().item())
-            s0_std = float((s0[val_u] - s0[val_u].mean(dim=1, keepdim=True)).std().item())
-            idx_r = torch.nonzero(val_u, as_tuple=False).squeeze(-1)
+            s0_mean = float(s0[val_eff].mean().item())
+            s0_std = float((s0[val_eff] - s0[val_eff].mean(dim=1, keepdim=True)).std().item())
+            idx_r = torch.nonzero(val_eff, as_tuple=False).squeeze(-1)
             sub_a = idx_r[torch.linspace(0, idx_r.numel() - 1, steps=min(1024, idx_r.numel()), device=device).long()]
             raw_pair = 0.5 * (z3_m[sub_a] @ z3_m[sub_a].T + zvl_m[sub_a] @ zvl_m[sub_a].T)
             sim_mult = min(s0_std / max(1e-6, float(raw_pair.std().item())), 1.0 / tau)
             sim_shift = s0_mean - float(raw_pair.mean().item()) * sim_mult
-            eff_kappa = 0.15
+            eff_kappa = 0.50
         else:
             sim_mult = 1.0 / tau
             sim_shift = 0.0
@@ -455,6 +457,7 @@ def run_centered_ocsb_soft(
                 x3, xv, torch.ones(x3.shape[0], dtype=torch.bool, device=device),
                 p3_fgn, sb3_n, P3_bgn, pvl_fgn, sbvl_n, Pvl_bgn, T_bn, T_nn,
                 alpha_txt=alpha_txt, tau=tau,
+                base_3d_shift=sc_stats["shift_3d"], sc_t_fixed=sc_stats["sc_t"],
             )
             qx = F.softmax(sx, dim=1)
             return (
@@ -466,18 +469,7 @@ def run_centered_ocsb_soft(
                 torch.cat([qx[:, :B].sum(dim=1, keepdim=True), qx[:, B:]], dim=1),
             )
 
-        bg3_l, bgv_l = [], []
-        if X3_neg is not None and X3_neg.shape[0] > 0:
-            bg3_l.append(X3_neg.float())
-            bgv_l.append(Xvl_neg.float())
-        if prob_affine and zvl_db is not None and y_db is not None and zvl_db.shape[0] > 0:
-            ii = torch.linspace(0, zvl_db.shape[0] - 1, steps=min(4096, zvl_db.shape[0]), device=device).long()
-            bg3_l.append(P3_bgn[y_db[ii]])
-            bgv_l.append(zvl_db[ii].float())
-        z3_bg_all = torch.cat(bg3_l, dim=0) if bg3_l else torch.zeros((0, z3_u.shape[1]), device=device)
-        zv_bg_all = torch.cat(bgv_l, dim=0) if bgv_l else torch.zeros((0, zvl_u.shape[1]), device=device)
-
-        bg_3m, bg_vm, bg_s, bg_q, bg_lse, bg_qm = _prep_neg_pool(z3_bg_all, zv_bg_all)
+        bg_3m, bg_vm, bg_s, bg_q, bg_lse, bg_qm = _prep_neg_pool(X3_neg, Xvl_neg)
         sf_3m, sf_vm, sf_s, sf_q, sf_lse, sf_qm = _prep_neg_pool(X3_sup, Xvl_sup) if (prob_affine and X3_sup is not None) else (None, None, None, None, None, None)
 
         tau_b = torch.zeros((N,), device=device)
@@ -494,7 +486,7 @@ def run_centered_ocsb_soft(
         lse_all_u = torch.logsumexp(s0, dim=1)
 
         for c in range(N):
-            b_idx = torch.nonzero(val_u & (best_fg == c) & (q_m[:, c + 1] >= tau_b[c]), as_tuple=False).squeeze(-1)
+            b_idx = torch.nonzero(val_eff & (best_fg == c) & (q_m[:, c + 1] >= tau_b[c]), as_tuple=False).squeeze(-1)
             if b_idx.numel() > max_bridges:
                 ord_i = torch.argsort(q_m[b_idx, c + 1])
                 b_idx = b_idx[ord_i][torch.linspace(0, b_idx.numel() - 1, steps=max_bridges, device=device).long()]
@@ -519,7 +511,7 @@ def run_centered_ocsb_soft(
                 z3_dm, zv_dm = torch.cat(d3_l, dim=0), torch.cat(dv_l, dim=0)
                 s0_Dc, p0_Dc, lse_d = torch.cat(s0d_l, dim=0), torch.cat(p0d_l, dim=0), torch.cat(lsed_l, dim=0)
                 lse_oth_D = lse_d + torch.log1p(-p0_Dc)
-                k_eff = min(top_k_neg, z3_dm.shape[0])
+                k_eff = min(max(8, min(top_k_neg, int(0.02 * z3_dm.shape[0]))), z3_dm.shape[0])
                 top_vals = None
                 for dst in range(0, z3_dm.shape[0], 2048):
                     ded = min(dst + 2048, z3_dm.shape[0])
@@ -564,10 +556,18 @@ def run_centered_ocsb_soft(
                     alp = V_pos / (eff_kappa + V_pos.sum(dim=0, keepdim=True))
                     s_bar[st:ed, B + c] = s0_Cr + (alp * dBC_logit).sum(dim=0)
 
-    P_joint = F.softmax(s_bar, dim=1)
+    P_cal = F.softmax(s_bar, dim=1)
+    if sharpen_gamma > 1.0:
+        q_bg = P_cal[:, :B].sum(dim=1, keepdim=True).clamp_min(1e-7)
+        pm = torch.cat([q_bg, P_cal[:, B:]], dim=1).clamp_min(1e-7)
+        pms = pm.pow(sharpen_gamma)
+        pms = pms / pms.sum(dim=1, keepdim=True).clamp_min(1e-7)
+        P_joint = torch.cat([pms[:, :1] * (P_cal[:, :B] / q_bg), pms[:, 1:]], dim=1)
+    else:
+        P_joint = P_cal
     P11 = torch.cat([P_joint[:, :B].sum(dim=1, keepdim=True), P_joint[:, B:]], dim=1)
     conf, pred = P11.max(dim=1)
-    val_np = val_u.detach().cpu().numpy()
+    val_np = val_eff.detach().cpu().numpy()
     p_sp = np.where(val_np, pred.cpu().numpy(), -1).astype(np.int8)
     w_sp = np.where(val_np, conf.cpu().numpy(), 0.0).astype(np.float32)
     role_sp = np.where(val_np & (p_sp > 0), 1, np.where(val_np & (p_sp == 0), 0, -1)).astype(np.int8)

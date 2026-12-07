@@ -215,10 +215,31 @@ def refresh_pseudo_bank_from_teacher(
             sup_sc_ord, z_sup_l, y_sup_l, vsp_sup_l, nsp_sup_l,
             vlm_pack["sp_vlm"], len(base_ids), num_novel, device,
         )
-        zvl_db_d = ctb_ctx["zvl_db"].to(device) if ctb_ctx is not None else None
-        y_db_d = ctb_ctx["y_db"].to(device) if ctb_ctx is not None else None
+        p_fg_ref, sb_ref = p_fg, list(sub_banks)
+        if ctb_ctx is not None and ctb_ctx.get("prev_prob_bank") is not None:
+            P_prev = torch.from_numpy(
+                np.concatenate([ctb_ctx["prev_prob_bank"][sc] for sc in u_scans], axis=0).astype(np.float32)
+            ).to(device)
+            B_c = len(base_ids)
+            P_nv = P_prev[:, B_c:]
+            P_nv = P_nv * (P_nv >= 0.50).float() * (val_u & (zvl_u.norm(dim=-1) > 0.1)).float().unsqueeze(1)
+            w_s = P_nv.sum(dim=0)
+            z3_un = F.normalize(z_u.float(), dim=-1)
+            cent_u = P_nv.T @ z3_un
+            p_fg_l, sb_l = [], []
+            for c_i in range(num_novel):
+                pf_n = F.normalize(p_fg[c_i], dim=-1)
+                if w_s[c_i].item() > 5.0:
+                    cu_n = F.normalize(cent_u[c_i], dim=-1)
+                    p_fg_l.append(F.normalize(0.5 * pf_n + 0.5 * cu_n, dim=-1))
+                    sb_l.append(torch.cat([F.normalize(sub_banks[c_i], dim=-1), cu_n.unsqueeze(0)], dim=0))
+                else:
+                    p_fg_l.append(pf_n)
+                    sb_l.append(F.normalize(sub_banks[c_i], dim=-1))
+            p_fg_ref, sb_ref = torch.stack(p_fg_l, dim=0), sb_l
+            del P_prev, P_nv, z3_un, cent_u
         P_joint, p_sp, w_sp, role_sp = run_centered_ocsb_soft(
-            z_u, zvl_u, val_u, p_fg, sub_banks, P10,
+            z_u, zvl_u, val_u, p_fg_ref, sb_ref, P10,
             vlm_pack["sup_glob_vl"][(fold, k_shot)].to(device),
             [t.to(device) for t in vlm_pack["sup_inst_vl"][(fold, k_shot)]],
             vlm_pack["P_vl_base"][fold].to(device),
@@ -228,10 +249,13 @@ def refresh_pseudo_bank_from_teacher(
             alpha_txt=args.vlm_alpha_txt, shot=k_shot,
             no_bridge=(args.vlm_mode == "nobridge_soft"),
             X3_sup=X3_sup, Xvl_sup=Xvl_sup, y_sup=y_sup,
-            zvl_db=zvl_db_d, y_db=y_db_d, prob_affine=True,
+            prob_affine=True, sharpen_gamma=2.0,
+            target_gap_3d=(ctb_ctx.get("gap_3d_0") if ctb_ctx is not None else None),
         )
         if args.joint_head and not args.ctb_hard_labels:
             sp_prob_bank = {sc: P_joint[offsets[i]:offsets[i + 1]].copy() for i, sc in enumerate(u_scans)}
+            if ctb_ctx is not None:
+                ctb_ctx["prev_prob_bank"] = sp_prob_bank
         del zvl_u, X3_sup, Xvl_sup, y_sup, X3_neg, Xvl_neg, P_joint
     elif vlm_pack is not None and args.vlm_mode in ("mm_ocsb", "mm_nobridge"):
         zvl_u = torch.cat([vlm_pack["sp_vlm"][sc].float() for sc in u_scans], dim=0).to(device)
@@ -437,10 +461,7 @@ def main():
                 shot=args.shot,
             )
         else:
-            zvl_db_cpu, y_db_cpu = load_dbase_vlm_superpoints(
-                d_base_rooms, base_ids, args.full_cache_dir, vlm_pack, scannet_train_dir, max_scans=160,
-            )
-            ctb_ctx = dict(zvl_db=zvl_db_cpu, y_db=y_db_cpu)
+            ocsb_stats0 = {}
             P_joint0, p_sp0, w_sp0, role_sp0 = run_centered_ocsb_soft(
                 z_u0, zvl_u0, val_u0, p_fg0, sub_banks0, P10_0,
                 vlm_pack["sup_glob_vl"][(args.fold, args.shot)].to(device),
@@ -451,8 +472,9 @@ def main():
                 alpha_txt=args.vlm_alpha_txt, shot=args.shot,
                 no_bridge=(args.vlm_mode == "nobridge_soft"),
                 X3_sup=X3_sup0, Xvl_sup=Xvl_sup0, y_sup=y_sup0,
-                zvl_db=zvl_db_cpu.to(device), y_db=y_db_cpu.to(device), prob_affine=True,
+                prob_affine=True, sharpen_gamma=2.0, out_stats=ocsb_stats0,
             )
+            ctb_ctx = dict(gap_3d_0=ocsb_stats0.get("gap_3d"))
         # Only damp a 1-shot support class if its visual prototype has negative text margin and low coverage
         if args.shot == 1:
             sup_w_list = []
@@ -470,6 +492,8 @@ def main():
                 sem_scale_init[len(base_ids) + c_i] = 4.0
         if args.joint_head and not args.ctb_hard_labels:
             sp_prob_bank = {sc: P_joint0[offs[i]:offs[i + 1]].copy() for i, sc in enumerate(u_scenes)}
+            if ctb_ctx is not None:
+                ctb_ctx["prev_prob_bank"] = sp_prob_bank
         # Compute transductive P_ctb-weighted 3D novel centroids over U for clean DualHead 3D init
         trans_p3_nv = None
         if args.joint_head:
