@@ -222,6 +222,7 @@ def build_s3dis_step0_bank(
                 shot=args.shot,
             )
         else:
+            zvl_db, y_db = vlm_pack["dbase_vlm_sp"][args.fold]
             P_joint0, p_sp0, w_sp0, role_sp0 = run_centered_ocsb_soft(
                 z_u0, zvl_u0, val_u0, p_fg, sub_banks, P_base,
                 vlm_pack["sup_glob_vl"][(args.fold, args.shot)].to(device),
@@ -231,6 +232,8 @@ def build_s3dis_step0_bank(
                 X3_neg, Xvl_neg,
                 alpha_txt=args.vlm_alpha_txt, shot=args.shot,
                 no_bridge=(args.method == "nobridge_soft"),
+                X3_sup=X3_sup, Xvl_sup=Xvl_sup, y_sup=y_sup,
+                zvl_db=zvl_db.float().to(device), y_db=y_db.long().to(device), prob_affine=True,
             )
         if args.joint_head:
             sp_prob_bank = {sc: P_joint0[offs[i]:offs[i + 1]].copy() for i, sc in enumerate(u_scenes)}
@@ -256,24 +259,6 @@ def build_s3dis_step0_bank(
             vlm_pack["T20"][base_ids].to(device), vlm_pack["T20"][novel_ids].to(device),
             offs, sp_vox0, alpha_txt=args.vlm_alpha_txt, bg_ratio=args.bg_ratio,
         )
-    elif args.method in ("ocsb_soft", "nobridge_soft") and vlm_pack is not None:
-        zvl_u = torch.cat([vlm_pack["sp_vlm"][sc].float() for sc in u_scenes], dim=0).to(device)
-        Pvl_bg = vlm_pack["P_vl_base"][args.fold].float().to(device)
-        _, _, _, X3_neg, Xvl_neg = collect_support_sp_samples(
-            sup_sc_ord, z_sl, y_sl, vsp_sl, nsp_sl, vlm_pack["sp_vlm"], len(base_ids), num_novel, device,
-        )
-        P_joint, p_sp, w_sp, role_sp = run_centered_ocsb_soft(
-            z_u, zvl_u, val_u, p_fg, sub_banks, P_base,
-            vlm_pack["sup_glob_vl"][(args.fold, args.shot)].to(device),
-            [t.to(device) for t in vlm_pack["sup_inst_vl"][(args.fold, args.shot)]],
-            Pvl_bg,
-            vlm_pack["T20"][base_ids].to(device), vlm_pack["T20"][novel_ids].to(device),
-            X3_neg, Xvl_neg,
-            alpha_txt=args.vlm_alpha_txt, shot=args.shot,
-            no_bridge=(args.method == "nobridge_soft"),
-        )
-        if args.joint_head:
-            sp_prob_bank = {sc: P_joint[offs[i]:offs[i + 1]].copy() for i, sc in enumerate(u_scenes)}
     elif args.method in ("mm_ocsb", "mm_nobridge") and vlm_pack is not None:
         zvl_u0 = torch.cat([vlm_pack["sp_vlm"][sc].float() for sc in u_scenes], dim=0).to(device)
         p_sp0, w_sp0, role_sp0, out0 = run_mm_ocsb_bridging(
@@ -409,7 +394,8 @@ def refresh_s3dis_bank(
     elif args.method in ("ocsb_soft", "nobridge_soft") and vlm_pack is not None:
         zvl_u = torch.cat([vlm_pack["sp_vlm"][sc].float() for sc in u_scenes], dim=0).to(device)
         Pvl_bg = vlm_pack["P_vl_base"][args.fold].float().to(device)
-        _, _, _, X3_neg, Xvl_neg = collect_support_sp_samples(
+        zvl_db, y_db = vlm_pack["dbase_vlm_sp"][args.fold]
+        X3_sup, Xvl_sup, y_sup, X3_neg, Xvl_neg = collect_support_sp_samples(
             sup_sc_ord, z_sl, y_sl, vsp_sl, nsp_sl, vlm_pack["sp_vlm"], len(base_ids), num_novel, device,
         )
         P_joint, p_sp, w_sp, role_sp = run_centered_ocsb_soft(
@@ -421,6 +407,8 @@ def refresh_s3dis_bank(
             X3_neg, Xvl_neg,
             alpha_txt=args.vlm_alpha_txt, shot=args.shot,
             no_bridge=(args.method == "nobridge_soft"),
+            X3_sup=X3_sup, Xvl_sup=Xvl_sup, y_sup=y_sup,
+            zvl_db=zvl_db.float().to(device), y_db=y_db.long().to(device), prob_affine=True,
         )
         if args.joint_head:
             sp_prob_bank = {sc: P_joint[offs[i]:offs[i + 1]].copy() for i, sc in enumerate(u_scenes)}
@@ -791,9 +779,11 @@ def main():
                                 u_loss = soft_balanced_joint_distill_loss(lg_u_joint[m_use_dev], q_u, num_base_head, num_novel)
                                 if args.u_lovasz_w > 0.0:
                                     p_mq = torch.cat([q_u[:, :num_base_head].sum(dim=-1, keepdim=True), q_u[:, num_base_head:]], dim=-1)
-                                    conf_q, pred_q = p_mq.max(dim=-1)
+                                    top2_q = torch.topk(p_mq, k=2, dim=-1)
+                                    margin_q = top2_q.values[:, 0] - top2_q.values[:, 1]
+                                    pred_q = top2_q.indices[:, 0]
                                     y_lov = torch.full((lg_u.shape[0],), -1, dtype=torch.long, device=device)
-                                    y_lov[m_use_dev] = torch.where(conf_q >= 0.5, pred_q, torch.full_like(pred_q, -1))
+                                    y_lov[m_use_dev] = torch.where(margin_q >= 0.05, pred_q, torch.full_like(pred_q, -1))
                                     if (y_lov > 0).any():
                                         u_loss = u_loss + args.u_lovasz_w * lovasz_fn(lg_u, y_lov)
                             else:

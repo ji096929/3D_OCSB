@@ -211,10 +211,12 @@ def refresh_pseudo_bank_from_teacher(
     elif vlm_pack is not None and args.vlm_mode in ("ocsb_soft", "nobridge_soft"):
         zvl_u = torch.cat([vlm_pack["sp_vlm"][sc].float() for sc in u_scans], dim=0).to(device)
         sup_sc_ord = sorted(by_sc.keys())
-        _, _, _, X3_neg, Xvl_neg = collect_support_sp_samples(
+        X3_sup, Xvl_sup, y_sup, X3_neg, Xvl_neg = collect_support_sp_samples(
             sup_sc_ord, z_sup_l, y_sup_l, vsp_sup_l, nsp_sup_l,
             vlm_pack["sp_vlm"], len(base_ids), num_novel, device,
         )
+        zvl_db_d = ctb_ctx["zvl_db"].to(device) if ctb_ctx is not None else None
+        y_db_d = ctb_ctx["y_db"].to(device) if ctb_ctx is not None else None
         P_joint, p_sp, w_sp, role_sp = run_centered_ocsb_soft(
             z_u, zvl_u, val_u, p_fg, sub_banks, P10,
             vlm_pack["sup_glob_vl"][(fold, k_shot)].to(device),
@@ -225,10 +227,12 @@ def refresh_pseudo_bank_from_teacher(
             X3_neg, Xvl_neg,
             alpha_txt=args.vlm_alpha_txt, shot=k_shot,
             no_bridge=(args.vlm_mode == "nobridge_soft"),
+            X3_sup=X3_sup, Xvl_sup=Xvl_sup, y_sup=y_sup,
+            zvl_db=zvl_db_d, y_db=y_db_d, prob_affine=True,
         )
         if args.joint_head and not args.ctb_hard_labels:
             sp_prob_bank = {sc: P_joint[offsets[i]:offsets[i + 1]].copy() for i, sc in enumerate(u_scans)}
-        del zvl_u, X3_neg, Xvl_neg, P_joint
+        del zvl_u, X3_sup, Xvl_sup, y_sup, X3_neg, Xvl_neg, P_joint
     elif vlm_pack is not None and args.vlm_mode in ("mm_ocsb", "mm_nobridge"):
         zvl_u = torch.cat([vlm_pack["sp_vlm"][sc].float() for sc in u_scans], dim=0).to(device)
         p_sp, w_sp, role_sp, out = run_mm_ocsb_bridging(
@@ -433,6 +437,10 @@ def main():
                 shot=args.shot,
             )
         else:
+            zvl_db_cpu, y_db_cpu = load_dbase_vlm_superpoints(
+                d_base_rooms, base_ids, args.full_cache_dir, vlm_pack, scannet_train_dir, max_scans=160,
+            )
+            ctb_ctx = dict(zvl_db=zvl_db_cpu, y_db=y_db_cpu)
             P_joint0, p_sp0, w_sp0, role_sp0 = run_centered_ocsb_soft(
                 z_u0, zvl_u0, val_u0, p_fg0, sub_banks0, P10_0,
                 vlm_pack["sup_glob_vl"][(args.fold, args.shot)].to(device),
@@ -442,6 +450,8 @@ def main():
                 X3_neg0, Xvl_neg0,
                 alpha_txt=args.vlm_alpha_txt, shot=args.shot,
                 no_bridge=(args.vlm_mode == "nobridge_soft"),
+                X3_sup=X3_sup0, Xvl_sup=Xvl_sup0, y_sup=y_sup0,
+                zvl_db=zvl_db_cpu.to(device), y_db=y_db_cpu.to(device), prob_affine=True,
             )
         # Only damp a 1-shot support class if its visual prototype has negative text margin and low coverage
         if args.shot == 1:
@@ -763,9 +773,11 @@ def main():
                             u_loss = soft_balanced_joint_distill_loss(lg_u_joint[m_use_dev], q_u, num_base_head, num_novel)
                             if args.u_lovasz_w > 0.0:
                                 p_mq = torch.cat([q_u[:, :num_base_head].sum(dim=-1, keepdim=True), q_u[:, num_base_head:]], dim=-1)
-                                conf_q, pred_q = p_mq.max(dim=-1)
+                                top2_q = torch.topk(p_mq, k=2, dim=-1)
+                                margin_q = top2_q.values[:, 0] - top2_q.values[:, 1]
+                                pred_q = top2_q.indices[:, 0]
                                 y_lov = torch.full((lg_u.shape[0],), -1, dtype=torch.long, device=device)
-                                y_lov[m_use_dev] = torch.where(conf_q >= 0.5, pred_q, torch.full_like(pred_q, -1))
+                                y_lov[m_use_dev] = torch.where(margin_q >= 0.05, pred_q, torch.full_like(pred_q, -1))
                                 if (y_lov > 0).any():
                                     u_loss = u_loss + args.u_lovasz_w * lovasz_fn(lg_u, y_lov)
                         else:
