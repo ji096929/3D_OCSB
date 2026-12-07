@@ -86,7 +86,7 @@ def main():
     ap.add_argument("--ckpt", required=True)
     ap.add_argument("--cache-dir", required=True)
     ap.add_argument("--method", required=True, choices=[
-        "s_only", "fixmatch_3d", "freematch_3d",
+        "s_only", "pifs", "pop_3d", "fixmatch_3d", "freematch_3d",
         "point_conf", "attmpti_3d", "gfsvl_3d", "scope_adapted", "dual_bridge", "spat_bridge", "ocsb_v1", "oracle",
     ])
     ap.add_argument("--pseudo-npz", default="")
@@ -169,8 +169,9 @@ def main():
     model = FullBackbonePTv3(seg_model.backbone, num_novel, layer=args.layer, num_base=num_base_head).to(device)
     init_head_from_support(model, sup_scenes, num_novel, device, rng, p_base=p_base_init)
 
-    # Independent EMA Teacher for online SSL (clean separate hooks, zero aliasing)
+    # Independent EMA Teacher for online SSL, or frozen Stage-1 reference teacher for PIFS base-logit KD
     teacher = None
+    ref_teacher = None
     is_online_ssl = args.method in ("fixmatch_3d", "freematch_3d")
     if is_online_ssl:
         t_seg = build_ptv3_model(args.ckpt, num_classes=10, device=device)
@@ -179,6 +180,13 @@ def main():
         for p in teacher.parameters():
             p.requires_grad = False
         teacher.eval()
+    if args.method == "pifs" and args.joint_head:
+        r_seg = build_ptv3_model(args.ckpt, num_classes=10, device=device)
+        ref_teacher = FullBackbonePTv3(r_seg.backbone, num_novel, layer=args.layer, num_base=num_base_head).to(device)
+        ref_teacher.load_state_dict(model.state_dict())
+        for p in ref_teacher.parameters():
+            p.requires_grad = False
+        ref_teacher.eval()
 
     # Full-backbone unfreezing with differential LRs
     enc_params, dec_params, head_params = [], [], list(model.head.parameters())
@@ -231,7 +239,7 @@ def main():
         tot_loss_val = 0.0
 
         # Effective u_scale: online SSL uses supervised burn-in + linear ramp-up; offline uses gentle 100-step ramp
-        if args.method == "s_only":
+        if args.method in ("s_only", "pifs", "pop_3d"):
             eff_u_scale = 0.0
         elif args.method == "oracle":
             eff_u_scale = 1.0
@@ -255,13 +263,21 @@ def main():
             aug_s = apply_strong_3d_aug(cs_v, cols_v, nors_v, rng=rng)
             y_s = torch.from_numpy(lbls_v[aug_s["keep_idx"]]).long().to(device)
             w_s = torch.ones_like(y_s, dtype=torch.float32)
-            lg_s = model(to_batch(aug_s, device))
+            b_s = to_batch(aug_s, device)
+            lg_s_j, _ = model.forward_joint(b_s)
+            lg_s = model.marginalize_to_novel(lg_s_j)
             loss_s = weighted_balanced_ce(lg_s, y_s, w_s, num_novel)
             if args.lovasz_w > 0 and (y_s > 0).any():
                 loss_s = loss_s + args.lovasz_w * lovasz_fn(lg_s, y_s)
+            if args.method == "pifs" and ref_teacher is not None and (y_s == 0).any():
+                with torch.no_grad():
+                    ref_j, _ = ref_teacher.forward_joint(b_s)
+                    p_ref_b = F.softmax(ref_j[y_s == 0, :num_base_head], dim=-1)
+                loss_kd = F.kl_div(F.log_softmax(lg_s_j[y_s == 0, :num_base_head], dim=-1), p_ref_b, reduction="batchmean")
+                loss_s = loss_s + 1.0 * loss_kd
             (loss_s / float(args.grad_accum)).backward()
             tot_loss_val += float(loss_s.item()) / float(args.grad_accum)
-            del lg_s, loss_s
+            del lg_s_j, lg_s, loss_s
 
             if eff_u_scale > 0.0:
                 if u_ptr >= len(u_order):
@@ -347,11 +363,25 @@ def main():
             yb_t = torch.from_numpy(yb_v[aug_b["keep_idx"]]).long().to(device)
             mb = yb_t >= 0
             if mb.any():
-                lg_b, _ = model.forward_joint(to_batch(aug_b, device))
+                b_b = to_batch(aug_b, device)
+                lg_b, _ = model.forward_joint(b_b)
                 loss_rep = joint_base_supervision_loss(lg_b[mb], yb_t[mb], num_base_head, args.base_replay, focal=args.focal_base_replay)
+                if args.method == "pifs" and ref_teacher is not None:
+                    with torch.no_grad():
+                        ref_b, _ = ref_teacher.forward_joint(b_b)
+                        p_rb = F.softmax(ref_b[mb, :num_base_head], dim=-1)
+                    loss_rep = loss_rep + 1.0 * F.kl_div(F.log_softmax(lg_b[mb, :num_base_head], dim=-1), p_rb, reduction="batchmean")
                 loss_rep.backward()
                 tot_loss_val += float(loss_rep.item())
                 del lg_b, loss_rep
+
+        if args.method == "pop_3d" and args.joint_head:
+            w_all = F.normalize(model.head.weight, dim=-1)
+            w_b, w_n = w_all[:num_base_head].detach(), w_all[num_base_head:]
+            eye_n = torch.eye(num_novel, device=device, dtype=w_n.dtype)
+            loss_pop = 0.5 * ((w_n @ w_b.T).pow(2).mean() + ((w_n @ w_n.T - eye_n).pow(2).sum() / float(max(num_novel, 1))))
+            loss_pop.backward()
+            tot_loss_val += float(loss_pop.item())
 
         if not grad_checked:
             enc_gn = sum(float(p.grad.abs().sum().item()) for p in enc_params if p.grad is not None)
