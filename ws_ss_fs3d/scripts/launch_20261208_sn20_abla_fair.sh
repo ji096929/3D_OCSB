@@ -30,6 +30,7 @@ run_scope02 () {
     --ckpt "$ROOT/exp/scannet_s1/ptv3_s1_f${FOLD}_base/model/model_best.pth" \
     --cache-dir "/6TB/jh/ws_local/data/ws_ss_cache_s1/f${FOLD}" \
     --pseudo-npz "$PSEUDO_ROOT/f${FOLD}_k${SHOT}/sp0/scope_adapted.npz" \
+    --prep-cache "$ROOT/exp/scannet_prep/prep_f${FOLD}_dec0_dec2.pt" \
     --method scope_adapted --layer dec0_dec2 --split-id 0 --joint-head --base-replay 0.5 \
     --steps 1000 --grad-accum 2 --lr-enc 1e-4 --lr-dec 3e-4 --lr-head 3e-3 \
     --eval-every 500 --out-json "$OUT_SC/${NAME}.json" \
