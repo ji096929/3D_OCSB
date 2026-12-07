@@ -174,12 +174,14 @@ def extract_compact_support_instances(
     min_vox: int = 25,
     max_vox: int = 6000,
     skip_classes: set = None,
+    include_height: bool = False,
 ) -> dict:
-    """Extracts compact clean Support S novel object instances for contextual mixing into U crops."""
+    """Extracts compact clean Support S novel object instances for contextual mixing into U or D_base crops."""
     inst_by_cls = {c: [] for c in range(1, num_novel + 1)}
     skip_set = skip_classes or set()
     for sc in sup_scenes:
         coord, color, normal, lbl = sc["coord"], sc["color"], sc["normal"], sc["lbl"]
+        z_floor_sc = float(np.percentile(coord[:, 2], 2)) if coord.shape[0] > 0 else 0.0
         for c in range(1, num_novel + 1):
             if c in skip_set:
                 continue
@@ -199,9 +201,69 @@ def extract_compact_support_instances(
             rel = cv.copy()
             rel[:, 0] -= float(cv[:, 0].mean())
             rel[:, 1] -= float(cv[:, 1].mean())
-            rel[:, 2] -= float(cv[:, 2].min())
-            inst_by_cls[c].append((rel, col_pts[uidx], nrm_pts[uidx]))
+            z_inst_min = float(cv[:, 2].min())
+            rel[:, 2] -= z_inst_min
+            if include_height:
+                h_orig = float(np.clip(z_inst_min - z_floor_sc, 0.0, 1.8))
+                inst_by_cls[c].append((rel, col_pts[uidx], nrm_pts[uidx], h_orig))
+            else:
+                inst_by_cls[c].append((rel, col_pts[uidx], nrm_pts[uidx]))
     return inst_by_cls
+
+
+def mix_novel_instances_into_dbase_crop(
+    cb_v: np.ndarray,
+    colb_v: np.ndarray,
+    norb_v: np.ndarray,
+    yb_v: np.ndarray,
+    inst_by_cls: dict,
+    num_base: int,
+    rng: np.random.Generator,
+    n_paste: int = 2,
+) -> tuple:
+    """3D Omission-Free Base-Novel Scene Composition: pastes height-aligned clean Support novel
+    instances into a legal 40% D_base room crop with exact unified (B+N) labels (0..B-1 base, B..B+N-1 novel)."""
+    avail = [c for c, lst in inst_by_cls.items() if len(lst) > 0]
+    if not avail or cb_v.shape[0] < 64:
+        return cb_v, colb_v, norb_v, yb_v
+    k = min(n_paste, len(avail))
+    chosen = rng.choice(avail, size=k, replace=False)
+    z_floor = float(np.percentile(cb_v[:, 2], 2))
+    x_lo, x_hi = float(np.percentile(cb_v[:, 0], 10)), float(np.percentile(cb_v[:, 0], 90))
+    y_lo, y_hi = float(np.percentile(cb_v[:, 1], 10)), float(np.percentile(cb_v[:, 1], 90))
+    interior = np.nonzero((cb_v[:, 0] >= x_lo) & (cb_v[:, 0] <= x_hi) & (cb_v[:, 1] >= y_lo) & (cb_v[:, 1] <= y_hi))[0]
+    if interior.size == 0:
+        interior = np.arange(cb_v.shape[0])
+
+    c_l, col_l, nrm_l, lbl_l = [cb_v], [colb_v], [norb_v], [yb_v]
+    for c in chosen:
+        lst = inst_by_cls[int(c)]
+        item = lst[int(rng.integers(0, len(lst)))]
+        rel, col_i, nrm_i = item[0], item[1], item[2]
+        h_orig = float(item[3]) if len(item) >= 4 else 0.0
+        ang = float(rng.uniform(0.0, 2.0 * np.pi))
+        ca, sa = float(np.cos(ang)), float(np.sin(ang))
+        sc_f = float(rng.uniform(0.90, 1.10))
+        x_r = (rel[:, 0] * ca - rel[:, 1] * sa) * sc_f
+        y_r = (rel[:, 0] * sa + rel[:, 1] * ca) * sc_f
+        z_r = rel[:, 2] * sc_f
+        anchor = cb_v[int(interior[int(rng.integers(0, interior.size))])]
+        c_new = np.stack([x_r + anchor[0], y_r + anchor[1], z_r + z_floor + h_orig], axis=1).astype(np.float32)
+        nx_r = nrm_i[:, 0] * ca - nrm_i[:, 1] * sa
+        ny_r = nrm_i[:, 0] * sa + nrm_i[:, 1] * ca
+        nrm_new = np.stack([nx_r, ny_r, nrm_i[:, 2]], axis=1).astype(np.float32)
+        n_pts = c_new.shape[0]
+        c_l.append(c_new)
+        col_l.append(col_i.astype(np.float32))
+        nrm_l.append(nrm_new)
+        lbl_l.append(np.full(n_pts, num_base + int(c) - 1, dtype=yb_v.dtype))
+
+    return (
+        np.concatenate(c_l, axis=0),
+        np.concatenate(col_l, axis=0),
+        np.concatenate(nrm_l, axis=0),
+        np.concatenate(lbl_l, axis=0),
+    )
 
 
 def mix_support_instances_into_crop(

@@ -51,6 +51,7 @@ from ws_ss_fs3d.data.datasets import (
     preload_val_scenes,
     extract_compact_support_instances,
     mix_support_instances_into_crop,
+    mix_novel_instances_into_dbase_crop,
 )
 from ws_ss_fs3d.engine.models import FullBackbonePTv3, init_head_from_support, init_dual_semantic_head, evaluate_full_res, evaluate_generalized_full_res
 from ws_ss_fs3d.methods.prototypes import (
@@ -322,6 +323,30 @@ def refresh_pseudo_bank_from_teacher(
                 Q_stab, rho_ref, bh_ref, val_u, len(base_ids), num_novel, u_scans, offsets,
                 c0_hat=out["c0_hat"], z2_conf=args.trizone_z2_conf,
             )
+        elif args.temporal_refresh and ctb_ctx is not None and "P_bar_0" in ctb_ctx:
+            P_cur = out["P_bar"].detach().float().cpu()
+            if ctb_ctx["P_bar_0"].shape == P_cur.shape:
+                P_stab = 0.5 * ctb_ctx["P_bar_0"] + 0.5 * P_cur
+                cb_np = P_stab.argmax(dim=1).numpy()
+                c0_np = out["c0_hat"].detach().cpu().numpy()
+                pb_np = P_stab.numpy()
+                val_np = val_u.detach().cpu().numpy().astype(bool)
+                p_sp = np.full(cb_np.shape[0], -1, dtype=np.int8)
+                w_sp = np.zeros(cb_np.shape[0], dtype=np.float32)
+                role_sp = np.full(cb_np.shape[0], -1, dtype=np.int8)
+                keep_fg = val_np & (cb_np > 0)
+                if keep_fg.any():
+                    p_sp[keep_fg] = cb_np[keep_fg].astype(np.int8)
+                    w_sp[keep_fg] = pb_np[keep_fg, cb_np[keep_fg]].astype(np.float32)
+                    role_sp[keep_fg] = np.where(c0_np[keep_fg] == cb_np[keep_fg], np.int8(1), np.int8(2))
+                if not args.no_fg_damp:
+                    cls_vols = [int(sp_vox[p_sp == c].sum()) for c in range(1, num_novel + 1)]
+                    pos_vols = [v for v in cls_vols if v > 0]
+                    med_v = float(np.median(pos_vols)) if pos_vols else 0.0
+                    if med_v > 0:
+                        for c, v in enumerate(cls_vols, start=1):
+                            if v > med_v:
+                                w_sp[p_sp == c] *= float(np.sqrt(med_v / float(v)))
     else:
         out = run_ocsb_bridging(z_u, val_u, p_fg, sub_banks, P10, neg_ctrl, no_bridge=args.no_bridge)
         p_sp, w_sp, role_sp = export_sp_pseudo_labels(
@@ -366,6 +391,10 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--no-bridge", action="store_true", help="Leave-one-out ablation: disable OASB+CSR bridging and use direct initial (B+N) prototype predictions.")
     ap.add_argument("--ocsb-v2", action="store_true", help="Enable Pure-3D 3D-OCSB v2 (Within-Class Base-Debiased Metric + Counterfactual Bridge EM + 1-Way 3D Edges).")
     ap.add_argument("--ocsb-trizone", action="store_true", help="Enable Omission-Aware Tri-Zone (B+N) soft-posterior distillation + Temporal Posterior Stabilization on U.")
+    ap.add_argument("--temporal-refresh", action="store_true", help="Stabilize Step-350 OCSB v2 refresh via 0.5*P_bar_0 + 0.5*P_bar_350 (novel-only export).")
+    ap.add_argument("--dbase-mix-sup", action="store_true", help="Paste clean height-aligned Support S novel instances into 40% D_base crops for omission-free (B+N) supervision.")
+    ap.add_argument("--dbase-mix-prob", type=float, default=0.75, help="Probability of pasting Support novel instances into each D_base crop.")
+    ap.add_argument("--dbase-mix-weight", type=float, default=0.5, help="Class-balanced (B+N) CE weight on pasted Support novel instances in D_base crops.")
     ap.add_argument("--trizone-z2-conf", type=float, default=0.90, help="Posterior threshold for Base-Manifold-Certified Zone II superpoints on U.")
     ap.add_argument("--base-lovasz", type=float, default=0.0, help="Optional Lovasz IoU loss weight on legal 40% D_base supervision.")
     ap.add_argument("--dbase-sp-pt", default="", help="Pre-extracted legal 40% D_base superpoint bank .pt for Step-0 3D-OCSB v2.")
@@ -636,6 +665,7 @@ def main():
             edges_per_scene=edges_u, offs=offs, n_em_rounds=(0 if args.no_bridge else 2),
             fg_damp=(not args.no_fg_damp), seed=42 + args.fold * 10 + args.shot,
         )
+        ctb_ctx["P_bar_0"] = out0["P_bar"].detach().float().cpu()
         if args.ocsb_trizone:
             ctb_ctx["Q_joint_0"] = out0["Q_joint"].detach().float().cpu()
             ctb_ctx["rho_u_0"] = out0["rho_u"].detach().float().cpu()
@@ -774,6 +804,11 @@ def main():
 
     cls_scene_pools = _build_cls_pools(sp_bank) if args.cb_u_sample else None
     sup_inst_pool = extract_compact_support_instances(sup_scenes, num_novel, grid_size=0.02, skip_classes=bad_1s_classes) if args.mix_sup else None
+    dbase_inst_pool = extract_compact_support_instances(sup_scenes, num_novel, grid_size=0.02, min_vox=25, max_vox=10000, include_height=True) if args.dbase_mix_sup else None
+    if dbase_inst_pool is not None:
+        n_db_c = sum(1 for v in dbase_inst_pool.values() if v)
+        n_db_i = sum(len(v) for v in dbase_inst_pool.values())
+        print(f"  [DBASE_MIX] Extracted {n_db_i} height-aligned Support instances across {n_db_c}/{num_novel} classes", flush=True)
     if sup_inst_pool is not None:
         n_mix_c = sum(1 for v in sup_inst_pool.values() if v)
         n_mix_i = sum(len(v) for v in sup_inst_pool.values())
@@ -991,16 +1026,31 @@ def main():
             else:
                 cb_v, colb_v, norb_v, yb_v = base_voxelize_and_crop(cb, colb, nrmb, yb, point_max=65536, rng=rng, center_on_fg=False)
                 spb_v = None
+                if dbase_inst_pool is not None and args.joint_head and (rng.random() < args.dbase_mix_prob):
+                    cb_v, colb_v, norb_v, yb_v = mix_novel_instances_into_dbase_crop(
+                        cb_v, colb_v, norb_v, yb_v, dbase_inst_pool, num_base_head, rng, n_paste=2,
+                    )
             aug_b = apply_strong_3d_aug(cb_v, colb_v, norb_v, rng=rng)
             kidx_b = aug_b["keep_idx"]
             yb_t = torch.from_numpy(yb_v[kidx_b]).long().to(device)
-            mb = yb_t >= 0
-            if mb.any():
+            mb_base = (yb_t >= 0) & (yb_t < num_base_head) if args.joint_head else (yb_t >= 0)
+            mb_mix = (yb_t >= num_base_head) if args.joint_head else torch.zeros_like(mb_base)
+            mb = mb_base
+            if mb_base.any() or mb_mix.any():
                 if args.joint_head:
                     lg_b, z_b, z_sem_b = model.forward_joint_with_sem(to_batch(aug_b, device))
-                    loss_rep = joint_base_supervision_loss(lg_b[mb], yb_t[mb], num_base_head, args.base_replay, focal=args.focal_base_replay, balanced_base=args.balanced_base)
-                    if args.base_lovasz > 0.0:
-                        loss_rep = loss_rep + args.base_lovasz * lovasz_fn(lg_b[mb, :num_base_head], yb_t[mb])
+                    loss_rep = lg_b.sum() * 0.0
+                    if mb_base.any():
+                        loss_rep = loss_rep + joint_base_supervision_loss(lg_b[mb_base], yb_t[mb_base], num_base_head, args.base_replay, focal=args.focal_base_replay, balanced_base=args.balanced_base)
+                        if args.base_lovasz > 0.0:
+                            loss_rep = loss_rep + args.base_lovasz * lovasz_fn(lg_b[mb_base, :num_base_head], yb_t[mb_base])
+                    if mb_mix.any() and args.dbase_mix_weight > 0.0:
+                        mix_cls_l = []
+                        for cid_m in torch.unique(yb_t[mb_mix]):
+                            mcm = yb_t == cid_m
+                            mix_cls_l.append(F.cross_entropy(lg_b[mcm], yb_t[mcm]))
+                        if mix_cls_l:
+                            loss_rep = loss_rep + args.dbase_mix_weight * torch.stack(mix_cls_l).mean()
                 else:
                     z_b = model.extract_feat(to_batch(aug_b, device))
                     z_sem_b = None
