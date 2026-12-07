@@ -5,7 +5,7 @@ import numpy as np
 import torch
 
 from ws_ss_fs3d.core.paths import get_scannet_raw_root, setup_sys_path
-from ws_ss_fs3d.core.eval import map_raw_to_novel_labels
+from ws_ss_fs3d.core.eval import map_raw_to_novel_labels, map_raw_to_generalized_labels
 
 setup_sys_path()
 from pointcept.datasets.transform import GridSample, CenterShift, NormalizeColor
@@ -144,7 +144,7 @@ def prepare_support_scenes(split_obj: dict, novel_ids: list) -> list:
     return out
 
 
-def preload_val_scenes(val_scenes: list, novel_ids: list, grid_size: float = 0.02) -> list:
+def preload_val_scenes(val_scenes: list, novel_ids: list, grid_size: float = 0.02, base_ids: list = None) -> list:
     """Pre-voxelizes official validation scenes into CPU RAM for fast exact full-resolution evaluation."""
     cs1 = CenterShift(apply_z=True)
     gs = GridSample(
@@ -159,7 +159,11 @@ def preload_val_scenes(val_scenes: list, novel_ids: list, grid_size: float = 0.0
         d = nc(cs2(gs(cs1(dict(coord=coord.copy(), color=color.copy(), normal=normal.copy())))))
         feat = np.concatenate([d["color"], d["normal"]], axis=1).astype(np.float32)
         full_gt = map_raw_to_novel_labels(raw_seg, novel_ids).astype(np.int8)
-        out.append((d["coord"].astype(np.float32), d["grid_coord"].astype(np.int32), feat, d["inverse"].astype(np.int32), full_gt))
+        if base_ids is not None:
+            full_gen_gt = map_raw_to_generalized_labels(raw_seg, base_ids, novel_ids).astype(np.int8)
+            out.append((d["coord"].astype(np.float32), d["grid_coord"].astype(np.int32), feat, d["inverse"].astype(np.int32), full_gt, full_gen_gt))
+        else:
+            out.append((d["coord"].astype(np.float32), d["grid_coord"].astype(np.int32), feat, d["inverse"].astype(np.int32), full_gt))
     return out
 
 

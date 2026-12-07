@@ -28,7 +28,7 @@ setup_sys_path()
 from pointcept.datasets.transform import GridSample, CenterShift, NormalizeColor
 from pointcept.models.losses.lovasz import LovaszLoss
 from ws_ss_fs3d.core.ptv3_extractor import build_ptv3_model
-from ws_ss_fs3d.core.eval import map_raw_to_novel_labels
+from ws_ss_fs3d.core.eval import map_raw_to_novel_labels, resolve_class_names
 from ws_ss_fs3d.core.aug3d import base_voxelize_and_crop, apply_weak_3d_aug, apply_strong_3d_aug
 from ws_ss_fs3d.core.losses import (
     weighted_pointwise_ce,
@@ -38,6 +38,7 @@ from ws_ss_fs3d.core.losses import (
     early_learning_reg_loss,
     head_orthogonality_loss,
     base_bg_supervision_loss,
+    joint_base_supervision_loss,
     soft_balanced_joint_distill_loss,
     centered_semantic_align_loss,
 )
@@ -51,7 +52,7 @@ from ws_ss_fs3d.data.datasets import (
     extract_compact_support_instances,
     mix_support_instances_into_crop,
 )
-from ws_ss_fs3d.engine.models import FullBackbonePTv3, init_head_from_support, init_dual_semantic_head, evaluate_full_res
+from ws_ss_fs3d.engine.models import FullBackbonePTv3, init_head_from_support, init_dual_semantic_head, evaluate_full_res, evaluate_generalized_full_res
 from ws_ss_fs3d.methods.prototypes import (
     project_voxels,
     pool_superpoints_eq1,
@@ -604,8 +605,9 @@ def main():
     print(f"[INIT_STEP0 F{args.fold} k{args.shot} {run_mode_tag}] All={aud0['all_prec']:.1f}/{aud0['all_rec']:.1f} F1={aud0['all_f1']:.1f} Bg={aud0['bg_prec']:.1f}({aud0['bg_pass']:.1f}%) ({time.time()-t0:.1f}s)", flush=True)
 
     # 2. Build student & EMA teacher PTv3 models
+    base_names = resolve_class_names(base_ids, "scannet20")
     sup_scenes = prepare_support_scenes(sp_obj, novel_ids)
-    val_cache = preload_val_scenes(val_scenes, novel_ids)
+    val_cache = preload_val_scenes(val_scenes, novel_ids, base_ids=base_ids if args.joint_head else None)
 
     # Precompute unsupervised VLM cone mean mu_vlm over U to remove CLIP anisotropy during cross-modal alignment
     mu_vlm_dev = None
@@ -730,6 +732,14 @@ def main():
         _submit_next_u()
 
     refresh_set, eval_history, grad_checked = set(args.refresh_steps), [], False
+    if args.joint_head:
+        res0, gen0 = evaluate_generalized_full_res(teacher, val_cache, base_names, novel_names, device)
+        eval_history.append(dict(step=0, **res0, gen=gen0))
+        print(
+            f"  [INIT-EVAL step 0] mIoU-B={gen0['mIoU_B']:.2f}% mIoU-N={gen0['mIoU_N']:.2f}% "
+            f"mIoU-A={gen0['mIoU_A']:.2f}% HM={gen0['HM']:.2f}% | marg_N={res0['mIoU']:.2f}%",
+            flush=True,
+        )
     t_train_start = time.time()
     acc_tot = acc_sup = acc_u = acc_bg = acc_elr = acc_orth = 0.0
     acc_cnt = 0
@@ -893,7 +903,7 @@ def main():
             if mb.any():
                 if args.joint_head:
                     lg_b, z_b, z_sem_b = model.forward_joint_with_sem(to_batch(aug_b, device))
-                    loss_rep = args.base_replay * F.cross_entropy(lg_b[mb], yb_t[mb])
+                    loss_rep = joint_base_supervision_loss(lg_b[mb], yb_t[mb], num_base_head, args.base_replay, focal=args.focal_base_replay)
                 else:
                     z_b = model.extract_feat(to_batch(aug_b, device))
                     z_sem_b = None
@@ -967,25 +977,58 @@ def main():
             acc_cnt = 0
 
         if args.eval_every > 0 and step % args.eval_every == 0 and step < args.steps:
-            res_mid = evaluate_full_res(teacher, val_cache, novel_names, device)
-            eval_history.append(dict(step=step, **res_mid))
-            metrics_logger.log(dict(step=step, val_miou=round(res_mid["mIoU"], 2), val_prec=round(res_mid["prec"], 1), val_rec=round(res_mid["rec"], 1)))
-            print(f"  [MID-EVAL step {step}] EMA mIoU={res_mid['mIoU']:.2f}% P={res_mid['prec']:.1f}% R={res_mid['rec']:.1f}%", flush=True)
+            if args.joint_head:
+                res_mid, gen_mid = evaluate_generalized_full_res(teacher, val_cache, base_names, novel_names, device)
+                eval_history.append(dict(step=step, **res_mid, gen=gen_mid))
+                metrics_logger.log(dict(
+                    step=step, val_miou=round(res_mid["mIoU"], 2), val_prec=round(res_mid["prec"], 1), val_rec=round(res_mid["rec"], 1),
+                    val_miou_b=round(gen_mid["mIoU_B"], 2), val_miou_n=round(gen_mid["mIoU_N"], 2), val_miou_a=round(gen_mid["mIoU_A"], 2), val_hm=round(gen_mid["HM"], 2),
+                ))
+                print(
+                    f"  [MID-EVAL step {step}] mIoU-B={gen_mid['mIoU_B']:.2f}% mIoU-N={gen_mid['mIoU_N']:.2f}% mIoU-A={gen_mid['mIoU_A']:.2f}% HM={gen_mid['HM']:.2f}% "
+                    f"| marg={res_mid['mIoU']:.2f}% (P={res_mid['prec']:.1f}% R={res_mid['rec']:.1f}%)",
+                    flush=True,
+                )
+            else:
+                res_mid = evaluate_full_res(teacher, val_cache, novel_names, device)
+                eval_history.append(dict(step=step, **res_mid))
+                metrics_logger.log(dict(step=step, val_miou=round(res_mid["mIoU"], 2), val_prec=round(res_mid["prec"], 1), val_rec=round(res_mid["rec"], 1)))
+                print(f"  [MID-EVAL step {step}] EMA mIoU={res_mid['mIoU']:.2f}% P={res_mid['prec']:.1f}% R={res_mid['rec']:.1f}%", flush=True)
 
     u_pool.shutdown(wait=False)
-    res_teacher = evaluate_full_res(teacher, val_cache, novel_names, device)
-    res_student = evaluate_full_res(model, val_cache, novel_names, device)
-    metrics_logger.log(dict(step=args.steps, val_miou=round(res_teacher["mIoU"], 2), val_prec=round(res_teacher["prec"], 1), val_rec=round(res_teacher["rec"], 1)))
+    gen_teacher = gen_student = None
+    if args.joint_head:
+        res_teacher, gen_teacher = evaluate_generalized_full_res(teacher, val_cache, base_names, novel_names, device)
+        res_student, gen_student = evaluate_generalized_full_res(model, val_cache, base_names, novel_names, device)
+        metrics_logger.log(dict(
+            step=args.steps, val_miou=round(res_teacher["mIoU"], 2), val_prec=round(res_teacher["prec"], 1), val_rec=round(res_teacher["rec"], 1),
+            val_miou_b=round(gen_teacher["mIoU_B"], 2), val_miou_n=round(gen_teacher["mIoU_N"], 2), val_miou_a=round(gen_teacher["mIoU_A"], 2), val_hm=round(gen_teacher["HM"], 2),
+        ))
+    else:
+        res_teacher = evaluate_full_res(teacher, val_cache, novel_names, device)
+        res_student = evaluate_full_res(model, val_cache, novel_names, device)
+        metrics_logger.log(dict(step=args.steps, val_miou=round(res_teacher["mIoU"], 2), val_prec=round(res_teacher["prec"], 1), val_rec=round(res_teacher["rec"], 1)))
     worst3 = sorted(res_teacher["per_class_iou"].items(), key=lambda kv: kv[1])[:3]
     worst_str = " ".join(f"{k}={v:.1f}" for k, v in worst3)
-    print(f"[FINAL] F{args.fold} k{args.shot} {run_mode_tag} | EMA={res_teacher['mIoU']:.2f}% (P={res_teacher['prec']:.1f}% R={res_teacher['rec']:.1f}%) | Stu={res_student['mIoU']:.2f}% | worst3: {worst_str} ({time.time()-t0:.1f}s)", flush=True)
+    if gen_teacher is not None:
+        print(
+            f"[FINAL] F{args.fold} k{args.shot} {run_mode_tag} | GEN B={gen_teacher['mIoU_B']:.2f}% N={gen_teacher['mIoU_N']:.2f}% A={gen_teacher['mIoU_A']:.2f}% HM={gen_teacher['HM']:.2f}% "
+            f"| EMA={res_teacher['mIoU']:.2f}% (P={res_teacher['prec']:.1f}% R={res_teacher['rec']:.1f}%) | Stu={res_student['mIoU']:.2f}% (HM={gen_student['HM']:.2f}%) | worst3: {worst_str} ({time.time()-t0:.1f}s)",
+            flush=True,
+        )
+    else:
+        print(f"[FINAL] F{args.fold} k{args.shot} {run_mode_tag} | EMA={res_teacher['mIoU']:.2f}% (P={res_teacher['prec']:.1f}% R={res_teacher['rec']:.1f}%) | Stu={res_student['mIoU']:.2f}% | worst3: {worst_str} ({time.time()-t0:.1f}s)", flush=True)
 
     os.makedirs(os.path.dirname(args.out_json), exist_ok=True)
     save_args = vars(args)
     if args.oracle_mode != "none":
         save_args["vlm_mode"] = args.oracle_mode
+    payload = dict(args=save_args, result=res_teacher, student_result=res_student, refresh_audits=refresh_audits, eval_history=eval_history)
+    if gen_teacher is not None:
+        payload["gen_result"] = gen_teacher
+        payload["student_gen_result"] = gen_student
     with open(args.out_json, "w", encoding="utf-8") as f:
-        json.dump(dict(args=save_args, result=res_teacher, student_result=res_student, refresh_audits=refresh_audits, eval_history=eval_history), f, indent=2)
+        json.dump(payload, f, indent=2)
     if args.save_ckpt:
         os.makedirs(os.path.dirname(args.save_ckpt), exist_ok=True)
         torch.save(dict(backbone=teacher.backbone.state_dict(), head=teacher.head.state_dict(), layer=args.layer, num_novel=num_novel), args.save_ckpt)

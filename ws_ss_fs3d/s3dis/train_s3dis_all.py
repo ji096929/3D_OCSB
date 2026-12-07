@@ -24,7 +24,7 @@ setup_sys_path()
 from pointcept.datasets.transform import GridSample, CenterShift, NormalizeColor
 from pointcept.models.losses.lovasz import LovaszLoss
 from ws_ss_fs3d.core.ptv3_extractor import build_ptv3_model
-from ws_ss_fs3d.core.eval import map_raw_to_novel_labels
+from ws_ss_fs3d.core.eval import map_raw_to_novel_labels, map_raw_to_generalized_labels, resolve_class_names
 from ws_ss_fs3d.core.aug3d import base_voxelize_and_crop, apply_weak_3d_aug, apply_strong_3d_aug
 from ws_ss_fs3d.core.losses import (
     weighted_pointwise_ce,
@@ -34,6 +34,7 @@ from ws_ss_fs3d.core.losses import (
     early_learning_reg_loss,
     head_orthogonality_loss,
     base_bg_supervision_loss,
+    joint_base_supervision_loss,
     soft_balanced_joint_distill_loss,
     centered_semantic_align_loss,
 )
@@ -43,7 +44,7 @@ from ws_ss_fs3d.data.datasets import (
     extract_compact_support_instances,
     mix_support_instances_into_crop,
 )
-from ws_ss_fs3d.engine.models import FullBackbonePTv3, init_head_from_support, init_dual_semantic_head, evaluate_full_res
+from ws_ss_fs3d.engine.models import FullBackbonePTv3, init_head_from_support, init_dual_semantic_head, evaluate_full_res, evaluate_generalized_full_res
 from ws_ss_fs3d.methods.prototypes import (
     pool_superpoints_eq1,
     compute_support_prototypes_eq2,
@@ -72,7 +73,7 @@ def prepare_s3dis_support(s3dis_root: str, split_obj: dict, novel_ids: list) -> 
     return out
 
 
-def preload_s3dis_val(s3dis_root: str, val_scenes: list, novel_ids: list, grid_size: float = 0.04) -> list:
+def preload_s3dis_val(s3dis_root: str, val_scenes: list, novel_ids: list, grid_size: float = 0.04, base_ids: list = None) -> list:
     cs1 = CenterShift(apply_z=True)
     gs = GridSample(
         grid_size=grid_size, hash_type="fnv", mode="train",
@@ -86,7 +87,11 @@ def preload_s3dis_val(s3dis_root: str, val_scenes: list, novel_ids: list, grid_s
         full_gt = map_raw_to_novel_labels(raw_seg, novel_ids)
         data = nc(cs2(gs(cs1(dict(coord=coord.copy(), color=color.copy(), normal=normal.copy())))))
         feat = np.concatenate([data["color"], data["normal"]], axis=1).astype(np.float32)
-        out.append((data["coord"].astype(np.float32), data["grid_coord"].astype(np.int32), feat, data["inverse"].astype(np.int32), full_gt.astype(np.int8)))
+        if base_ids is not None:
+            full_gen_gt = map_raw_to_generalized_labels(raw_seg, base_ids, novel_ids).astype(np.int8)
+            out.append((data["coord"].astype(np.float32), data["grid_coord"].astype(np.int32), feat, data["inverse"].astype(np.int32), full_gt.astype(np.int8), full_gen_gt))
+        else:
+            out.append((data["coord"].astype(np.float32), data["grid_coord"].astype(np.int32), feat, data["inverse"].astype(np.int32), full_gt.astype(np.int8)))
     return out
 
 
@@ -578,8 +583,9 @@ def main():
             blind_novel_mask = torch.tensor(bm, dtype=torch.bool, device=device)
             print(f"  [BLIND_BG_PROTECT] protected={[novel_names[i] for i, b in enumerate(bm) if b]}", flush=True)
 
+    base_names = resolve_class_names(base_ids, "s3dis")
     sup_scenes = prepare_s3dis_support(args.s3dis_root, sp_obj, novel_ids)
-    val_cache = preload_s3dis_val(args.s3dis_root, val_scenes, novel_ids, grid_size=args.grid_size)
+    val_cache = preload_s3dis_val(args.s3dis_root, val_scenes, novel_ids, grid_size=args.grid_size, base_ids=base_ids if args.joint_head else None)
 
     mu_vlm_dev, zvl_u0_pw = None, None
     if (args.vlm_align > 0.0 or args.dual_head) and vlm_pack is not None:
@@ -669,6 +675,14 @@ def main():
     u_order, u_ptr, u_ctr = rng.permutation(len(u_scenes)), 0, 0
     refresh_set = set(args.refresh_steps) if args.method in ("ocsb_v3", "mm_ocsb", "mm_nobridge", "ctb3d", "ocsb_soft", "nobridge_soft") else set()
     eval_history, refresh_audits = [], ([dict(step=0, **aud0)] if aud0 is not None else [])
+    if args.joint_head:
+        res0, gen0 = evaluate_generalized_full_res(teacher if teacher is not None else model, val_cache, base_names, novel_names, device)
+        eval_history.append(dict(step=0, **res0, gen=gen0))
+        print(
+            f"  [INIT-EVAL step 0] mIoU-B={gen0['mIoU_B']:.2f}% mIoU-N={gen0['mIoU_N']:.2f}% "
+            f"mIoU-A={gen0['mIoU_A']:.2f}% HM={gen0['HM']:.2f}% | marg_N={res0['mIoU']:.2f}%",
+            flush=True,
+        )
     t_tr = time.time()
     acc_tot = acc_sup = acc_u = acc_bg = acc_elr = acc_orth = 0.0
     acc_cnt = 0
@@ -906,7 +920,7 @@ def main():
             if mb.any():
                 if args.joint_head:
                     lg_b, z_b, z_sem_b = model.forward_joint_with_sem(to_batch(aug_b, device))
-                    loss_rep = args.base_replay * F.cross_entropy(lg_b[mb], yb_t[mb])
+                    loss_rep = joint_base_supervision_loss(lg_b[mb], yb_t[mb], num_base_head, args.base_replay, focal=args.focal_base_replay)
                 else:
                     z_b = model.extract_feat(to_batch(aug_b, device))
                     z_sem_b = None
@@ -967,17 +981,55 @@ def main():
             acc_tot = acc_sup = acc_u = acc_bg = acc_elr = acc_orth = 0.0; acc_cnt = 0
 
         if args.eval_every > 0 and step % args.eval_every == 0 and step < args.steps:
-            res_mid = evaluate_full_res(teacher if teacher is not None else model, val_cache, novel_names, device)
-            eval_history.append(dict(step=step, **res_mid))
-            metrics_logger.log(dict(step=step, elapsed_sec=round(time.time() - t0, 1), val_mIoU=round(res_mid["mIoU"], 2), val_prec=round(res_mid["prec"], 2), val_rec=round(res_mid["rec"], 2)))
-            print(f"  [MID-EVAL step {step}] mIoU={res_mid['mIoU']:.2f}% P={res_mid['prec']:.1f}% R={res_mid['rec']:.1f}%", flush=True)
+            if args.joint_head:
+                res_mid, gen_mid = evaluate_generalized_full_res(teacher if teacher is not None else model, val_cache, base_names, novel_names, device)
+                eval_history.append(dict(step=step, **res_mid, gen=gen_mid))
+                metrics_logger.log(dict(
+                    step=step, elapsed_sec=round(time.time() - t0, 1),
+                    val_mIoU=round(res_mid["mIoU"], 2), val_prec=round(res_mid["prec"], 2), val_rec=round(res_mid["rec"], 2),
+                    val_miou_b=round(gen_mid["mIoU_B"], 2), val_miou_n=round(gen_mid["mIoU_N"], 2), val_miou_a=round(gen_mid["mIoU_A"], 2), val_hm=round(gen_mid["HM"], 2),
+                ))
+                print(
+                    f"  [MID-EVAL step {step}] mIoU-B={gen_mid['mIoU_B']:.2f}% mIoU-N={gen_mid['mIoU_N']:.2f}% mIoU-A={gen_mid['mIoU_A']:.2f}% HM={gen_mid['HM']:.2f}% "
+                    f"| marg={res_mid['mIoU']:.2f}% (P={res_mid['prec']:.1f}% R={res_mid['rec']:.1f}%)",
+                    flush=True,
+                )
+            else:
+                res_mid = evaluate_full_res(teacher if teacher is not None else model, val_cache, novel_names, device)
+                eval_history.append(dict(step=step, **res_mid))
+                metrics_logger.log(dict(step=step, elapsed_sec=round(time.time() - t0, 1), val_mIoU=round(res_mid["mIoU"], 2), val_prec=round(res_mid["prec"], 2), val_rec=round(res_mid["rec"], 2)))
+                print(f"  [MID-EVAL step {step}] mIoU={res_mid['mIoU']:.2f}% P={res_mid['prec']:.1f}% R={res_mid['rec']:.1f}%", flush=True)
 
-    res_final = evaluate_full_res(teacher if teacher is not None else model, val_cache, novel_names, device)
-    res_stu = evaluate_full_res(model, val_cache, novel_names, device) if teacher is not None else None
+    gen_final = gen_stu = None
+    if args.joint_head:
+        res_final, gen_final = evaluate_generalized_full_res(teacher if teacher is not None else model, val_cache, base_names, novel_names, device)
+        if teacher is not None:
+            res_stu, gen_stu = evaluate_generalized_full_res(model, val_cache, base_names, novel_names, device)
+        else:
+            res_stu = None
+        metrics_logger.log(dict(
+            step=args.steps, elapsed_sec=round(time.time() - t0, 1),
+            val_mIoU=round(res_final["mIoU"], 2), val_prec=round(res_final["prec"], 2), val_rec=round(res_final["rec"], 2),
+            val_miou_b=round(gen_final["mIoU_B"], 2), val_miou_n=round(gen_final["mIoU_N"], 2), val_miou_a=round(gen_final["mIoU_A"], 2), val_hm=round(gen_final["HM"], 2),
+        ))
+    else:
+        res_final = evaluate_full_res(teacher if teacher is not None else model, val_cache, novel_names, device)
+        res_stu = evaluate_full_res(model, val_cache, novel_names, device) if teacher is not None else None
     os.makedirs(os.path.dirname(args.out_json), exist_ok=True)
+    payload = dict(args=vars(args), result=res_final, student_result=res_stu, eval_history=eval_history, refresh_audits=refresh_audits)
+    if gen_final is not None:
+        payload["gen_result"] = gen_final
+        payload["student_gen_result"] = gen_stu
     with open(args.out_json, "w", encoding="utf-8") as f:
-        json.dump(dict(args=vars(args), result=res_final, student_result=res_stu, eval_history=eval_history, refresh_audits=refresh_audits), f, indent=2)
-    print(f"[S3DIS_FINAL] {args.method:14s} f{args.fold} k{args.shot} sp{args.split_id} | mIoU={res_final['mIoU']:.2f}% P={res_final['prec']:.1f}% R={res_final['rec']:.1f}% ({time.time()-t0:.1f}s)", flush=True)
+        json.dump(payload, f, indent=2)
+    if gen_final is not None:
+        print(
+            f"[S3DIS_FINAL] {args.method:14s} f{args.fold} k{args.shot} sp{args.split_id} | GEN B={gen_final['mIoU_B']:.2f}% N={gen_final['mIoU_N']:.2f}% A={gen_final['mIoU_A']:.2f}% HM={gen_final['HM']:.2f}% "
+            f"| mIoU={res_final['mIoU']:.2f}% P={res_final['prec']:.1f}% R={res_final['rec']:.1f}% ({time.time()-t0:.1f}s)",
+            flush=True,
+        )
+    else:
+        print(f"[S3DIS_FINAL] {args.method:14s} f{args.fold} k{args.shot} sp{args.split_id} | mIoU={res_final['mIoU']:.2f}% P={res_final['prec']:.1f}% R={res_final['rec']:.1f}% ({time.time()-t0:.1f}s)", flush=True)
 
 
 if __name__ == "__main__":

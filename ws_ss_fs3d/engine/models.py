@@ -5,7 +5,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from ws_ss_fs3d.core.eval import FullResCumulEvaluator
+from ws_ss_fs3d.core.eval import FullResCumulEvaluator, FullResGeneralizedEvaluator
 from ws_ss_fs3d.core.aug3d import base_voxelize_and_crop, apply_weak_3d_aug
 from ws_ss_fs3d.data.datasets import to_batch
 
@@ -277,7 +277,8 @@ def init_dual_semantic_head(
 def evaluate_full_res(model: FullBackbonePTv3, val_cache: list, novel_names: list, device: torch.device) -> dict:
     model.eval()
     ev = FullResCumulEvaluator(novel_names)
-    for coord, grid_coord, feat, inv, full_gt in val_cache:
+    for item in val_cache:
+        coord, grid_coord, feat, inv, full_gt = item[:5]
         batch = dict(
             coord=torch.from_numpy(coord).to(device),
             grid_coord=torch.from_numpy(grid_coord).to(device),
@@ -287,3 +288,36 @@ def evaluate_full_res(model: FullBackbonePTv3, val_cache: list, novel_names: lis
         v_pred = model(batch).argmax(dim=-1).cpu().numpy().astype(np.int32)
         ev.update(v_pred[inv], full_gt)
     return ev.summary()
+
+
+@torch.no_grad()
+def evaluate_generalized_full_res(
+    model: FullBackbonePTv3,
+    val_cache: list,
+    base_names: list,
+    novel_names: list,
+    device: torch.device,
+) -> tuple:
+    """Single-pass full-resolution evaluation returning BOTH (marginalized novel, generalized B+N) dicts."""
+    model.eval()
+    ev_nov = FullResCumulEvaluator(novel_names)
+    ev_gen = FullResGeneralizedEvaluator(base_names, novel_names)
+    n_base = len(base_names)
+    for item in val_cache:
+        coord, grid_coord, feat, inv, full_gt, full_gen_gt = item
+        batch = dict(
+            coord=torch.from_numpy(coord).to(device),
+            grid_coord=torch.from_numpy(grid_coord).to(device),
+            feat=torch.from_numpy(feat).to(device),
+            offset=torch.tensor([coord.shape[0]], dtype=torch.long, device=device),
+        )
+        lg_joint, _ = model.forward_joint(batch)
+        v_pred_nov = model.marginalize_to_novel(lg_joint).argmax(dim=-1).cpu().numpy().astype(np.int32)
+        ev_nov.update(v_pred_nov[inv], full_gt)
+        if lg_joint.shape[-1] == n_base + len(novel_names):
+            v_pred_gen = lg_joint.argmax(dim=-1).cpu().numpy().astype(np.int32)
+        else:
+            lg_use = torch.cat([lg_joint[:, :n_base], lg_joint[:, model.num_base:]], dim=-1)
+            v_pred_gen = lg_use.argmax(dim=-1).cpu().numpy().astype(np.int32)
+        ev_gen.update(v_pred_gen[inv], full_gen_gt)
+    return ev_nov.summary(), ev_gen.summary()

@@ -115,6 +115,24 @@ def base_bg_supervision_loss(
     return weight * (loss_bg0 + 0.5 * loss_baux)
 
 
+def joint_base_supervision_loss(
+    logits_joint: torch.Tensor,
+    base_targets: torch.Tensor,
+    num_base: int,
+    weight: float,
+    focal: bool = True,
+) -> torch.Tensor:
+    """Clean 40% D_base supervision for unified (B+N) head via exact decomposition:
+    -log P(b|x) = -log P(B|x) [focalized when focal=True] + -log P(b|B, x).
+    """
+    if not focal:
+        return weight * F.cross_entropy(logits_joint, base_targets)
+    p_bg = F.softmax(logits_joint, dim=-1)[:, :num_base].sum(dim=-1).clamp_min(1e-6)
+    loss_bg = (((1.0 - p_bg) ** 2) * (-torch.log(p_bg))).mean()
+    loss_base = F.cross_entropy(logits_joint[:, :num_base], base_targets)
+    return weight * (loss_bg + loss_base)
+
+
 def soft_balanced_joint_distill_loss(
     logits_joint: torch.Tensor,
     target_probs: torch.Tensor,
