@@ -78,11 +78,14 @@ def fg_class_balanced_weighted_ce(logits: torch.Tensor, target: torch.Tensor, we
     return logits.sum() * 0.0
 
 
-def early_learning_reg_loss(student_logits: torch.Tensor, teacher_probs: torch.Tensor) -> torch.Tensor:
-    """Early-Learning Regularization (ELR, NeurIPS'20): minimizes log(1 - <p_s, t_ema>) to prevent noise memorization."""
+def early_learning_reg_loss(student_logits: torch.Tensor, teacher_probs: torch.Tensor, weight: torch.Tensor = None) -> torch.Tensor:
+    """Early-Learning Regularization (ELR) with optional OCSB uncertainty weighting (1 - w_i)."""
     p_s = F.softmax(student_logits, dim=-1).clamp(1e-4, 1.0 - 1e-4)
     dot = (p_s * teacher_probs).sum(dim=-1)
-    return torch.log((1.0 - dot).clamp_min(0.10)).mean() + math.log(10.0)
+    per_pt = torch.log((1.0 - dot).clamp_min(0.10)) + math.log(10.0)
+    if weight is not None:
+        return (weight * per_pt).mean()
+    return per_pt.mean()
 
 
 def head_orthogonality_loss(head_weight: torch.Tensor) -> torch.Tensor:

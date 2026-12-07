@@ -500,6 +500,7 @@ def main():
     ap.add_argument("--ema-decay", type=float, default=0.99)
     ap.add_argument("--ema-distill", type=float, default=0.0)
     ap.add_argument("--elr-weight", type=float, default=1.0)
+    ap.add_argument("--risk-elr", action="store_true")
     ap.add_argument("--orth-head", type=float, default=0.2)
     ap.add_argument("--joint-head", action="store_true")
     ap.add_argument("--dual-head", action="store_true")
@@ -868,7 +869,8 @@ def main():
                             teacher.eval()
                             with torch.no_grad():
                                 t_ema = F.softmax(teacher(to_batch(aug_w, device)), dim=-1)[torch.from_numpy(kidx).long().to(device)].detach()
-                            loss_elr = (args.elr_weight * eff_u) * early_learning_reg_loss(lg_u[m_valid], t_ema[m_valid])
+                            risk_w = (1.0 - w_u[m_valid].clamp(0.0, 1.0)) if args.risk_elr else None
+                            loss_elr = (args.elr_weight * eff_u) * early_learning_reg_loss(lg_u[m_valid], t_ema[m_valid], weight=risk_w)
                             ev = float(loss_elr.item()) / float(args.grad_accum); elr_v += ev; tot_v += ev
                             loss_u = loss_u + loss_elr
                         (loss_u / float(args.grad_accum)).backward()
