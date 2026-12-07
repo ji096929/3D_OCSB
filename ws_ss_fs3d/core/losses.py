@@ -117,11 +117,15 @@ def soft_balanced_joint_distill_loss(
     target_probs: torch.Tensor,
     num_base: int,
     num_novel: int,
+    blind_novel_mask: torch.Tensor = None,
 ) -> torch.Tensor:
     """Class-balanced soft cross-entropy over (B + N)-class calibrated posteriors on unlabeled U.
 
     Groups voxels by their marginalized MAP class (zero-hyperparameter gating) so vast background
     softmax tails never dilute rare novel classes, while preserving full (B + N)-class soft targets.
+    When blind_novel_mask ([N] bool) is provided, VLM-blind starved classes are excluded from U's
+    background repulsion (preventing false-negative U labels from erasing support-learned 3D classes,
+    while S and D_base still provide exact positive and negative supervision).
     """
     log_p = F.log_softmax(logits_joint, dim=-1)
     ce = -(target_probs * log_p).sum(dim=-1)
@@ -136,15 +140,25 @@ def soft_balanced_joint_distill_loss(
             wc = target_probs[mc, num_base + c]
             nv_losses.append((ce[mc] * wc).sum() / wc.sum().clamp_min(1e-6))
     m_bg = pred11 == 0
-    if m_bg.any() and nv_losses:
-        w_bg = q_bg[m_bg]
-        bg_l = (ce[m_bg] * w_bg).sum() / w_bg.sum().clamp_min(1e-6)
-        return 0.5 * bg_l + torch.stack(nv_losses).mean()
-    if nv_losses:
-        return torch.stack(nv_losses).mean()
     if m_bg.any():
         w_bg = q_bg[m_bg]
-        return (ce[m_bg] * w_bg).sum() / w_bg.sum().clamp_min(1e-6)
+        if blind_novel_mask is not None and blind_novel_mask.any():
+            keep_cols = torch.cat([
+                torch.ones((num_base,), dtype=torch.bool, device=logits_joint.device),
+                ~blind_novel_mask.to(logits_joint.device),
+            ])
+            log_p_bg = F.log_softmax(logits_joint[m_bg][:, keep_cols], dim=-1)
+            q_sub = target_probs[m_bg][:, keep_cols]
+            q_sub = q_sub / q_sub.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+            ce_bg = -(q_sub * log_p_bg).sum(dim=-1)
+            bg_l = (ce_bg * w_bg).sum() / w_bg.sum().clamp_min(1e-6)
+        else:
+            bg_l = (ce[m_bg] * w_bg).sum() / w_bg.sum().clamp_min(1e-6)
+        if nv_losses:
+            return 0.5 * bg_l + torch.stack(nv_losses).mean()
+        return bg_l
+    if nv_losses:
+        return torch.stack(nv_losses).mean()
     return logits_joint.sum() * 0.0
 
 

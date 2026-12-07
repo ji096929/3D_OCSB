@@ -249,7 +249,8 @@ def refresh_pseudo_bank_from_teacher(
             alpha_txt=args.vlm_alpha_txt, shot=k_shot,
             no_bridge=(args.vlm_mode == "nobridge_soft"),
             X3_sup=X3_sup, Xvl_sup=Xvl_sup, y_sup=y_sup,
-            prob_affine=True, sharpen_gamma=2.0,
+            prob_affine=True, sharpen_gamma=args.ocsb_gamma,
+            sharpen_fg_only=(not args.ocsb_sharpen_all),
             target_gap_3d=(ctb_ctx.get("gap_3d_0") if ctb_ctx is not None else None),
         )
         if args.joint_head and not args.ctb_hard_labels:
@@ -338,6 +339,9 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--ctb-no-mlp", action="store_true", help="Ablation: linear-only CTB without residual MLP.")
     ap.add_argument("--ctb-no-diff", action="store_true", help="Ablation: disable intra-scene manifold diffusion in CTB.")
     ap.add_argument("--ctb-hard-labels", action="store_true", help="Ablation: train student with hard CTB pseudo-labels instead of soft posteriors.")
+    ap.add_argument("--ocsb-gamma", type=float, default=1.5, help="Monotonic marginalized power sharpening exponent for OCSB soft targets.")
+    ap.add_argument("--ocsb-sharpen-all", action="store_true", help="Sharpen both FG and BG superpoints (default sharpens predicted FG only).")
+    ap.add_argument("--protect-blind-bg", action="store_true", help="Exclude VLM-blind starved classes from U background repulsion.")
     ap.add_argument("--oracle-mode", default="none", choices=["none", "oracle_full", "oracle_add_c", "oracle_prune_fp"])
     ap.add_argument("--log-every", type=int, default=25)
     ap.add_argument("--eval-every", type=int, default=500)
@@ -472,7 +476,8 @@ def main():
                 alpha_txt=args.vlm_alpha_txt, shot=args.shot,
                 no_bridge=(args.vlm_mode == "nobridge_soft"),
                 X3_sup=X3_sup0, Xvl_sup=Xvl_sup0, y_sup=y_sup0,
-                prob_affine=True, sharpen_gamma=2.0, out_stats=ocsb_stats0,
+                prob_affine=True, sharpen_gamma=args.ocsb_gamma,
+                sharpen_fg_only=(not args.ocsb_sharpen_all), out_stats=ocsb_stats0,
             )
             ctb_ctx = dict(gap_3d_0=ocsb_stats0.get("gap_3d"))
         # Only damp a 1-shot support class if its visual prototype has negative text margin and low coverage
@@ -494,6 +499,16 @@ def main():
             sp_prob_bank = {sc: P_joint0[offs[i]:offs[i + 1]].copy() for i, sc in enumerate(u_scenes)}
             if ctb_ctx is not None:
                 ctb_ctx["prev_prob_bank"] = sp_prob_bank
+        blind_novel_mask = None
+        if args.protect_blind_bg and args.vlm_mode in ("ocsb_soft", "nobridge_soft"):
+            Tb0 = F.normalize(vlm_pack["T20"][base_ids].float().to(device), dim=-1)
+            tm_sup = (pvl_fg0 * Tn0).sum(dim=-1) - (pvl_fg0 @ Tb0.T).max(dim=1).values
+            val_p = p_sp0[p_sp0 >= 0]
+            u_cov = np.array([(val_p == (c + 1)).mean() if val_p.size > 0 else 0.0 for c in range(num_novel)])
+            bm = [(float(tm_sup[c].item()) < 0.0 and float(u_cov[c]) < 0.003) for c in range(num_novel)]
+            if any(bm):
+                blind_novel_mask = torch.tensor(bm, dtype=torch.bool, device=device)
+                print(f"  [BLIND_BG_PROTECT] protected={[novel_names[i] for i, b in enumerate(bm) if b]}", flush=True)
         # Compute transductive P_ctb-weighted 3D novel centroids over U for clean DualHead 3D init
         trans_p3_nv = None
         if args.joint_head:
@@ -794,7 +809,10 @@ def main():
                                     p_ema_j = F.softmax(lg_tw, dim=-1)[torch.from_numpy(kidx_u).long().to(device)]
                                 q_u = (1.0 - gamma_e) * q_u + gamma_e * p_ema_j[m_use_dev]
                                 del lg_tw, p_ema_j
-                            u_loss = soft_balanced_joint_distill_loss(lg_u_joint[m_use_dev], q_u, num_base_head, num_novel)
+                            u_loss = soft_balanced_joint_distill_loss(
+                                lg_u_joint[m_use_dev], q_u, num_base_head, num_novel,
+                                blind_novel_mask=locals().get("blind_novel_mask"),
+                            )
                             if args.u_lovasz_w > 0.0:
                                 p_mq = torch.cat([q_u[:, :num_base_head].sum(dim=-1, keepdim=True), q_u[:, num_base_head:]], dim=-1)
                                 top2_q = torch.topk(p_mq, k=2, dim=-1)
@@ -803,7 +821,12 @@ def main():
                                 y_lov = torch.full((lg_u.shape[0],), -1, dtype=torch.long, device=device)
                                 y_lov[m_use_dev] = torch.where(margin_q >= 0.05, pred_q, torch.full_like(pred_q, -1))
                                 if (y_lov > 0).any():
-                                    u_loss = u_loss + args.u_lovasz_w * lovasz_fn(lg_u, y_lov)
+                                    lg_lov = lg_u
+                                    bm_loc = locals().get("blind_novel_mask")
+                                    if bm_loc is not None and bm_loc.any():
+                                        lg_lov = lg_u.clone()
+                                        lg_lov[:, 1:][:, bm_loc] = -1e4
+                                    u_loss = u_loss + args.u_lovasz_w * lovasz_fn(lg_lov, y_lov)
                         else:
                             u_loss = lg_u.sum() * 0.0
                     else:

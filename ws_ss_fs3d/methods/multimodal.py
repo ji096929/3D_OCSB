@@ -378,7 +378,8 @@ def run_centered_ocsb_soft(
     zvl_db: torch.Tensor = None,
     y_db: torch.Tensor = None,
     prob_affine: bool = True,
-    sharpen_gamma: float = 2.0,
+    sharpen_gamma: float = 1.5,
+    sharpen_fg_only: bool = True,
     target_gap_3d: float = None,
     out_stats: dict = None,
 ) -> tuple:
@@ -562,7 +563,12 @@ def run_centered_ocsb_soft(
         pm = torch.cat([q_bg, P_cal[:, B:]], dim=1).clamp_min(1e-7)
         pms = pm.pow(sharpen_gamma)
         pms = pms / pms.sum(dim=1, keepdim=True).clamp_min(1e-7)
-        P_joint = torch.cat([pms[:, :1] * (P_cal[:, :B] / q_bg), pms[:, 1:]], dim=1)
+        P_sharp = torch.cat([pms[:, :1] * (P_cal[:, :B] / q_bg), pms[:, 1:]], dim=1)
+        if sharpen_fg_only:
+            is_fg = (pm.argmax(dim=1) > 0).unsqueeze(1)
+            P_joint = torch.where(is_fg, P_sharp, P_cal)
+        else:
+            P_joint = P_sharp
     else:
         P_joint = P_cal
     P11 = torch.cat([P_joint[:, :B].sum(dim=1, keepdim=True), P_joint[:, B:]], dim=1)

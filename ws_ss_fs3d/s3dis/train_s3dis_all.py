@@ -233,7 +233,8 @@ def build_s3dis_step0_bank(
                 alpha_txt=args.vlm_alpha_txt, shot=args.shot,
                 no_bridge=(args.method == "nobridge_soft"),
                 X3_sup=X3_sup, Xvl_sup=Xvl_sup, y_sup=y_sup,
-                prob_affine=True, sharpen_gamma=2.0, out_stats=ocsb_stats0,
+                prob_affine=True, sharpen_gamma=args.ocsb_gamma,
+                sharpen_fg_only=(not args.ocsb_sharpen_all), out_stats=ocsb_stats0,
             )
             clut_ctx = dict(gap_3d_0=ocsb_stats0.get("gap_3d"))
         if args.joint_head:
@@ -433,7 +434,8 @@ def refresh_s3dis_bank(
             alpha_txt=args.vlm_alpha_txt, shot=args.shot,
             no_bridge=(args.method == "nobridge_soft"),
             X3_sup=X3_sup, Xvl_sup=Xvl_sup, y_sup=y_sup,
-            prob_affine=True, sharpen_gamma=2.0,
+            prob_affine=True, sharpen_gamma=args.ocsb_gamma,
+            sharpen_fg_only=(not args.ocsb_sharpen_all),
             target_gap_3d=(clut_ctx.get("gap_3d_0") if clut_ctx is not None else None),
         )
         if args.joint_head:
@@ -508,6 +510,9 @@ def main():
     ap.add_argument("--ctb-temp", type=float, default=0.65)
     ap.add_argument("--ctb-no-mlp", action="store_true")
     ap.add_argument("--ctb-no-diff", action="store_true")
+    ap.add_argument("--ocsb-gamma", type=float, default=1.5)
+    ap.add_argument("--ocsb-sharpen-all", action="store_true")
+    ap.add_argument("--protect-blind-bg", action="store_true")
     ap.add_argument("--log-every", type=int, default=25)
     ap.add_argument("--eval-every", type=int, default=500)
     ap.add_argument("--out-json", required=True)
@@ -560,6 +565,17 @@ def main():
         for c_i in range(num_novel):
             if float(txt_margin0[c_i].item()) < 0.0:
                 sem_scale_init[len(eff_base_ids) + c_i] = 4.0
+    blind_novel_mask = None
+    if args.protect_blind_bg and args.method in ("ocsb_soft", "nobridge_soft") and vlm_pack is not None and sp_bank is not None:
+        Tb0 = F.normalize(vlm_pack["T20"][eff_base_ids].float(), dim=-1)
+        tm_sup = (pvl_fg0 * Tn0).sum(dim=-1) - (pvl_fg0 @ Tb0.T).max(dim=1).values
+        all_p = np.concatenate([sp_bank[sc][0] for sc in u_scenes])
+        val_p = all_p[all_p >= 0]
+        u_cov = np.array([(val_p == (c + 1)).mean() if val_p.size > 0 else 0.0 for c in range(num_novel)])
+        bm = [(float(tm_sup[c].item()) < 0.0 and float(u_cov[c]) < 0.003) for c in range(num_novel)]
+        if any(bm):
+            blind_novel_mask = torch.tensor(bm, dtype=torch.bool, device=device)
+            print(f"  [BLIND_BG_PROTECT] protected={[novel_names[i] for i, b in enumerate(bm) if b]}", flush=True)
 
     sup_scenes = prepare_s3dis_support(args.s3dis_root, sp_obj, novel_ids)
     val_cache = preload_s3dis_val(args.s3dis_root, val_scenes, novel_ids, grid_size=args.grid_size)
@@ -804,7 +820,10 @@ def main():
                                         p_ema_j = F.softmax(lg_tw, dim=-1)[torch.from_numpy(kidx).long().to(device)]
                                     q_u = (1.0 - gamma_e) * q_u + gamma_e * p_ema_j[m_use_dev]
                                     del lg_tw, p_ema_j
-                                u_loss = soft_balanced_joint_distill_loss(lg_u_joint[m_use_dev], q_u, num_base_head, num_novel)
+                                u_loss = soft_balanced_joint_distill_loss(
+                                    lg_u_joint[m_use_dev], q_u, num_base_head, num_novel,
+                                    blind_novel_mask=blind_novel_mask,
+                                )
                                 if args.u_lovasz_w > 0.0:
                                     p_mq = torch.cat([q_u[:, :num_base_head].sum(dim=-1, keepdim=True), q_u[:, num_base_head:]], dim=-1)
                                     top2_q = torch.topk(p_mq, k=2, dim=-1)
@@ -813,7 +832,11 @@ def main():
                                     y_lov = torch.full((lg_u.shape[0],), -1, dtype=torch.long, device=device)
                                     y_lov[m_use_dev] = torch.where(margin_q >= 0.05, pred_q, torch.full_like(pred_q, -1))
                                     if (y_lov > 0).any():
-                                        u_loss = u_loss + args.u_lovasz_w * lovasz_fn(lg_u, y_lov)
+                                        lg_lov = lg_u
+                                        if blind_novel_mask is not None and blind_novel_mask.any():
+                                            lg_lov = lg_u.clone()
+                                            lg_lov[:, 1:][:, blind_novel_mask] = -1e4
+                                        u_loss = u_loss + args.u_lovasz_w * lovasz_fn(lg_lov, y_lov)
                             else:
                                 u_loss = lg_u.sum() * 0.0
                         else:
