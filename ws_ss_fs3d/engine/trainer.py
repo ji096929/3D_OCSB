@@ -776,10 +776,16 @@ def main():
     for p in teacher.parameters():
         p.requires_grad = False
     teacher.eval()
-    ref_base_teacher = copy.deepcopy(teacher).eval() if (args.joint_head and args.base_kd > 0.0) else None
-    if ref_base_teacher is not None:
+    ref_base_teacher = None
+    if args.joint_head and args.base_kd > 0.0:
+        ref_base_teacher = FullBackbonePTv3(
+            build_ptv3_model(args.ckpt, num_classes=10, device=device).backbone,
+            num_novel, layer=args.layer, num_base=num_base_head, vlm_dim=vlm_dim_head, dual_head=(args.dual_head and args.joint_head),
+        ).to(device)
+        ref_base_teacher.load_state_dict(model.state_dict())
         for p in ref_base_teacher.parameters():
             p.requires_grad = False
+        ref_base_teacher.eval()
 
     enc_params, dec_params, head_params = [], [], model.head_parameters()
     base_aux_head = torch.nn.Linear(model.feat_dim, len(base_ids)).to(device) if (args.base_replay > 0.0 and not args.joint_head) else None
@@ -1054,7 +1060,7 @@ def main():
                             loss_rep = loss_rep + args.base_lovasz * lovasz_fn(lg_b[mb_base, :num_base_head], yb_t[mb_base])
                         if ref_base_teacher is not None and args.base_kd > 0.0:
                             with torch.no_grad():
-                                ref_lg, ref_zb = ref_base_teacher.forward_joint(b_b)
+                                ref_lg, ref_zb = ref_base_teacher.forward_joint(to_batch(aug_b, device))
                             z_cos_l = (1.0 - (F.normalize(z_b[mb_base], dim=-1) * F.normalize(ref_zb[mb_base], dim=-1)).sum(dim=-1)).mean()
                             p_ref_b = F.softmax(ref_lg[mb_base, :num_base_head], dim=-1)
                             kl_b = F.kl_div(F.log_softmax(lg_b[mb_base, :num_base_head], dim=-1), p_ref_b, reduction="batchmean")
