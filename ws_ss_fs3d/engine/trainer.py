@@ -476,6 +476,7 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--lr-dec", type=float, default=3e-4)
     ap.add_argument("--lr-head", type=float, default=3e-3)
     ap.add_argument("--u-weight", type=float, default=0.25)
+    ap.add_argument("--u-weight-after-refresh", type=float, default=-1.0, help="If >=0, switches u_weight to this value after the first EMA teacher refresh.")
     ap.add_argument("--lovasz-w", type=float, default=0.5)
     ap.add_argument("--u-balanced-ce", action="store_true")
     ap.add_argument("--u-lovasz-w", type=float, default=0.0)
@@ -1157,7 +1158,9 @@ def main():
 
         model.train()
         opt.zero_grad(set_to_none=True)
-        eff_u_scale = args.u_weight * min(1.0, float(step) / 100.0)
+        first_ref = min(args.refresh_steps) if args.refresh_steps else 10**9
+        cur_u_w = args.u_weight_after_refresh if (args.u_weight_after_refresh >= 0.0 and step >= first_ref) else args.u_weight
+        eff_u_scale = cur_u_w * min(1.0, float(step) / 100.0)
         if args.sup_weight_end >= 0.0:
             prog_s = float(step - 1) / float(max(1, args.steps - 1))
             eff_sup_w = args.sup_weight_end + 0.5 * (args.sup_weight - args.sup_weight_end) * (1.0 + np.cos(np.pi * prog_s))

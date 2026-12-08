@@ -756,11 +756,17 @@ def run_ocsb_v2_bridging(
                 if v > med_v:
                     w_sp[p_sp == c] *= float(np.sqrt(med_v / float(v)))
 
+    w_c_mat = torch.zeros((R, num_novel + 1), device=device)
+    m_rec = (role_sp == 2) & (p_sp > 0)
+    if m_rec.any():
+        r_idx = torch.from_numpy(np.nonzero(m_rec)[0]).long().to(device)
+        c_idx = torch.from_numpy(p_sp[m_rec].astype(np.int64)).long().to(device)
+        w_c_mat[r_idx, c_idx] = torch.from_numpy(w_sp[m_rec]).to(device)
     out_dict = dict(
         c0_hat=c0_hat, c_bar_hat=c_bar_hat, q_R=q0, P_bar=P_bar,
         Q_joint=F.softmax(lg_jf, dim=1), rho_u=rho_u, base_hi=base_hi,
         bridges=last_bridges, eta=last_eta, cf_rel=cf_rel,
-        w_C=torch.zeros((R, num_novel + 1), device=device),
+        w_C=w_c_mat,
         w_B={c: torch.ones((last_bridges[c].numel(),), device=device) for c in range(1, num_novel + 1)},
     )
     return p_sp, w_sp, role_sp, out_dict
