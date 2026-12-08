@@ -408,6 +408,38 @@ def compute_dbase_within_metric(z_db: torch.Tensor, y_db: torch.Tensor, num_base
     return evecs @ torch.diag(evals.clamp_min(1e-5).rsqrt()) @ evecs.T
 
 
+def build_sp_3d_context(
+    z_sp: torch.Tensor,
+    edge_src: np.ndarray,
+    edge_dst: np.ndarray,
+    edge_contact: np.ndarray = None,
+) -> torch.Tensor:
+    """Computes contact-weighted 1-hop 3D physical neighborhood context features per superpoint (pure 3D)."""
+    n_sp = z_sp.shape[0]
+    z_cpu = z_sp.detach().float().cpu()
+    ctx = torch.zeros_like(z_cpu)
+    cnt = torch.zeros((n_sp, 1), dtype=z_cpu.dtype)
+    if edge_src is not None and edge_src.size > 0:
+        s = torch.from_numpy(edge_src.astype(np.int64))
+        d = torch.from_numpy(edge_dst.astype(np.int64))
+        valid_e = (s >= 0) & (s < n_sp) & (d >= 0) & (d < n_sp)
+        if valid_e.any():
+            s, d = s[valid_e], d[valid_e]
+            if edge_contact is not None and edge_contact.size == edge_src.size:
+                w = torch.from_numpy(np.log1p(np.maximum(edge_contact[valid_e.numpy()].astype(np.float32), 0.0))).unsqueeze(1)
+            else:
+                w = torch.ones((s.shape[0], 1), dtype=z_cpu.dtype)
+            ctx.index_add_(0, s, z_cpu[d] * w)
+            ctx.index_add_(0, d, z_cpu[s] * w)
+            cnt.index_add_(0, s, w)
+            cnt.index_add_(0, d, w)
+    has = cnt.squeeze(1) > 0
+    out = z_cpu.clone()
+    if has.any():
+        out[has] = F.normalize(ctx[has] / cnt[has], dim=-1)
+    return out
+
+
 def _fit_anchored_bn_discriminator(
     base_pools: list,
     sup_pools: list,
@@ -422,6 +454,7 @@ def _fit_anchored_bn_discriminator(
     wd: float = 1e-2,
     w_init: torch.Tensor = None,
     b_init: torch.Tensor = None,
+    bias_l2: float = 0.0,
 ) -> tuple:
     """Support-anchored balanced (B+N) cosine discriminator for Counterfactual Bridge EM."""
     D = base_pools[0].shape[1]
@@ -485,6 +518,8 @@ def _fit_anchored_bn_discriminator(
             lg = 12.0 * (F.normalize(xb, dim=-1) @ F.normalize(W, dim=-1).T) + bias
             ce = F.cross_entropy(lg, yb, reduction="none")
             loss = (ce * wb).sum() / wb.sum().clamp_min(1e-6)
+            if bias_l2 > 0.0:
+                loss = loss + bias_l2 * (bias ** 2).mean()
             opt.zero_grad()
             loss.backward()
             opt.step()
@@ -508,8 +543,22 @@ def run_ocsb_v2_bridging(
     n_em_rounds: int = 2,
     fg_damp: bool = True,
     seed: int = 42,
+    g_u: torch.Tensor = None,
+    g_db: torch.Tensor = None,
+    g_sfg: torch.Tensor = None,
+    sb_geo: list = None,
+    neg_geo: dict = None,
+    alpha_geo: float = 0.0,
+    c_u: torch.Tensor = None,
+    c_db: torch.Tensor = None,
+    c_sfg: torch.Tensor = None,
+    sb_ctx: list = None,
+    neg_ctx: dict = None,
+    alpha_ctx: float = 0.0,
+    bias_l2: float = 0.0,
+    full_comp_csr: bool = False,
 ) -> tuple:
-    """Pure-3D 3D-OCSB v2 (Within-Class Base-Debiased Metric + Counterfactual Bridge EM + 1-Way 3D Edges).
+    """Pure-3D Context-Geo 3D-OCSB (Within-Class Base-Debiased Metric + Full-Competitor Counterfactual Bridge EM + 1-Way 3D Edges).
 
     Returns (p_sp, w_sp, role_sp, out_dict) fully compatible with audit_pseudo_bank & trainer loops.
     """
@@ -517,26 +566,71 @@ def run_ocsb_v2_bridging(
     R = z_u.shape[0]
     torch.manual_seed(seed)
 
+    use_geo = (alpha_geo > 0.0) and (g_u is not None) and (g_db is not None) and (g_sfg is not None)
+    use_ctx = (alpha_ctx > 0.0) and (c_u is not None) and (c_db is not None) and (c_sfg is not None)
+    mu_g = g_db.float().to(device).mean(dim=0, keepdim=True) if use_geo else None
+    sd_g = g_db.float().to(device).std(dim=0, keepdim=True).clamp_min(1e-3) if use_geo else None
+    ctx_dim = c_db.shape[1] if use_ctx else 0
+    geo_dim = g_db.shape[1] if use_geo else 0
+
+    def _fuse(z: torch.Tensor, c: torch.Tensor = None, g: torch.Tensor = None) -> torch.Tensor:
+        zd = z.float().to(device)
+        if zd.shape[0] == 0:
+            return torch.zeros((0, zd.shape[1] + ctx_dim + geo_dim), device=device)
+        if not use_ctx and not use_geo:
+            return F.normalize(zd, dim=-1)
+        parts = [F.normalize(zd, dim=-1)]
+        if use_ctx:
+            cd = c.float().to(device) if (c is not None and c.shape[0] == zd.shape[0]) else zd
+            parts.append(alpha_ctx * F.normalize(cd, dim=-1))
+        if use_geo:
+            gd = g.float().to(device) if (g is not None and g.shape[0] == zd.shape[0]) else mu_g.expand(zd.shape[0], -1)
+            gn = F.normalize(((gd - mu_g) / sd_g).clamp(-3.0, 3.0), dim=-1)
+            parts.append(alpha_geo * gn)
+        return F.normalize(torch.cat(parts, dim=-1), dim=-1)
+
+    zu_in = _fuse(z_u, c_u, g_u)
+    zdb_in = _fuse(z_db, c_db, g_db)
+    zsfg_in = _fuse(z_sfg, c_sfg, g_sfg)
+    sbs_in = [
+        _fuse(
+            sub_banks[i],
+            sb_ctx[i] if (use_ctx and sb_ctx is not None and i < len(sb_ctx)) else None,
+            sb_geo[i] if (use_geo and sb_geo is not None and i < len(sb_geo)) else None,
+        )
+        for i in range(num_novel)
+    ]
+    ns_in = {
+        c: _fuse(
+            neg_sup[c],
+            neg_ctx[c] if (use_ctx and neg_ctx is not None and c in neg_ctx) else None,
+            neg_geo[c] if (use_geo and neg_geo is not None and c in neg_geo) else None,
+        )
+        for c in range(1, num_novel + 1)
+    }
+
     # 1. Legal 40% D_base Within-Class Covariance Metric A = (Sigma_W + lambda I)^{-1/2}
-    A = compute_dbase_within_metric(z_db.to(device), y_db.to(device), num_base)
+    y_db_dev = y_db.long().to(device)
+    A = compute_dbase_within_metric(zdb_in, y_db_dev, num_base)
 
     def _tr(x: torch.Tensor) -> torch.Tensor:
         return F.normalize(x.float().to(device) @ A, dim=-1) if x.shape[0] > 0 else x.float().to(device)
 
-    zu = _tr(z_u)
-    zdb_full = _tr(z_db)
-    y_db_dev = y_db.long().to(device)
-    zsfg = _tr(z_sfg)
+    zu = _tr(zu_in)
+    zdb_full = _tr(zdb_in)
+    zsfg = _tr(zsfg_in)
     y_sfg_dev = y_sfg.long().to(device)
-    sbs = [_tr(sb) for sb in sub_banks]
-    nsup = {c: _tr(neg_sup[c]) if neg_sup[c].shape[0] > 0 else torch.zeros((0, zu.shape[1]), device=device) for c in range(1, num_novel + 1)}
+    sbs = [_tr(sb) for sb in sbs_in]
+    nsup = {c: _tr(ns_in[c]) if ns_in[c].shape[0] > 0 else torch.zeros((0, zu.shape[1]), device=device) for c in range(1, num_novel + 1)}
     zdb_sub = zdb_full[torch.linspace(0, zdb_full.shape[0] - 1, min(16000, zdb_full.shape[0])).long()] if zdb_full.shape[0] > 0 else zdb_full
 
     base_pools = [zdb_full[y_db_dev == b] for b in range(num_base)]
     sup_pools = [zsfg[y_sfg_dev == c] for c in range(1, num_novel + 1)]
 
     # 2. Initial generalized (B+N) Support+D_base discriminative anchor
-    W_cur, b_cur = _fit_anchored_bn_discriminator(base_pools, sup_pools, None, None, num_base, num_novel, device, br_frac=0.0, steps=180)
+    W_cur, b_cur = _fit_anchored_bn_discriminator(
+        base_pools, sup_pools, None, None, num_base, num_novel, device, br_frac=0.0, steps=180, bias_l2=bias_l2,
+    )
 
     with torch.no_grad():
         rho_db = _topk_mean_sim(zdb_sub[:min(4000, zdb_sub.shape[0])], zdb_sub, k=17) if zdb_sub.shape[0] > 1 else torch.zeros((1,), device=device)
@@ -578,6 +672,10 @@ def run_ocsb_v2_bridging(
                 neg_s = rho_u[idx]
                 if nsup[c].shape[0] > 0:
                     neg_s = torch.maximum(neg_s, _topk_mean_sim(z_B, nsup[c], k=16))
+                if full_comp_csr and num_novel > 1:
+                    other_sbs = [sbs[j] for j in range(num_novel) if j != (c - 1) and sbs[j].shape[0] > 0]
+                    if other_sbs:
+                        neg_s = torch.maximum(neg_s, (z_B @ torch.cat(other_sbs, dim=0).T).max(dim=1).values)
                 cf_risk = neg_s - pos_s
                 last_eta[c] = cf_risk
                 keep = (cf_risk <= torch.quantile(cf_risk, 0.70)) if idx.numel() >= 8 else torch.ones_like(cf_risk, dtype=torch.bool)
@@ -616,7 +714,7 @@ def run_ocsb_v2_bridging(
 
         W_cur, b_cur = _fit_anchored_bn_discriminator(
             base_pools, sup_pools, br_pools, br_wts, num_base, num_novel, device,
-            br_frac=0.5, steps=120, w_init=W_cur, b_init=b_cur,
+            br_frac=0.5, steps=120, w_init=W_cur, b_init=b_cur, bias_l2=bias_l2,
         )
 
     # 4. Final posterior & clean reliability-weighted pseudo-label export

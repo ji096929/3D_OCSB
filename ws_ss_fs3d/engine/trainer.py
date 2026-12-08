@@ -62,7 +62,7 @@ from ws_ss_fs3d.methods.prototypes import (
     build_support_negative_controls_eq8,
     build_clean_support_multiprotos,
 )
-from ws_ss_fs3d.methods.bridging import run_ocsb_bridging, run_ocsb_v2_bridging, build_trizone_prob_bank, export_sp_pseudo_labels, audit_pseudo_bank
+from ws_ss_fs3d.methods.bridging import run_ocsb_bridging, run_ocsb_v2_bridging, build_trizone_prob_bank, build_sp_3d_context, export_sp_pseudo_labels, audit_pseudo_bank
 from ws_ss_fs3d.methods.multimodal import run_mm_ocsb_bridging, run_gfsvl_plus, load_gfsvl_standard, run_centered_ocsb_soft
 from ws_ss_fs3d.methods.ctb import load_dbase_vlm_superpoints, collect_support_sp_samples, run_ctb_bridging
 
@@ -119,7 +119,10 @@ def refresh_pseudo_bank_from_teacher(
     base_sums = torch.zeros((len(base_ids), D), dtype=torch.float64, device=device)
     base_cnts = torch.zeros((len(base_ids),), dtype=torch.float64, device=device)
     bid_lut_r = {int(b): i for i, b in enumerate(base_ids)}
-    z_db_l, y_db_l = [], []
+    z_db_l, c_db_l, g_db_l, y_db_l = [], [], [], []
+    sp_geo_all = ctb_ctx.get("sp_geo_all") if ctb_ctx is not None else None
+    use_geo_r = bool(args.ocsb_v2 and args.ocsb_alpha_geo > 0.0 and sp_geo_all is not None)
+    use_ctx_r = bool(args.ocsb_v2 and args.ocsb_alpha_ctx > 0.0 and args.edge_dir and os.path.isdir(args.edge_dir))
     rng = np.random.default_rng(42)
     with ThreadPoolExecutor(max_workers=2) as ex:
         for sc_b, c, gc, ft, fidx, raw_seg, _ in ex.map(_load_scene_for_teacher, base_scans):
@@ -148,8 +151,19 @@ def refresh_pseudo_bank_from_teacher(
                     maj_b = cnts_b.argmax(axis=1)
                     keep_b = vs_b.cpu().numpy() & (tot_b >= 5) & (cnts_b.max(axis=1) >= 0.8 * tot_b)
                     if keep_b.any():
-                        z_db_l.append(zs_b.cpu()[keep_b])
+                        zs_b_cpu = zs_b.cpu()
+                        z_db_l.append(zs_b_cpu[keep_b])
                         y_db_l.append(torch.from_numpy(maj_b[keep_b].astype(np.int64)))
+                        if use_ctx_r:
+                            ep_b = os.path.join(args.edge_dir, f"{sc_b}.npz")
+                            if os.path.isfile(ep_b):
+                                edz_b = np.load(ep_b)
+                                cs_b = build_sp_3d_context(zs_b_cpu, edz_b["edge_src"], edz_b["edge_dst"], edz_b["edge_contact"] if "edge_contact" in edz_b else None)
+                            else:
+                                cs_b = zs_b_cpu
+                            c_db_l.append(cs_b[keep_b])
+                        if use_geo_r:
+                            g_db_l.append(sp_geo_all[sc_b][:n_sp_b][keep_b].float())
     P10 = F.normalize((base_sums / base_cnts.clamp_min(1.0).unsqueeze(1)).float(), dim=-1)
 
     # 2. Adapted Support S prototypes & clean negative controls N_c
@@ -157,17 +171,36 @@ def refresh_pseudo_bank_from_teacher(
     for it in sp_obj["support"]:
         by_sc.setdefault(it["scene_id"], []).append(it)
     z_sup_l, y_sup_l, r_sup_l, vsp_sup_l, nsp_sup_l = [], [], [], [], []
-    sup_fg_zr, sup_fg_yr = [], []
+    sup_fg_zr, sup_fg_cr, sup_fg_gr, sup_fg_yr = [], [], [], []
     cls_inst = {c: [] for c in range(1, num_novel + 1)}
+    cls_inst_c = {c: [] for c in range(1, num_novel + 1)}
+    cls_inst_g = {c: [] for c in range(1, num_novel + 1)}
+    sup_sc_r_list = sorted(by_sc.keys())
+    sup_sp_pack_r = []
     with ThreadPoolExecutor(max_workers=2) as ex:
-        for sc, c, gc, ft, fidx, raw_seg, raw_inst in ex.map(_load_scene_for_teacher, sorted(by_sc.keys())):
+        for sc, c, gc, ft, fidx, raw_seg, raw_inst in ex.map(_load_scene_for_teacher, sup_sc_r_list):
             z_vox = extract_feat(c, gc, ft)
             sp_ids_full = np.load(os.path.join(full_cache_fold, "train", f"{sc}.npz"))["sp_ids"]
             v_sp = sp_ids_full[fidx].astype(np.int64)
+            n_sp_s = int(sp_ids_full.max()) + 1
             v_raw, v_inst = raw_seg[fidx], raw_inst[fidx]
             v_gt = map_raw_to_novel_labels(raw_seg, novel_ids)[fidx]
             sup_lbl = np.full(z_vox.shape[0], -1, dtype=np.int32)
             sup_lbl[v_gt == 0] = 0
+            zsp_s_cpu = csp_s_cpu = vsp_ok_s = g_s_cpu = None
+            if use_ctx_r or use_geo_r:
+                zsp_s, vsp_ok_s, _ = pool_superpoints_eq1(z_vox, torch.from_numpy(v_sp).to(device), n_sp_s)
+                zsp_s_cpu = zsp_s.cpu()
+                vsp_ok_s = vsp_ok_s.cpu().numpy()
+                if use_ctx_r:
+                    ep_s = os.path.join(args.edge_dir, f"{sc}.npz")
+                    if os.path.isfile(ep_s):
+                        edz_s = np.load(ep_s)
+                        csp_s_cpu = build_sp_3d_context(zsp_s_cpu, edz_s["edge_src"], edz_s["edge_dst"], edz_s["edge_contact"] if "edge_contact" in edz_s else None)
+                    else:
+                        csp_s_cpu = zsp_s_cpu
+                if use_geo_r:
+                    g_s_cpu = sp_geo_all[sc][:n_sp_s].float()
             for s_it in by_sc[sc]:
                 cid, iid, n_idx = s_it["orig_class_id"], s_it["instance_id"], s_it["novel_idx"]
                 m = ((v_raw == cid) & (v_inst == iid)) if iid >= 0 else (v_raw == cid)
@@ -175,24 +208,60 @@ def refresh_pseudo_bank_from_teacher(
                 if m.any():
                     idx_m = np.nonzero(m)[0]
                     cls_inst[n_idx].append(F.normalize(z_vox[torch.from_numpy(idx_m).to(device)].mean(dim=0), dim=-1))
+                    if use_ctx_r:
+                        cls_inst_c[n_idx].append(F.normalize(csp_s_cpu[v_sp[idx_m]].mean(dim=0), dim=-1))
+                    if use_geo_r:
+                        cls_inst_g[n_idx].append(g_s_cpu[v_sp[idx_m]].mean(dim=0))
                     if args.ocsb_v2:
                         sub_i = idx_m[np.linspace(0, idx_m.size - 1, min(512, idx_m.size)).astype(int)]
                         sup_fg_zr.append(z_vox[torch.from_numpy(sub_i).to(device)])
                         sup_fg_yr.append(torch.full((sub_i.size,), n_idx, dtype=torch.long, device=device))
+                        if use_ctx_r:
+                            sup_fg_cr.append(csp_s_cpu[v_sp[sub_i]])
+                        if use_geo_r:
+                            sup_fg_gr.append(g_s_cpu[v_sp[sub_i]])
             z_sup_l.append(z_vox)
             y_sup_l.append(torch.from_numpy(sup_lbl).to(device))
             r_sup_l.append(torch.from_numpy(v_raw.astype(np.int32)).to(device))
             vsp_sup_l.append(torch.from_numpy(v_sp).to(device))
-            nsp_sup_l.append(int(sp_ids_full.max()) + 1)
+            nsp_sup_l.append(n_sp_s)
+            sup_sp_pack_r.append((sc, zsp_s_cpu, csp_s_cpu, g_s_cpu, vsp_ok_s, sup_lbl, v_sp))
     p_fg = compute_support_prototypes_eq2(z_sup_l, y_sup_l, num_novel + 1, device)[1:]
     neg_ctrl = build_support_negative_controls_eq8(z_sup_l, y_sup_l, r_sup_l, vsp_sup_l, nsp_sup_l, num_novel)
     sub_banks = [
         torch.stack(cls_inst[c], dim=0) if (k_shot > 1 and len(cls_inst[c]) > 1) else p_fg[c - 1].unsqueeze(0)
         for c in range(1, num_novel + 1)
     ]
+    sb_ctx_r = sb_geo_r = neg_ctx_r = neg_geo_r = None
+    if use_ctx_r or use_geo_r:
+        sub_banks_gc = [torch.stack(cls_inst[c], dim=0) if cls_inst[c] else p_fg[c - 1].unsqueeze(0) for c in range(1, num_novel + 1)]
+        if use_ctx_r:
+            sb_ctx_r = [torch.stack(cls_inst_c[c], dim=0) if cls_inst_c[c] else torch.zeros_like(sub_banks_gc[c - 1].cpu()) for c in range(1, num_novel + 1)]
+        if use_geo_r:
+            sb_geo_r = [torch.stack(cls_inst_g[c], dim=0) if cls_inst_g[c] else torch.zeros((sub_banks_gc[c - 1].shape[0], 12)) for c in range(1, num_novel + 1)]
+        neg_z_gc, neg_ctx_r, neg_geo_r = {}, ({} if use_ctx_r else None), ({} if use_geo_r else None)
+        for c in range(1, num_novel + 1):
+            zl_c, cl_c, gl_c = [], [], []
+            for sc, zsp_sc, csp_sc, g_sc, vsp_ok, sl_np, vsp_np in sup_sp_pack_r:
+                if any(s["novel_idx"] == c for s in by_sc[sc]):
+                    bg_sps = np.unique(vsp_np[sl_np == 0])
+                    bg_sps = bg_sps[vsp_ok[bg_sps]]
+                    if bg_sps.size > 0:
+                        zl_c.append(zsp_sc[bg_sps])
+                        if use_ctx_r:
+                            cl_c.append(csp_sc[bg_sps])
+                        if use_geo_r:
+                            gl_c.append(g_sc[bg_sps])
+            neg_z_gc[c] = torch.cat(zl_c, dim=0).to(device) if zl_c else torch.zeros((0, D), device=device)
+            if use_ctx_r:
+                neg_ctx_r[c] = torch.cat(cl_c, dim=0) if cl_c else torch.zeros((0, D))
+            if use_geo_r:
+                neg_geo_r[c] = torch.cat(gl_c, dim=0) if gl_c else torch.zeros((0, 12))
+        sub_banks = sub_banks_gc
+        neg_ctrl = neg_z_gc
 
     # 3. Adapted Unlabeled U superpoint features
-    z_u_l, v_u_l, gt_u_l, u_list, offsets = [], [], [], [], [0]
+    z_u_l, c_u_l, g_u_l, v_u_l, gt_u_l, u_list, offsets = [], [], [], [], [], [], [0]
     with ThreadPoolExecutor(max_workers=2) as ex:
         for st_c in range(0, len(u_scans), 32):
             for sc, c, gc, ft, fidx, _, _ in ex.map(_load_scene_for_teacher, u_scans[st_c:st_c + 32]):
@@ -201,7 +270,17 @@ def refresh_pseudo_bank_from_teacher(
                 z_vox = extract_feat(c, gc, ft)
                 sp_ids_full = np.load(os.path.join(full_cache_fold, "train", f"{sc}.npz"))["sp_ids"]
                 z_sp, val_sp, _ = pool_superpoints_eq1(z_vox, torch.from_numpy(sp_ids_full[fidx].astype(np.int64)).to(device), n_sp)
-                z_u_l.append(z_sp.cpu())
+                z_sp_cpu = z_sp.cpu()
+                z_u_l.append(z_sp_cpu)
+                if use_ctx_r:
+                    ep_u = os.path.join(args.edge_dir, f"{sc}.npz")
+                    if os.path.isfile(ep_u):
+                        edz_u = np.load(ep_u)
+                        c_u_l.append(build_sp_3d_context(z_sp_cpu, edz_u["edge_src"], edz_u["edge_dst"], edz_u["edge_contact"] if "edge_contact" in edz_u else None))
+                    else:
+                        c_u_l.append(z_sp_cpu)
+                if use_geo_r:
+                    g_u_l.append(sp_geo_all[sc][:n_sp].float())
                 v_u_l.append(val_sp.cpu())
                 gt_u_l.append(it["sp_gt"])
                 u_list.append(it)
@@ -311,6 +390,15 @@ def refresh_pseudo_bank_from_teacher(
             sub_banks, neg_ctrl, len(base_ids), num_novel, sp_vox,
             edges_per_scene=edges_r, offs=offsets, n_em_rounds=(0 if args.no_bridge else 2),
             fg_damp=(not args.no_fg_damp), seed=42 + fold * 10 + k_shot,
+            g_u=(torch.cat(g_u_l, dim=0) if use_geo_r and g_u_l else None),
+            g_db=(torch.cat(g_db_l, dim=0) if use_geo_r and g_db_l else None),
+            g_sfg=(torch.cat(sup_fg_gr, dim=0) if use_geo_r and sup_fg_gr else None),
+            sb_geo=sb_geo_r, neg_geo=neg_geo_r, alpha_geo=args.ocsb_alpha_geo,
+            c_u=(torch.cat(c_u_l, dim=0) if use_ctx_r and c_u_l else None),
+            c_db=(torch.cat(c_db_l, dim=0) if use_ctx_r and c_db_l else None),
+            c_sfg=(torch.cat(sup_fg_cr, dim=0) if use_ctx_r and sup_fg_cr else None),
+            sb_ctx=sb_ctx_r, neg_ctx=neg_ctx_r, alpha_ctx=args.ocsb_alpha_ctx,
+            bias_l2=args.ocsb_bias_l2, full_comp_csr=args.ocsb_full_csr,
         )
         if args.ocsb_trizone:
             Q_cur = out["Q_joint"].cpu()
@@ -391,6 +479,11 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--no-fg-damp", action="store_true")
     ap.add_argument("--no-bridge", action="store_true", help="Leave-one-out ablation: disable OASB+CSR bridging and use direct initial (B+N) prototype predictions.")
     ap.add_argument("--ocsb-v2", action="store_true", help="Enable Pure-3D 3D-OCSB v2 (Within-Class Base-Debiased Metric + Counterfactual Bridge EM + 1-Way 3D Edges).")
+    ap.add_argument("--sp-geo-pt", default="", help="Pre-extracted class-agnostic 12d pure-3D superpoint geometry cache .pt for Context-Geo-OCSB.")
+    ap.add_argument("--ocsb-alpha-geo", type=float, default=0.0, help="Fusion weight for 12d pure-3D physical superpoint geometry inside 3D-OCSB.")
+    ap.add_argument("--ocsb-alpha-ctx", type=float, default=0.0, help="Fusion weight for 1-hop 3D physical neighborhood context inside 3D-OCSB.")
+    ap.add_argument("--ocsb-bias-l2", type=float, default=0.0, help="L2 regularization on discriminator bias inside 3D-OCSB to prevent rare 1-shot bias inflation.")
+    ap.add_argument("--ocsb-full-csr", action="store_true", help="Include other N-1 novel Support classes alongside D_base & neg_sup in CSR counterfactual risk.")
     ap.add_argument("--ocsb-trizone", action="store_true", help="Enable Omission-Aware Tri-Zone (B+N) soft-posterior distillation + Temporal Posterior Stabilization on U.")
     ap.add_argument("--temporal-refresh", action="store_true", help="Stabilize Step-350 OCSB v2 refresh via 0.5*P_bar_0 + 0.5*P_bar_350 (novel-only export).")
     ap.add_argument("--dbase-mix-sup", action="store_true", help="Paste clean height-aligned Support S novel instances into 40% D_base crops for omission-free (B+N) supervision.")
@@ -529,7 +622,7 @@ def main():
     by_sc0 = {}
     for it_s in sp_obj["support"]:
         by_sc0.setdefault(it_s["scene_id"], []).append(it_s)
-    z_sl, y_sl, r_sl, vsp_sl, nsp_sl = [], [], [], [], []
+    z_sl, y_sl, r_sl, inst_sl, vsp_sl, nsp_sl = [], [], [], [], [], []
     sup_fg_z0, sup_fg_y0 = [], []
     for sc in sup_sc_set:
         it_sc = sup_mem0[sc]
@@ -549,6 +642,7 @@ def main():
         z_sl.append(zv)
         y_sl.append(torch.from_numpy(sup_lbl).to(device))
         r_sl.append(torch.from_numpy(v_raw.astype(np.int32)).to(device))
+        inst_sl.append(v_inst)
         vsp_sl.append(torch.from_numpy(v_sp.astype(np.int64)).to(device))
         nsp_sl.append(int(it_sc["n_sp"]))
     p_fg0, sub_banks0 = build_clean_support_multiprotos(sp_obj["support"], sup_mem0, num_novel, args.shot, device)
@@ -688,23 +782,108 @@ def main():
     elif args.ocsb_v2:
         assert args.dbase_sp_pt and os.path.isfile(args.dbase_sp_pt), f"Missing --dbase-sp-pt {args.dbase_sp_pt}"
         dbp0 = torch.load(args.dbase_sp_pt, map_location="cpu", weights_only=False)
+        sp_geo_all = torch.load(args.sp_geo_pt, map_location="cpu", weights_only=False) if (args.ocsb_alpha_geo > 0.0 and args.sp_geo_pt and os.path.isfile(args.sp_geo_pt)) else None
+        use_geo0 = bool(args.ocsb_alpha_geo > 0.0 and sp_geo_all is not None and "g_sp" in dbp0)
+        use_ctx0 = bool(args.ocsb_alpha_ctx > 0.0 and args.edge_dir and os.path.isdir(args.edge_dir) and "c_sp" in dbp0)
         edges_u = None
+        c_u0_l, g_u0_l = [], []
         if args.edge_dir and os.path.isdir(args.edge_dir):
             edges_u = []
             for sc_e in u_scenes:
                 ep = os.path.join(args.edge_dir, f"{sc_e}.npz")
                 if os.path.isfile(ep):
                     edz = np.load(ep)
-                    edges_u.append((edz["edge_src"].astype(np.int32), edz["edge_dst"].astype(np.int32), edz["edge_normal_cos"].astype(np.float32)))
+                    e_s, e_d, e_nc = edz["edge_src"].astype(np.int32), edz["edge_dst"].astype(np.int32), edz["edge_normal_cos"].astype(np.float32)
+                    edges_u.append((e_s, e_d, e_nc))
+                    if use_ctx0:
+                        c_u0_l.append(build_sp_3d_context(sp_cache[sc_e][0], e_s, e_d, edz["edge_contact"] if "edge_contact" in edz else None))
                 else:
                     edges_u.append((np.zeros(0, np.int32), np.zeros(0, np.int32), np.zeros(0, np.float32)))
-        ctb_ctx = dict(edges_per_scene=edges_u)
+                    if use_ctx0:
+                        c_u0_l.append(sp_cache[sc_e][0])
+                if use_geo0:
+                    g_u0_l.append(sp_geo_all[sc_e][:int(u_map[sc_e]["n_sp"])].float())
+        elif use_geo0:
+            for sc_e in u_scenes:
+                g_u0_l.append(sp_geo_all[sc_e][:int(u_map[sc_e]["n_sp"])].float())
+
+        sup_fg_c0, sup_fg_g0, sb_ctx0, sb_geo0, neg_ctx0, neg_geo0 = None, None, None, None, None, None
+        sub_banks_call, neg_call = sub_banks0, neg_0
+        if use_ctx0 or use_geo0:
+            sup_fg_c0_l, sup_fg_g0_l = [], []
+            cls_iz0 = {c: [] for c in range(1, num_novel + 1)}
+            cls_ic0 = {c: [] for c in range(1, num_novel + 1)}
+            cls_ig0 = {c: [] for c in range(1, num_novel + 1)}
+            sup_pack0 = []
+            for sc_i, sc in enumerate(sup_sc_set):
+                zv = z_sl[sc_i]; sl_np = y_sl[sc_i].cpu().numpy(); vsp_np = vsp_sl[sc_i].cpu().numpy(); n_sp_s = nsp_sl[sc_i]
+                zsp_s, vsp_ok_s, _ = pool_superpoints_eq1(zv, vsp_sl[sc_i], n_sp_s)
+                zsp_s_cpu = zsp_s.cpu(); vsp_ok_np = vsp_ok_s.cpu().numpy()
+                csp_s_cpu = None
+                if use_ctx0:
+                    ep_s = os.path.join(args.edge_dir, f"{sc}.npz")
+                    if os.path.isfile(ep_s):
+                        edz_s = np.load(ep_s)
+                        csp_s_cpu = build_sp_3d_context(zsp_s_cpu, edz_s["edge_src"], edz_s["edge_dst"], edz_s["edge_contact"] if "edge_contact" in edz_s else None)
+                    else:
+                        csp_s_cpu = zsp_s_cpu
+                g_s_cpu = sp_geo_all[sc][:n_sp_s].float() if use_geo0 else None
+                vr_np, vi_np = r_sl[sc_i].cpu().numpy(), inst_sl[sc_i]
+                for s_it in by_sc0[sc]:
+                    cid, iid, n_idx = s_it["orig_class_id"], s_it["instance_id"], s_it["novel_idx"]
+                    m_s = ((vr_np == cid) & (vi_np == iid)) if iid >= 0 else (vr_np == cid)
+                    if m_s.any():
+                        idx_m = np.nonzero(m_s)[0]
+                        sub_i = idx_m[np.linspace(0, idx_m.size - 1, min(512, idx_m.size)).astype(int)]
+                        if use_ctx0:
+                            sup_fg_c0_l.append(csp_s_cpu[vsp_np[sub_i]])
+                            cls_ic0[n_idx].append(F.normalize(csp_s_cpu[vsp_np[idx_m]].mean(dim=0), dim=-1))
+                        if use_geo0:
+                            sup_fg_g0_l.append(g_s_cpu[vsp_np[sub_i]])
+                            cls_ig0[n_idx].append(g_s_cpu[vsp_np[idx_m]].mean(dim=0))
+                        cls_iz0[n_idx].append(F.normalize(zv[torch.from_numpy(idx_m).to(device)].mean(dim=0), dim=-1))
+                sup_pack0.append((sc, zsp_s_cpu, csp_s_cpu, g_s_cpu, vsp_ok_np, sl_np, vsp_np))
+            sup_fg_c0 = torch.cat(sup_fg_c0_l, dim=0) if (use_ctx0 and sup_fg_c0_l) else None
+            sup_fg_g0 = torch.cat(sup_fg_g0_l, dim=0) if (use_geo0 and sup_fg_g0_l) else None
+            sub_banks_call = [torch.stack(cls_iz0[c], dim=0) if cls_iz0[c] else p_fg0[c - 1].unsqueeze(0) for c in range(1, num_novel + 1)]
+            if use_ctx0:
+                sb_ctx0 = [torch.stack(cls_ic0[c], dim=0) if cls_ic0[c] else torch.zeros_like(sub_banks_call[c - 1].cpu()) for c in range(1, num_novel + 1)]
+            if use_geo0:
+                sb_geo0 = [torch.stack(cls_ig0[c], dim=0) if cls_ig0[c] else torch.zeros((sub_banks_call[c - 1].shape[0], 12)) for c in range(1, num_novel + 1)]
+            neg_call, neg_ctx0, neg_geo0 = {}, ({} if use_ctx0 else None), ({} if use_geo0 else None)
+            D_z0 = z_u0.shape[1]
+            for c in range(1, num_novel + 1):
+                zl_c, cl_c, gl_c = [], [], []
+                for sc, zsp_sc, csp_sc, g_sc, vsp_ok_np, sl_np, vsp_np in sup_pack0:
+                    if any(s["novel_idx"] == c for s in by_sc0[sc]):
+                        bg_sps = np.unique(vsp_np[sl_np == 0])
+                        bg_sps = bg_sps[vsp_ok_np[bg_sps]]
+                        if bg_sps.size > 0:
+                            zl_c.append(zsp_sc[bg_sps])
+                            if use_ctx0:
+                                cl_c.append(csp_sc[bg_sps])
+                            if use_geo0:
+                                gl_c.append(g_sc[bg_sps])
+                neg_call[c] = torch.cat(zl_c, dim=0).to(device) if zl_c else torch.zeros((0, D_z0), device=device)
+                if use_ctx0:
+                    neg_ctx0[c] = torch.cat(cl_c, dim=0) if cl_c else torch.zeros((0, D_z0))
+                if use_geo0:
+                    neg_geo0[c] = torch.cat(gl_c, dim=0) if gl_c else torch.zeros((0, 12))
+
+        ctb_ctx = dict(edges_per_scene=edges_u, sp_geo_all=sp_geo_all)
         p_sp0, w_sp0, role_sp0, out0 = run_ocsb_v2_bridging(
             z_u0, val_u0, dbp0["z_sp"].float(), dbp0["y_b"].long(),
             torch.cat(sup_fg_z0, dim=0), torch.cat(sup_fg_y0, dim=0),
-            sub_banks0, neg_0, len(base_ids), num_novel, sp_vox0,
+            sub_banks_call, neg_call, len(base_ids), num_novel, sp_vox0,
             edges_per_scene=edges_u, offs=offs, n_em_rounds=(0 if args.no_bridge else 2),
             fg_damp=(not args.no_fg_damp), seed=42 + args.fold * 10 + args.shot,
+            g_u=(torch.cat(g_u0_l, dim=0) if use_geo0 else None),
+            g_db=(dbp0["g_sp"].float() if use_geo0 else None),
+            g_sfg=sup_fg_g0, sb_geo=sb_geo0, neg_geo=neg_geo0, alpha_geo=args.ocsb_alpha_geo,
+            c_u=(torch.cat(c_u0_l, dim=0) if use_ctx0 else None),
+            c_db=(dbp0["c_sp"].float() if use_ctx0 else None),
+            c_sfg=sup_fg_c0, sb_ctx=sb_ctx0, neg_ctx=neg_ctx0, alpha_ctx=args.ocsb_alpha_ctx,
+            bias_l2=args.ocsb_bias_l2, full_comp_csr=args.ocsb_full_csr,
         )
         ctb_ctx["P_bar_0"] = out0["P_bar"].detach().float().cpu()
         if args.ocsb_trizone:
