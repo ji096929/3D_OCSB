@@ -120,6 +120,7 @@ def main():
     ap.add_argument("--dual-no-whiten", action="store_true")
     ap.add_argument("--dual-no-bridge", action="store_true")
     ap.add_argument("--dual-no-fg-damp", action="store_true")
+    ap.add_argument("--dual-consensus-from-step", type=int, default=0, help="If >0, blend 0.5*P_oasb + 0.5*P_adapted at dual-csr steps >= this value.")
     ap.add_argument("--dbase-sp-pt", default="")
     ap.add_argument("--full-sp-dir", default="")
     ap.add_argument("--edge-dir", default="")
@@ -436,6 +437,7 @@ def main():
                 no_whiten=args.dual_no_whiten,
                 no_bridge=args.dual_no_bridge,
                 fg_damp=(not args.dual_no_fg_damp),
+                dual_consensus=(args.dual_consensus_from_step > 0 and step >= args.dual_consensus_from_step),
                 seed=seed + step,
                 step_tag=step,
             )
