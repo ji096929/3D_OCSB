@@ -101,6 +101,7 @@ def main():
     ap.add_argument("--n-em-rounds", type=int, default=2)
     ap.add_argument("--no-edges", action="store_true")
     ap.add_argument("--no-whiten", action="store_true")
+    ap.add_argument("--no-csr", action="store_true")
     args = ap.parse_args()
 
     dev = torch.device("cuda:0")
@@ -228,7 +229,7 @@ def main():
                         g_sfg=(torch.cat(sfg_g, 0) if args.alpha_geo > 0.0 else None), sb_geo=sbg, neg_geo=ng, alpha_geo=args.alpha_geo,
                         c_u=(torch.cat(c_u_l, 0) if args.alpha_ctx > 0.0 else None), c_db=c_db,
                         c_sfg=(torch.cat(sfg_c, 0) if args.alpha_ctx > 0.0 else None), sb_ctx=sbc, neg_ctx=nc, alpha_ctx=args.alpha_ctx,
-                        bias_l2=0.20, full_comp_csr=True, no_whiten=args.no_whiten,
+                        bias_l2=0.20, full_comp_csr=True, no_whiten=args.no_whiten, no_csr=args.no_csr,
                     )
                     aud = audit_pseudo_bank(out, p_sp, sp_gt, u_l, offs, 10)
                     print(f"[EXPORT {args.tag} {layer} F{fold} k{shot} sp{split_id}] P={aud['all_prec']:.1f} R={aud['all_rec']:.1f} F1={aud['all_f1']:.1f} active={aud['active_nv']}/10", flush=True)

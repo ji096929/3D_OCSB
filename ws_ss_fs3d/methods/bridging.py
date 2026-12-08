@@ -560,6 +560,7 @@ def run_ocsb_v2_bridging(
     w_pow: float = 1.0,
     cf_gate: bool = False,
     no_whiten: bool = False,
+    no_csr: bool = False,
 ) -> tuple:
     """Pure-3D Context-Geo 3D-OCSB (Within-Class Base-Debiased Metric + Full-Competitor Counterfactual Bridge EM + 1-Way 3D Edges).
 
@@ -671,6 +672,11 @@ def run_ocsb_v2_bridging(
                     br_wts.append(torch.zeros((0,), device=device))
                     continue
                 z_B = zu[idx]
+                if no_csr:
+                    last_eta[c] = torch.zeros((idx.numel(),), device=device)
+                    br_pools.append(z_B)
+                    br_wts.append(q_m[idx, c])
+                    continue
                 pos_s = (z_B @ sbs[c - 1].T).max(dim=1).values
                 neg_s = rho_u[idx]
                 if nsup[c].shape[0] > 0:
