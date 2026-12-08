@@ -561,6 +561,10 @@ def run_ocsb_v2_bridging(
     cf_gate: bool = False,
     no_whiten: bool = False,
     no_csr: bool = False,
+    verifier_probs: torch.Tensor = None,
+    verifier_logits: torch.Tensor = None,
+    dual_csr_mode: str = "none",
+    export_csr_mode: str = "none",
 ) -> tuple:
     """Pure-3D Context-Geo 3D-OCSB (Within-Class Base-Debiased Metric + Full-Competitor Counterfactual Bridge EM + 1-Way 3D Edges).
 
@@ -661,43 +665,11 @@ def run_ocsb_v2_bridging(
             c_m = q_m.argmax(dim=1)
 
             br_pools, br_wts = [], []
-            for c in range(1, num_novel + 1):
-                idx = torch.nonzero(val_u & (c_m == c) & (q_m[:, c] >= 0.50), as_tuple=False).squeeze(-1)
-                if idx.numel() > 2048:
-                    idx = idx[torch.argsort(q_m[idx, c])[torch.linspace(0, idx.numel() - 1, 2048, device=device).long()]]
-                last_bridges[c] = idx
-                if idx.numel() == 0:
-                    last_eta[c] = torch.zeros((0,), device=device)
-                    br_pools.append(torch.zeros((0, zu.shape[1]), device=device))
-                    br_wts.append(torch.zeros((0,), device=device))
-                    continue
-                z_B = zu[idx]
-                if no_csr:
-                    last_eta[c] = torch.zeros((idx.numel(),), device=device)
-                    br_pools.append(z_B)
-                    br_wts.append(q_m[idx, c])
-                    continue
-                pos_s = (z_B @ sbs[c - 1].T).max(dim=1).values
-                neg_s = rho_u[idx]
-                if nsup[c].shape[0] > 0:
-                    neg_s = torch.maximum(neg_s, _topk_mean_sim(z_B, nsup[c], k=16))
-                if full_comp_csr and num_novel > 1:
-                    other_sbs = [sbs[j] for j in range(num_novel) if j != (c - 1) and sbs[j].shape[0] > 0]
-                    if other_sbs:
-                        neg_s = torch.maximum(neg_s, (z_B @ torch.cat(other_sbs, dim=0).T).max(dim=1).values)
-                cf_risk = neg_s - pos_s
-                last_eta[c] = cf_risk
-                keep = (cf_risk <= torch.quantile(cf_risk, 0.70)) if idx.numel() >= 8 else torch.ones_like(cf_risk, dtype=torch.bool)
-                zk = z_B[keep]
-                wk = q_m[idx[keep], c] * torch.sigmoid((pos_s[keep] - neg_s[keep]) / 0.10)
-                br_pools.append(zk)
-                br_wts.append(wk)
-
-            # One-way 3D physical adjacency omission recovery (gated by D_base manifold density)
+            use_dual_csr = (dual_csr_mode != "none") and (verifier_probs is not None)
+            geo_by_c = [[] for _ in range(num_novel)]
             if edges_per_scene is not None and offs is not None:
                 p_cur_np = np.where(val_np & (c_m.cpu().numpy() > 0), c_m.cpu().numpy(), -1).astype(np.int8)
                 q_np = q_m.cpu().numpy()
-                geo_by_c = [[] for _ in range(num_novel)]
                 for r_i, (src, dst, ncos) in enumerate(edges_per_scene):
                     if src.size == 0:
                         continue
@@ -715,11 +687,71 @@ def run_ocsb_v2_bridging(
                         if m_g.any():
                             for cc_u, vv_n in zip(pl[u_n[m_g]], v_n[m_g]):
                                 geo_by_c[int(cc_u) - 1].append(st + int(vv_n))
-                for c in range(num_novel):
-                    if geo_by_c[c]:
-                        gi = torch.tensor(list(set(geo_by_c[c])), dtype=torch.long, device=device)
-                        br_pools[c] = torch.cat([br_pools[c], zu[gi]], dim=0)
-                        br_wts[c] = torch.cat([br_wts[c], torch.full((gi.numel(),), 0.75, device=device)], dim=0)
+
+            for c in range(1, num_novel + 1):
+                idx = torch.nonzero(val_u & (c_m == c) & (q_m[:, c] >= 0.50), as_tuple=False).squeeze(-1)
+                if idx.numel() > 2048:
+                    idx = idx[torch.argsort(q_m[idx, c])[torch.linspace(0, idx.numel() - 1, 2048, device=device).long()]]
+                gi = torch.tensor(list(set(geo_by_c[c - 1])), dtype=torch.long, device=device) if geo_by_c[c - 1] else torch.zeros((0,), dtype=torch.long, device=device)
+
+                if use_dual_csr:
+                    w_idx = q_m[idx, c] if idx.numel() > 0 else torch.zeros((0,), device=device)
+                    gw = torch.full((gi.numel(),), 0.75, device=device)
+                    all_i = torch.cat([idx, gi], dim=0) if (idx.numel() > 0 and gi.numel() > 0) else (idx if idx.numel() > 0 else gi)
+                    all_w = torch.cat([w_idx, gw], dim=0) if (idx.numel() > 0 and gi.numel() > 0) else (w_idx if idx.numel() > 0 else gw)
+                    if all_i.numel() > 0:
+                        pc = verifier_probs[all_i, num_base + c - 1].to(device)
+                        pm = pc.mean().clamp_min(1e-6)
+                        if dual_csr_mode == "p_soft":
+                            all_w = all_w * (pc / pm).clamp(0.05, 3.0)
+                        elif dual_csr_mode == "p_mm":
+                            all_w = all_w * (pc / (pc + pm))
+                        elif dual_csr_mode == "p_med":
+                            if all_i.numel() >= 8:
+                                kp = pc >= pc.median()
+                                all_i, all_w, pc = all_i[kp], all_w[kp], pc[kp]
+                            all_w = all_w * (pc / pc.mean().clamp_min(1e-6)).clamp(0.2, 2.0)
+                        last_bridges[c] = all_i
+                        last_eta[c] = 1.0 - pc
+                        br_pools.append(zu[all_i])
+                        br_wts.append(all_w)
+                    else:
+                        last_bridges[c] = torch.zeros((0,), dtype=torch.long, device=device)
+                        last_eta[c] = torch.zeros((0,), device=device)
+                        br_pools.append(torch.zeros((0, zu.shape[1]), device=device))
+                        br_wts.append(torch.zeros((0,), device=device))
+                    continue
+
+                last_bridges[c] = idx
+                if idx.numel() == 0:
+                    last_eta[c] = torch.zeros((0,), device=device)
+                    br_pools.append(torch.zeros((0, zu.shape[1]), device=device))
+                    br_wts.append(torch.zeros((0,), device=device))
+                else:
+                    z_B = zu[idx]
+                    if no_csr:
+                        last_eta[c] = torch.zeros((idx.numel(),), device=device)
+                        br_pools.append(z_B)
+                        br_wts.append(q_m[idx, c])
+                    else:
+                        pos_s = (z_B @ sbs[c - 1].T).max(dim=1).values
+                        neg_s = rho_u[idx]
+                        if nsup[c].shape[0] > 0:
+                            neg_s = torch.maximum(neg_s, _topk_mean_sim(z_B, nsup[c], k=16))
+                        if full_comp_csr and num_novel > 1:
+                            other_sbs = [sbs[j] for j in range(num_novel) if j != (c - 1) and sbs[j].shape[0] > 0]
+                            if other_sbs:
+                                neg_s = torch.maximum(neg_s, (z_B @ torch.cat(other_sbs, dim=0).T).max(dim=1).values)
+                        cf_risk = neg_s - pos_s
+                        last_eta[c] = cf_risk
+                        keep = (cf_risk <= torch.quantile(cf_risk, 0.70)) if idx.numel() >= 8 else torch.ones_like(cf_risk, dtype=torch.bool)
+                        zk = z_B[keep]
+                        wk = q_m[idx[keep], c] * torch.sigmoid((pos_s[keep] - neg_s[keep]) / 0.10)
+                        br_pools.append(zk)
+                        br_wts.append(wk)
+                if gi.numel() > 0:
+                    br_pools[c - 1] = torch.cat([br_pools[c - 1], zu[gi]], dim=0)
+                    br_wts[c - 1] = torch.cat([br_wts[c - 1], torch.full((gi.numel(),), 0.75, device=device)], dim=0)
 
         W_cur, b_cur = _fit_anchored_bn_discriminator(
             base_pools, sup_pools, br_pools, br_wts, num_base, num_novel, device,
@@ -753,6 +785,25 @@ def run_ocsb_v2_bridging(
         if cf_gate:
             for c in range(1, num_novel + 1):
                 w_sp[p_sp == c] *= float(np.clip(0.4 + 0.8 * cf_rel[c - 1], 0.4, 1.0))
+        if export_csr_mode == "p_mm" and verifier_probs is not None:
+            vp_np = verifier_probs.detach().cpu().numpy()
+            for c in range(1, num_novel + 1):
+                mc = p_sp == c
+                if int(mc.sum()) >= 4:
+                    pc = vp_np[mc, num_base + c - 1]
+                    pm = max(float(pc.mean()), 1e-6)
+                    w_sp[mc] *= (pc / (pc + pm)).astype(np.float32)
+        elif export_csr_mode == "z_sig" and verifier_logits is not None:
+            vl_np = verifier_logits.detach().cpu().numpy()
+            n_tot = num_base + num_novel
+            for c in range(1, num_novel + 1):
+                mc = p_sp == c
+                if int(mc.sum()) >= 4:
+                    col = num_base + c - 1
+                    other_cols = [k for k in range(n_tot) if k != col]
+                    mv = vl_np[mc, col] - vl_np[mc][:, other_cols].max(axis=1)
+                    zm = (mv - mv.mean()) / max(float(mv.std()), 1e-4)
+                    w_sp[mc] *= (1.0 / (1.0 + np.exp(-zm))).astype(np.float32)
 
     if fg_damp:
         cls_vols = [int(sp_vox_sizes[p_sp == c].sum()) for c in range(1, num_novel + 1)]

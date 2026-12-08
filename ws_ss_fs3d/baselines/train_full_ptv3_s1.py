@@ -76,7 +76,8 @@ def load_u_scene_with_labels(method: str, sc: str, novel_ids: list, cache_dir: s
         # Offline pseudo-label bank mapped losslessly to 100% full-res points via inverse_idx
         inv = np.load(os.path.join(cache_dir, "train", f"{sc}.npz"))["inverse_idx"]
         vp = pseudo_npz[f"{sc}__p"].astype(np.int32)
-        vw = pseudo_npz[f"{sc}__w"].astype(np.float32) / 255.0
+        raw_w = pseudo_npz[f"{sc}__w"]
+        vw = (raw_w.astype(np.float32) / 255.0) if raw_w.dtype == np.uint8 else raw_w.astype(np.float32)
         return coord, color, normal, vp[inv], vw[inv]
 
 
@@ -109,6 +110,19 @@ def main():
     ap.add_argument("--base-replay", type=float, default=0.0, help="Clean 40% D_base supervision weight for generalized base retention.")
     ap.add_argument("--focal-base-replay", action="store_true")
     ap.add_argument("--prep-cache", default="", help="Optional prep cache providing P_base10 when --joint-head is used with dec0_dec2.")
+    ap.add_argument("--clean-warmup-steps", type=int, default=0, help="Steps to train solely on clean S + D_base before introducing U pseudo-labels.")
+    ap.add_argument("--u-ramp-steps", type=int, default=100, help="Linear ramp-up steps for U pseudo-label weight after clean warmup.")
+    ap.add_argument("--dual-csr-steps", type=int, nargs="*", default=[], help="Steps at which to run Dual-State OASB + CSR refresh.")
+    ap.add_argument("--dual-csr-mode", default="p_soft", choices=["none", "p_soft", "p_mm", "p_med"])
+    ap.add_argument("--export-csr-mode", default="p_mm", choices=["none", "p_mm", "z_sig"])
+    ap.add_argument("--dual-alpha-ctx", type=float, default=0.40)
+    ap.add_argument("--dual-no-edges", action="store_true")
+    ap.add_argument("--dual-no-whiten", action="store_true")
+    ap.add_argument("--dual-no-bridge", action="store_true")
+    ap.add_argument("--dual-no-fg-damp", action="store_true")
+    ap.add_argument("--dbase-sp-pt", default="")
+    ap.add_argument("--full-sp-dir", default="")
+    ap.add_argument("--edge-dir", default="")
     ap.add_argument("--eval-every", type=int, default=0)
     ap.add_argument("--out-json", required=True)
     ap.add_argument("--save-ckpt", default="")
@@ -145,9 +159,25 @@ def main():
 
     # Load offline pseudo-label archive into memory (~80 MB) if applicable
     pseudo_npz = None
+    dual_csr_steps = set(args.dual_csr_steps or [])
+    need_init_npz = (not dual_csr_steps) or (args.clean_warmup_steps < min(dual_csr_steps))
     if args.method in ("point_conf", "attmpti_3d", "gfsvl_3d", "scope_adapted", "dual_bridge", "spat_bridge", "ocsb_v1"):
-        assert args.pseudo_npz and os.path.isfile(args.pseudo_npz), f"Missing --pseudo-npz {args.pseudo_npz}"
-        pseudo_npz = np.load(args.pseudo_npz)
+        if need_init_npz:
+            assert args.pseudo_npz and os.path.isfile(args.pseudo_npz), f"Missing --pseudo-npz {args.pseudo_npz}"
+            pseudo_npz = np.load(args.pseudo_npz)
+        else:
+            pseudo_npz = {}
+
+    dual_bank = None
+    dual_csr_logs = []
+    if dual_csr_steps:
+        from ws_ss_fs3d.methods.dual_state_csr import build_frozen_oasb_bank, run_dual_state_refresh
+        assert args.prep_cache and args.dbase_sp_pt and args.full_sp_dir, "Dual-state CSR requires --prep-cache, --dbase-sp-pt, and --full-sp-dir"
+        dual_bank = build_frozen_oasb_bank(
+            sp_obj, novel_ids, len(base_ids), args.layer, args.ckpt,
+            args.prep_cache, args.dbase_sp_pt, args.full_sp_dir, args.cache_dir,
+            args.edge_dir, args.dual_alpha_ctx, device,
+        )
 
     sup_scenes = prepare_support_scenes(sp_obj, novel_ids)
     val_cache = preload_val_scenes(val_scenes, novel_ids, base_ids=base_ids if args.joint_head else None)
@@ -250,8 +280,11 @@ def main():
                 ramp = min(1.0, float(step - args.burnin_steps) / float(max(1, args.rampup_steps)))
                 eff_u_scale = base_u_scale * ramp
         else:
-            ramp = min(1.0, float(step) / 100.0)
-            eff_u_scale = base_u_scale * ramp
+            if step <= args.clean_warmup_steps:
+                eff_u_scale = 0.0
+            else:
+                ramp = min(1.0, float(step - args.clean_warmup_steps) / float(max(1, args.u_ramp_steps)))
+                eff_u_scale = base_u_scale * ramp
 
         for _ in range(args.grad_accum):
             # 1. Support S supervised forward
@@ -394,6 +427,20 @@ def main():
         opt.step()
         sched.step()
 
+        if step in dual_csr_steps and dual_bank is not None:
+            pseudo_npz, d_diag = run_dual_state_refresh(
+                model, dual_bank, device,
+                dual_csr_mode=args.dual_csr_mode,
+                export_csr_mode=args.export_csr_mode,
+                no_edges=args.dual_no_edges,
+                no_whiten=args.dual_no_whiten,
+                no_bridge=args.dual_no_bridge,
+                fg_damp=(not args.dual_no_fg_damp),
+                seed=seed + step,
+                step_tag=step,
+            )
+            dual_csr_logs.append(d_diag)
+
         # Update EMA teacher
         if teacher is not None:
             with torch.no_grad():
@@ -468,6 +515,8 @@ def main():
         )
     os.makedirs(os.path.dirname(args.out_json), exist_ok=True)
     payload = dict(args=vars(args), result=res_final, student_result=res_student, eval_history=eval_history, diag=diag)
+    if dual_csr_logs:
+        payload["dual_csr_logs"] = dual_csr_logs
     if gen_final is not None:
         payload["gen_result"] = gen_final
         payload["student_gen_result"] = gen_student
