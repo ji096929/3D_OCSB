@@ -398,8 +398,10 @@ def refresh_pseudo_bank_from_teacher(
             c_db=(torch.cat(c_db_l, dim=0) if use_ctx_r and c_db_l else None),
             c_sfg=(torch.cat(sup_fg_cr, dim=0) if use_ctx_r and sup_fg_cr else None),
             sb_ctx=sb_ctx_r, neg_ctx=neg_ctx_r, alpha_ctx=args.ocsb_alpha_ctx,
-            bias_l2=args.ocsb_bias_l2, full_comp_csr=args.ocsb_full_csr, w_pow=args.ocsb_w_pow,
+            bias_l2=args.ocsb_bias_l2, full_comp_csr=args.ocsb_full_csr, w_pow=args.ocsb_w_pow, cf_gate=args.ocsb_cf_gate,
         )
+        if ctb_ctx is not None and "cf_rel" in out:
+            ctb_ctx["cf_rel"] = out["cf_rel"]
         if args.ocsb_trizone:
             Q_cur = out["Q_joint"].cpu()
             if ctb_ctx is not None and "Q_joint_0" in ctb_ctx and ctb_ctx["Q_joint_0"].shape == Q_cur.shape:
@@ -429,6 +431,9 @@ def refresh_pseudo_bank_from_teacher(
                     pw_st = np.clip(pb_np[keep_fg, cb_np[keep_fg]], 0.0, 1.0)
                     w_sp[keep_fg] = (np.power(pw_st, float(args.ocsb_w_pow)) if args.ocsb_w_pow != 1.0 else pw_st).astype(np.float32)
                     role_sp[keep_fg] = np.where(c0_np[keep_fg] == cb_np[keep_fg], np.int8(1), np.int8(2))
+                    if args.ocsb_cf_gate and "cf_rel" in out:
+                        for c_r in range(1, num_novel + 1):
+                            w_sp[p_sp == c_r] *= float(np.clip(0.4 + 0.8 * out["cf_rel"][c_r - 1], 0.4, 1.0))
                 if not args.no_fg_damp:
                     cls_vols = [int(sp_vox[p_sp == c].sum()) for c in range(1, num_novel + 1)]
                     pos_vols = [v for v in cls_vols if v > 0]
@@ -488,6 +493,7 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--ocsb-w-pow", type=float, default=1.0, help="Confidence sharpening exponent on P_bar for OCSB export weights (w = P_bar ** w_pow).")
     ap.add_argument("--ocsb-proto-init", action="store_true", help="Initialize novel classifier prototypes by bridging Support with Step-0 verified OCSB U bridges.")
     ap.add_argument("--ocsb-sp-consist", type=float, default=0.0, help="3D superpoint-internal feature coherence weight on verified OCSB foreground bridges in U.")
+    ap.add_argument("--ocsb-cf-gate", action="store_true", help="Modulate bridge export weight, proto-init blend, and cb-u-sample probability by unsupervised per-class counterfactual clean ratio P(cf_risk < 0 | c).")
     ap.add_argument("--ocsb-trizone", action="store_true", help="Enable Omission-Aware Tri-Zone (B+N) soft-posterior distillation + Temporal Posterior Stabilization on U.")
     ap.add_argument("--temporal-refresh", action="store_true", help="Stabilize Step-350 OCSB v2 refresh via 0.5*P_bar_0 + 0.5*P_bar_350 (novel-only export).")
     ap.add_argument("--dbase-mix-sup", action="store_true", help="Paste clean height-aligned Support S novel instances into 40% D_base crops for omission-free (B+N) supervision.")
@@ -887,21 +893,24 @@ def main():
             c_u=(torch.cat(c_u0_l, dim=0) if use_ctx0 else None),
             c_db=(dbp0["c_sp"].float() if use_ctx0 else None),
             c_sfg=sup_fg_c0, sb_ctx=sb_ctx0, neg_ctx=neg_ctx0, alpha_ctx=args.ocsb_alpha_ctx,
-            bias_l2=args.ocsb_bias_l2, full_comp_csr=args.ocsb_full_csr, w_pow=args.ocsb_w_pow,
+            bias_l2=args.ocsb_bias_l2, full_comp_csr=args.ocsb_full_csr, w_pow=args.ocsb_w_pow, cf_gate=args.ocsb_cf_gate,
         )
         ctb_ctx["P_bar_0"] = out0["P_bar"].detach().float().cpu()
+        ctb_ctx["cf_rel"] = out0.get("cf_rel")
         if args.joint_head and args.ocsb_proto_init:
             with torch.no_grad():
                 z3_n0 = F.normalize(z_u0.float(), dim=-1)
                 p_sp0_t = torch.from_numpy(p_sp0.astype(np.int64)).to(device)
                 w_sp0_t = torch.from_numpy(w_sp0.astype(np.float32)).to(device)
+                cf_rel0 = out0.get("cf_rel")
                 tp_list = []
                 for c_i in range(num_novel):
                     mc = (p_sp0_t == (c_i + 1)) & (w_sp0_t > 0)
                     wsum = float(w_sp0_t[mc].sum().item()) if mc.any() else 0.0
-                    if wsum >= 5.0:
+                    beta_c = (0.5 * float(cf_rel0[c_i])) if (args.ocsb_cf_gate and cf_rel0 is not None) else 0.5
+                    if wsum >= 5.0 and beta_c > 0.05:
                         cent_c = F.normalize((z3_n0[mc] * w_sp0_t[mc].unsqueeze(1)).sum(dim=0), dim=-1)
-                        tp_list.append(F.normalize(0.5 * F.normalize(p_fg0[c_i], dim=-1) + 0.5 * cent_c, dim=-1))
+                        tp_list.append(F.normalize((1.0 - beta_c) * F.normalize(p_fg0[c_i], dim=-1) + beta_c * cent_c, dim=-1))
                     else:
                         tp_list.append(F.normalize(p_fg0[c_i], dim=-1))
                 trans_p3_nv = torch.stack(tp_list, dim=0).cpu()
@@ -1095,7 +1104,13 @@ def main():
     def _submit_next_u():
         nonlocal u_ptr, u_order, u_seed_ctr
         if cls_scene_pools is not None and (u_seed_ctr % 2 == 1):
-            c_pick = int(rng.integers(0, num_novel))
+            cfr = ctb_ctx.get("cf_rel") if (args.ocsb_cf_gate and ctb_ctx is not None) else None
+            if cfr is not None and len(cfr) == num_novel and sum(v * v for v in cfr) > 1e-6:
+                probs_c = np.array([max(float(v), 0.0) ** 2 for v in cfr], dtype=np.float64)
+                probs_c /= probs_c.sum()
+                c_pick = int(rng.choice(num_novel, p=probs_c))
+            else:
+                c_pick = int(rng.integers(0, num_novel))
             pl = cls_scene_pools[c_pick]
             sc_id = pl[int(rng.integers(0, len(pl)))]
         else:
