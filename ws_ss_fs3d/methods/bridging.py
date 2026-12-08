@@ -557,6 +557,7 @@ def run_ocsb_v2_bridging(
     alpha_ctx: float = 0.0,
     bias_l2: float = 0.0,
     full_comp_csr: bool = False,
+    w_pow: float = 1.0,
 ) -> tuple:
     """Pure-3D Context-Geo 3D-OCSB (Within-Class Base-Debiased Metric + Full-Competitor Counterfactual Bridge EM + 1-Way 3D Edges).
 
@@ -734,7 +735,8 @@ def run_ocsb_v2_bridging(
     keep_fg = val_np & (cb_np > 0)
     if keep_fg.any():
         p_sp[keep_fg] = cb_np[keep_fg].astype(np.int8)
-        w_sp[keep_fg] = pb_np[keep_fg, cb_np[keep_fg]].astype(np.float32)
+        pw_raw = np.clip(pb_np[keep_fg, cb_np[keep_fg]], 0.0, 1.0)
+        w_sp[keep_fg] = (np.power(pw_raw, float(w_pow)) if w_pow != 1.0 else pw_raw).astype(np.float32)
         role_sp[keep_fg] = np.where(c0_np[keep_fg] == cb_np[keep_fg], np.int8(1), np.int8(2))
 
     if fg_damp:

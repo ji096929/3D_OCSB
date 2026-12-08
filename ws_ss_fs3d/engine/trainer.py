@@ -398,7 +398,7 @@ def refresh_pseudo_bank_from_teacher(
             c_db=(torch.cat(c_db_l, dim=0) if use_ctx_r and c_db_l else None),
             c_sfg=(torch.cat(sup_fg_cr, dim=0) if use_ctx_r and sup_fg_cr else None),
             sb_ctx=sb_ctx_r, neg_ctx=neg_ctx_r, alpha_ctx=args.ocsb_alpha_ctx,
-            bias_l2=args.ocsb_bias_l2, full_comp_csr=args.ocsb_full_csr,
+            bias_l2=args.ocsb_bias_l2, full_comp_csr=args.ocsb_full_csr, w_pow=args.ocsb_w_pow,
         )
         if args.ocsb_trizone:
             Q_cur = out["Q_joint"].cpu()
@@ -426,7 +426,8 @@ def refresh_pseudo_bank_from_teacher(
                 keep_fg = val_np & (cb_np > 0)
                 if keep_fg.any():
                     p_sp[keep_fg] = cb_np[keep_fg].astype(np.int8)
-                    w_sp[keep_fg] = pb_np[keep_fg, cb_np[keep_fg]].astype(np.float32)
+                    pw_st = np.clip(pb_np[keep_fg, cb_np[keep_fg]], 0.0, 1.0)
+                    w_sp[keep_fg] = (np.power(pw_st, float(args.ocsb_w_pow)) if args.ocsb_w_pow != 1.0 else pw_st).astype(np.float32)
                     role_sp[keep_fg] = np.where(c0_np[keep_fg] == cb_np[keep_fg], np.int8(1), np.int8(2))
                 if not args.no_fg_damp:
                     cls_vols = [int(sp_vox[p_sp == c].sum()) for c in range(1, num_novel + 1)]
@@ -484,6 +485,9 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--ocsb-alpha-ctx", type=float, default=0.0, help="Fusion weight for 1-hop 3D physical neighborhood context inside 3D-OCSB.")
     ap.add_argument("--ocsb-bias-l2", type=float, default=0.0, help="L2 regularization on discriminator bias inside 3D-OCSB to prevent rare 1-shot bias inflation.")
     ap.add_argument("--ocsb-full-csr", action="store_true", help="Include other N-1 novel Support classes alongside D_base & neg_sup in CSR counterfactual risk.")
+    ap.add_argument("--ocsb-w-pow", type=float, default=1.0, help="Confidence sharpening exponent on P_bar for OCSB export weights (w = P_bar ** w_pow).")
+    ap.add_argument("--ocsb-proto-init", action="store_true", help="Initialize novel classifier prototypes by bridging Support with Step-0 verified OCSB U bridges.")
+    ap.add_argument("--ocsb-sp-consist", type=float, default=0.0, help="3D superpoint-internal feature coherence weight on verified OCSB foreground bridges in U.")
     ap.add_argument("--ocsb-trizone", action="store_true", help="Enable Omission-Aware Tri-Zone (B+N) soft-posterior distillation + Temporal Posterior Stabilization on U.")
     ap.add_argument("--temporal-refresh", action="store_true", help="Stabilize Step-350 OCSB v2 refresh via 0.5*P_bar_0 + 0.5*P_bar_350 (novel-only export).")
     ap.add_argument("--dbase-mix-sup", action="store_true", help="Paste clean height-aligned Support S novel instances into 40% D_base crops for omission-free (B+N) supervision.")
@@ -883,9 +887,24 @@ def main():
             c_u=(torch.cat(c_u0_l, dim=0) if use_ctx0 else None),
             c_db=(dbp0["c_sp"].float() if use_ctx0 else None),
             c_sfg=sup_fg_c0, sb_ctx=sb_ctx0, neg_ctx=neg_ctx0, alpha_ctx=args.ocsb_alpha_ctx,
-            bias_l2=args.ocsb_bias_l2, full_comp_csr=args.ocsb_full_csr,
+            bias_l2=args.ocsb_bias_l2, full_comp_csr=args.ocsb_full_csr, w_pow=args.ocsb_w_pow,
         )
         ctb_ctx["P_bar_0"] = out0["P_bar"].detach().float().cpu()
+        if args.joint_head and args.ocsb_proto_init:
+            with torch.no_grad():
+                z3_n0 = F.normalize(z_u0.float(), dim=-1)
+                p_sp0_t = torch.from_numpy(p_sp0.astype(np.int64)).to(device)
+                w_sp0_t = torch.from_numpy(w_sp0.astype(np.float32)).to(device)
+                tp_list = []
+                for c_i in range(num_novel):
+                    mc = (p_sp0_t == (c_i + 1)) & (w_sp0_t > 0)
+                    wsum = float(w_sp0_t[mc].sum().item()) if mc.any() else 0.0
+                    if wsum >= 5.0:
+                        cent_c = F.normalize((z3_n0[mc] * w_sp0_t[mc].unsqueeze(1)).sum(dim=0), dim=-1)
+                        tp_list.append(F.normalize(0.5 * F.normalize(p_fg0[c_i], dim=-1) + 0.5 * cent_c, dim=-1))
+                    else:
+                        tp_list.append(F.normalize(p_fg0[c_i], dim=-1))
+                trans_p3_nv = torch.stack(tp_list, dim=0).cpu()
         if args.ocsb_trizone:
             ctb_ctx["Q_joint_0"] = out0["Q_joint"].detach().float().cpu()
             ctb_ctx["rho_u_0"] = out0["rho_u"].detach().float().cpu()
@@ -1045,7 +1064,7 @@ def main():
         print(f"  [CTB_MIX] Extracted {n_mix_i} compact support instances across {n_mix_c}/{num_novel} classes (skip={sorted(bad_1s_classes)})", flush=True)
     u_order, u_ptr, u_seed_ctr = rng.permutation(len(u_scenes)), 0, seed * 100000
     u_pool, u_prefetch_q = ThreadPoolExecutor(max_workers=2), deque()
-    need_sp_ids = (sp_prob_bank is not None) or (args.vlm_align > 0.0 and vlm_pack is not None)
+    need_sp_ids = (sp_prob_bank is not None) or (args.vlm_align > 0.0 and vlm_pack is not None) or (args.ocsb_sp_consist > 0.0)
 
     def _prep_u(sc_id, p_sp_sc, w_sp_sc, vsp_arr, inv_path, sub_seed):
         sub_rng = np.random.default_rng(sub_seed)
@@ -1212,6 +1231,24 @@ def main():
                     loss_u = eff_u_scale * u_loss
                     uv = float(loss_u.item()) / float(args.grad_accum)
                     u_loss_val += uv; tot_loss_val += uv
+
+                    if args.ocsb_sp_consist > 0.0 and spu_k is not None and m_valid.any():
+                        sp_t = torch.from_numpy(spu_k).long().to(device)
+                        m_sc = m_valid & (y_u > 0) & (sp_t >= 0)
+                        if int(m_sc.sum().item()) >= 16:
+                            sp_sel = sp_t[m_sc]
+                            uniq_sp, inv_sp, cnt_sp = torch.unique(sp_sel, return_inverse=True, return_counts=True)
+                            f_sel = F.normalize(feat_u[m_sc], dim=-1)
+                            sp_sum = torch.zeros((uniq_sp.shape[0], f_sel.shape[1]), device=device, dtype=f_sel.dtype)
+                            sp_sum.index_add_(0, inv_sp, f_sel.detach())
+                            sp_mean = F.normalize(sp_sum / cnt_sp.float().clamp_min(1.0).unsqueeze(1), dim=-1)
+                            multi = cnt_sp[inv_sp] >= 4
+                            if multi.any():
+                                w_sc = w_u[m_sc][multi]
+                                loss_spc = (args.ocsb_sp_consist * eff_u_scale) * (((1.0 - (f_sel[multi] * sp_mean[inv_sp[multi]]).sum(dim=-1)) * w_sc).sum() / w_sc.sum().clamp_min(1e-6))
+                                sv_c = float(loss_spc.item()) / float(args.grad_accum)
+                                u_loss_val += sv_c; tot_loss_val += sv_c
+                                loss_u = loss_u + loss_spc
 
                     # Centered direction + class-axis semantic logit KL alignment (uses dec0+dec2+dec3 via z_sem_u)
                     if args.vlm_align > 0.0 and z_sem_u is not None and spu_k is not None:
