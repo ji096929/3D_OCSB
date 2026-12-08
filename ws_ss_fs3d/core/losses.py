@@ -15,6 +15,23 @@ def weighted_pointwise_ce(logits: torch.Tensor, target: torch.Tensor, weight: to
     return (ce * wt).sum() / wt.sum().clamp_min(1e-6)
 
 
+def conf_balanced_weighted_ce(logits: torch.Tensor, target: torch.Tensor, weight: torch.Tensor, num_novel: int) -> torch.Tensor:
+    """Volume-balanced confidence-weighted CE preserving cross-class and intra-class confidence weights."""
+    valid = (target >= 0) & (weight > 0)
+    if not valid.any():
+        return logits.sum() * 0.0
+    lg, tg, wt = logits[valid], target[valid], weight[valid]
+    ce = F.cross_entropy(lg, tg, reduction="none")
+    num = logits.sum() * 0.0
+    den = logits.sum() * 0.0
+    for c in range(num_novel + 1):
+        mc = tg == c
+        if mc.any():
+            num = num + (ce[mc] * wt[mc]).mean()
+            den = den + wt[mc].mean()
+    return num / den.clamp_min(1e-6)
+
+
 def weighted_balanced_ce(logits: torch.Tensor, target: torch.Tensor, weight: torch.Tensor, num_novel: int, cls_weights: torch.Tensor = None) -> torch.Tensor:
     """Class-balanced CE used on clean Support S and Oracle (0.5 * BG + 1.0 * mean(present FG))."""
     valid = (target >= 0) & (weight > 0)

@@ -201,6 +201,7 @@ def run_dual_state_refresh(
     no_bridge: bool = False,
     fg_damp: bool = True,
     dual_consensus: bool = False,
+    dual_consensus_mode: str = "avg",
     seed: int = 42,
     step_tag: int = 0,
 ) -> tuple:
@@ -268,6 +269,7 @@ def run_dual_state_refresh(
         dual_csr_mode=dual_csr_mode,
         export_csr_mode=export_csr_mode,
         dual_consensus=dual_consensus,
+        dual_consensus_mode=dual_consensus_mode,
     )
 
     tp = fp = gt_nv = 0
@@ -299,7 +301,7 @@ def run_dual_state_refresh(
     F1 = 2.0 * P * R / max(P + R, 1e-6)
     wP = 100.0 * wtp / max(wtp + wfp, 1e-6)
     diag = dict(step=step_tag, P=round(P, 2), R=round(R, 2), F1=round(F1, 2), wP=round(wP, 2), active_nv=len(act_c), sec=round(time.time() - t0, 1))
-    print(f"  [DUAL_CSR step {step_tag}] mode={dual_csr_mode}+{export_csr_mode} cons={dual_consensus} | P={P:.1f}% R={R:.1f}% F1={F1:.1f}% wP={wP:.1f}% active={len(act_c)}/{bank['num_novel']} (inf={t_inf:.1f}s tot={time.time()-t0:.1f}s)", flush=True)
+    print(f"  [DUAL_CSR step {step_tag}] mode={dual_csr_mode}+{export_csr_mode} cons={dual_consensus}({dual_consensus_mode}) | P={P:.1f}% R={R:.1f}% F1={F1:.1f}% wP={wP:.1f}% active={len(act_c)}/{bank['num_novel']} (inf={t_inf:.1f}s tot={time.time()-t0:.1f}s)", flush=True)
 
     del p20_ad, lg20_ad
     torch.cuda.empty_cache()

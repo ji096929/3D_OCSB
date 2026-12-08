@@ -44,7 +44,7 @@ from pointcept.models.losses.lovasz import LovaszLoss
 from ws_ss_fs3d.core.ptv3_extractor import build_ptv3_model
 from ws_ss_fs3d.core.eval import map_raw_to_novel_labels, resolve_class_names
 from ws_ss_fs3d.core.aug3d import base_voxelize_and_crop, apply_weak_3d_aug, apply_strong_3d_aug
-from ws_ss_fs3d.core.losses import weighted_pointwise_ce, weighted_balanced_ce, joint_base_supervision_loss
+from ws_ss_fs3d.core.losses import weighted_pointwise_ce, weighted_balanced_ce, conf_balanced_weighted_ce, joint_base_supervision_loss
 from ws_ss_fs3d.data.datasets import (
     load_raw_scene,
     to_batch,
@@ -99,7 +99,7 @@ def main():
     ap.add_argument("--lr-dec", type=float, default=3e-4)
     ap.add_argument("--lr-head", type=float, default=3e-3)
     ap.add_argument("--u-weight", type=float, default=0.5)
-    ap.add_argument("--u-loss-mode", default="pointwise", choices=["pointwise", "balanced"])
+    ap.add_argument("--u-loss-mode", default="pointwise", choices=["pointwise", "balanced", "conf_balanced"])
     ap.add_argument("--lovasz-w", type=float, default=0.5)
     ap.add_argument("--pseudo-lovasz-w", type=float, default=0.0)
     ap.add_argument("--tau", type=float, default=0.85)
@@ -120,7 +120,8 @@ def main():
     ap.add_argument("--dual-no-whiten", action="store_true")
     ap.add_argument("--dual-no-bridge", action="store_true")
     ap.add_argument("--dual-no-fg-damp", action="store_true")
-    ap.add_argument("--dual-consensus-from-step", type=int, default=0, help="If >0, blend 0.5*P_oasb + 0.5*P_adapted at dual-csr steps >= this value.")
+    ap.add_argument("--dual-consensus-from-step", type=int, default=0, help="If >0, blend P_oasb and P_adapted at dual-csr steps >= this value.")
+    ap.add_argument("--dual-consensus-mode", default="avg", choices=["avg", "geom"])
     ap.add_argument("--dbase-sp-pt", default="")
     ap.add_argument("--full-sp-dir", default="")
     ap.add_argument("--edge-dir", default="")
@@ -375,6 +376,8 @@ def main():
                         lg_u = model(to_batch(aug_st, device))
                         if args.method == "oracle" or args.u_loss_mode == "balanced":
                             loss_u = weighted_balanced_ce(lg_u, y_u, w_u, num_novel)
+                        elif args.u_loss_mode == "conf_balanced":
+                            loss_u = conf_balanced_weighted_ce(lg_u, y_u, w_u, num_novel)
                         else:
                             loss_u = weighted_pointwise_ce(lg_u, y_u, w_u)
                         lw = args.lovasz_w if args.method == "oracle" else args.pseudo_lovasz_w
@@ -438,6 +441,7 @@ def main():
                 no_bridge=args.dual_no_bridge,
                 fg_damp=(not args.dual_no_fg_damp),
                 dual_consensus=(args.dual_consensus_from_step > 0 and step >= args.dual_consensus_from_step),
+                dual_consensus_mode=args.dual_consensus_mode,
                 seed=seed + step,
                 step_tag=step,
             )

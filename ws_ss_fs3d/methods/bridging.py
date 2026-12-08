@@ -566,6 +566,7 @@ def run_ocsb_v2_bridging(
     dual_csr_mode: str = "none",
     export_csr_mode: str = "none",
     dual_consensus: bool = False,
+    dual_consensus_mode: str = "avg",
 ) -> tuple:
     """Pure-3D Context-Geo 3D-OCSB (Within-Class Base-Debiased Metric + Full-Competitor Counterfactual Bridge EM + 1-Way 3D Edges).
 
@@ -767,7 +768,11 @@ def run_ocsb_v2_bridging(
         if dual_consensus and verifier_probs is not None:
             vp_dev = verifier_probs.to(device)
             P_ad = torch.cat([vp_dev[:, :num_base].sum(dim=1, keepdim=True), vp_dev[:, num_base:]], dim=1)
-            P_bar = 0.5 * P_bar + 0.5 * P_ad
+            if dual_consensus_mode == "geom":
+                pg = torch.sqrt((P_bar * P_ad).clamp_min(1e-12))
+                P_bar = pg / pg.sum(dim=1, keepdim=True).clamp_min(1e-8)
+            else:
+                P_bar = 0.5 * P_bar + 0.5 * P_ad
         c_bar_hat = P_bar.argmax(dim=1)
 
     cb_np = c_bar_hat.cpu().numpy()
