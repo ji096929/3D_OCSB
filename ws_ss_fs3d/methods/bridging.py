@@ -771,6 +771,14 @@ def run_ocsb_v2_bridging(
             if dual_consensus_mode == "geom":
                 pg = torch.sqrt((P_bar * P_ad).clamp_min(1e-12))
                 P_bar = pg / pg.sum(dim=1, keepdim=True).clamp_min(1e-8)
+            elif dual_consensus_mode == "agree":
+                c_frz = P_bar.argmax(dim=1)
+                c_ad = P_ad.argmax(dim=1)
+                fg_union = val_u & ((c_frz > 0) | (c_ad > 0))
+                fg_inter = val_u & (c_frz > 0) & (c_frz == c_ad)
+                rho_ag = float(fg_inter.sum().item()) / float(max(int(fg_union.sum().item()), 1))
+                lam = 0.5 * rho_ag
+                P_bar = (1.0 - lam) * P_bar + lam * P_ad
             else:
                 P_bar = 0.5 * P_bar + 0.5 * P_ad
         c_bar_hat = P_bar.argmax(dim=1)

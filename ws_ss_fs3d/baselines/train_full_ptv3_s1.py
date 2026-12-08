@@ -121,7 +121,7 @@ def main():
     ap.add_argument("--dual-no-bridge", action="store_true")
     ap.add_argument("--dual-no-fg-damp", action="store_true")
     ap.add_argument("--dual-consensus-from-step", type=int, default=0, help="If >0, blend P_oasb and P_adapted at dual-csr steps >= this value.")
-    ap.add_argument("--dual-consensus-mode", default="avg", choices=["avg", "geom"])
+    ap.add_argument("--dual-consensus-mode", default="avg", choices=["avg", "geom", "agree"])
     ap.add_argument("--dbase-sp-pt", default="")
     ap.add_argument("--full-sp-dir", default="")
     ap.add_argument("--edge-dir", default="")
