@@ -122,6 +122,7 @@ def main():
     ap.add_argument("--dual-no-fg-damp", action="store_true")
     ap.add_argument("--dual-consensus-from-step", type=int, default=0, help="If >0, blend P_oasb and P_adapted at dual-csr steps >= this value.")
     ap.add_argument("--dual-consensus-mode", default="avg", choices=["avg", "geom", "agree"])
+    ap.add_argument("--dual-adapt-oasb-from-step", type=int, default=0, help="If >0, run OASB+CSR in adapted feature space and blend 0.5*P_frz + 0.5*P_ad_oasb at steps >= this value.")
     ap.add_argument("--dbase-sp-pt", default="")
     ap.add_argument("--full-sp-dir", default="")
     ap.add_argument("--edge-dir", default="")
@@ -432,6 +433,8 @@ def main():
         sched.step()
 
         if step in dual_csr_steps and dual_bank is not None:
+            use_ad_oasb = (args.dual_adapt_oasb_from_step > 0 and step >= args.dual_adapt_oasb_from_step)
+            b_sub = [all_base_scans[i] for i in np.linspace(0, len(all_base_scans) - 1, min(60, len(all_base_scans))).astype(int)] if (use_ad_oasb and all_base_scans) else None
             pseudo_npz, d_diag = run_dual_state_refresh(
                 model, dual_bank, device,
                 dual_csr_mode=args.dual_csr_mode,
@@ -442,6 +445,11 @@ def main():
                 fg_damp=(not args.dual_no_fg_damp),
                 dual_consensus=(args.dual_consensus_from_step > 0 and step >= args.dual_consensus_from_step),
                 dual_consensus_mode=args.dual_consensus_mode,
+                adapt_oasb_blend=use_ad_oasb,
+                base_scans_refresh=b_sub,
+                base_id_lut=base_id_lut,
+                sp_obj=sp_obj,
+                novel_ids=novel_ids,
                 seed=seed + step,
                 step_tag=step,
             )

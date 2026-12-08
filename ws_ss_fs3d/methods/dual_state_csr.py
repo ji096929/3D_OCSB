@@ -184,7 +184,7 @@ def build_frozen_oasb_bank(
         sbs=[torch.stack(cz[c], 0) for c in range(1, num_novel + 1)],
         sbc=([torch.stack(cc[c], 0) for c in range(1, num_novel + 1)] if alpha_ctx > 0.0 else None),
         nz=nz_empty, nc=(nz_empty if alpha_ctx > 0.0 else None),
-        full_sp_dir=full_sp_dir, num_base=num_base, num_novel=num_novel, alpha_ctx=alpha_ctx,
+        full_sp_dir=full_sp_dir, edge_dir=edge_dir, num_base=num_base, num_novel=num_novel, alpha_ctx=alpha_ctx,
         tfms=tfms,
     )
 
@@ -202,6 +202,11 @@ def run_dual_state_refresh(
     fg_damp: bool = True,
     dual_consensus: bool = False,
     dual_consensus_mode: str = "avg",
+    adapt_oasb_blend: bool = False,
+    base_scans_refresh: list = None,
+    base_id_lut: dict = None,
+    sp_obj: dict = None,
+    novel_ids: list = None,
     seed: int = 42,
     step_tag: int = 0,
 ) -> tuple:
@@ -211,11 +216,11 @@ def run_dual_state_refresh(
     model.eval()
     cs1, gs, cs2, nc = bank["tfms"]
     full_sp_dir = bank["full_sp_dir"]
+    num_base, num_novel = bank["num_base"], bank["num_novel"]
+    alpha_ctx = bank["alpha_ctx"]
 
-    p20_l, lg20_l = [], []
-    for i, sc in enumerate(bank["u_scenes"]):
-        n_s = int(bank["u_l"][i]["n_sp"])
-        coord, color, normal, _, _ = load_raw_scene("train", sc)
+    def _ext_scene(sc: str, n_s_hint: int = None):
+        coord, color, normal, raw_seg, raw_inst = load_raw_scene("train", sc)
         d = nc(cs2(gs(cs1(dict(coord=coord.copy(), color=color.copy(), normal=normal.copy())))))
         inv = d["inverse"].astype(np.int32)
         fidx = np.zeros(d["coord"].shape[0], dtype=np.int32)
@@ -229,29 +234,43 @@ def run_dual_state_refresh(
         )
         h_v = F.normalize(model.extract_feat(inp).float(), dim=-1)
         sp_full = np.load(os.path.join(full_sp_dir, "train", f"{sc}.npz"))["sp_ids"]
-        n_sp = max(n_s, int(sp_full.max()) + 1)
+        n_sp = max(n_s_hint or 0, int(sp_full.max()) + 1)
         v_sp = sp_full[fidx].astype(np.int32)
-        h_sp, _, _ = pool_superpoints_eq1(h_v, torch.from_numpy(v_sp).long().to(device), n_sp)
-        lg_sp = model.head(h_sp)[:n_s]
+        h_sp, vok, _ = pool_superpoints_eq1(h_v, torch.from_numpy(v_sp).long().to(device), n_sp)
+        lg_sp = model.head(h_sp)
         p_sp_20 = F.softmax(lg_sp, dim=1)
+        if n_s_hint is not None:
+            h_sp, vok, lg_sp, p_sp_20 = h_sp[:n_s_hint], vok[:n_s_hint], lg_sp[:n_s_hint], p_sp_20[:n_s_hint]
+        return h_v, h_sp, vok, lg_sp, p_sp_20, v_sp, raw_seg[fidx], raw_inst[fidx]
+
+    p20_l, lg20_l, zu_ad_l, cu_ad_l = [], [], [], []
+    for i, sc in enumerate(bank["u_scenes"]):
+        n_s = int(bank["u_l"][i]["n_sp"])
+        _, h_sp, _, lg_sp, p_sp_20, _, _, _ = _ext_scene(sc, n_s)
         lg20_l.append(lg_sp.cpu())
         p20_l.append(p_sp_20.cpu())
+        if adapt_oasb_blend:
+            h_cpu = h_sp.cpu()
+            zu_ad_l.append(h_cpu)
+            if alpha_ctx > 0.0:
+                es, edst, _ = bank["edges_u"][i]
+                cu_ad_l.append(build_sp_3d_context(h_cpu, es, edst))
 
     p20_ad = torch.cat(p20_l, dim=0).to(device)
     lg20_ad = torch.cat(lg20_l, dim=0).to(device)
     t_inf = time.time() - t0
 
-    p_sp, w_sp, _, _ = run_ocsb_v2_bridging(
+    p_sp, w_sp, _, out_frz = run_ocsb_v2_bridging(
         bank["z_u"].to(device), bank["val_u"].to(device),
         bank["z_db"].to(device), bank["y_db"].to(device),
         bank["z_sfg"].to(device), bank["y_sfg"].to(device),
         [sb.to(device) for sb in bank["sbs"]],
         {c: bank["nz"][c].to(device) for c in bank["nz"]},
-        bank["num_base"], bank["num_novel"], bank["sp_vox"],
+        num_base, num_novel, bank["sp_vox"],
         edges_per_scene=(None if no_edges else bank["edges_u"]),
         offs=bank["offs"],
         n_em_rounds=(0 if no_bridge else 2),
-        fg_damp=fg_damp,
+        fg_damp=(False if adapt_oasb_blend else fg_damp),
         seed=seed,
         alpha_geo=0.0,
         c_u=(bank["c_u"].to(device) if bank["c_u"] is not None else None),
@@ -259,7 +278,7 @@ def run_dual_state_refresh(
         c_sfg=(bank["c_sfg"].to(device) if bank["c_sfg"] is not None else None),
         sb_ctx=([sb.to(device) for sb in bank["sbc"]] if bank["sbc"] is not None else None),
         neg_ctx=({c: bank["nc"][c].to(device) for c in bank["nc"]} if bank["nc"] is not None else None),
-        alpha_ctx=bank["alpha_ctx"],
+        alpha_ctx=alpha_ctx,
         bias_l2=0.20,
         full_comp_csr=False,
         no_whiten=no_whiten,
@@ -267,10 +286,120 @@ def run_dual_state_refresh(
         verifier_probs=p20_ad,
         verifier_logits=lg20_ad,
         dual_csr_mode=dual_csr_mode,
-        export_csr_mode=export_csr_mode,
-        dual_consensus=dual_consensus,
+        export_csr_mode=("none" if adapt_oasb_blend else export_csr_mode),
+        dual_consensus=(False if adapt_oasb_blend else dual_consensus),
         dual_consensus_mode=dual_consensus_mode,
     )
+
+    if adapt_oasb_blend and base_scans_refresh and base_id_lut is not None and sp_obj is not None:
+        edge_dir = bank.get("edge_dir", "")
+        zdb_al, cdb_al, ydb_al = [], [], []
+        for sc in base_scans_refresh:
+            _, h_sp, vok, _, _, v_sp, v_raw, _ = _ext_scene(sc)
+            n_sp = h_sp.shape[0]
+            yb = np.full(v_raw.shape[0], -1, dtype=np.int32)
+            for oid, bi in base_id_lut.items():
+                yb[v_raw == oid] = bi
+            valid = yb >= 0
+            if valid.any():
+                cnt = np.zeros((n_sp, num_base), dtype=np.int32)
+                np.add.at(cnt, (v_sp[valid], yb[valid]), 1)
+                ok = vok.cpu().numpy() & (cnt.sum(axis=1) > 0)
+                if ok.any():
+                    h_cpu = h_sp.cpu()
+                    zdb_al.append(h_cpu[ok])
+                    ydb_al.append(torch.from_numpy(cnt[ok].argmax(axis=1)).long())
+                    if alpha_ctx > 0.0:
+                        ep = os.path.join(edge_dir, f"{sc}.npz") if edge_dir else ""
+                        if ep and os.path.isfile(ep):
+                            ed = np.load(ep)
+                            csp = build_sp_3d_context(h_cpu, ed["edge_src"], ed["edge_dst"], ed["edge_contact"] if "edge_contact" in ed else None)
+                        else:
+                            csp = h_cpu
+                        cdb_al.append(csp[ok])
+        by_sc = {}
+        for it_s in sp_obj["support"]:
+            by_sc.setdefault(it_s["scene_id"], []).append(it_s)
+        sf_za, sf_ca, sf_ya = [], [], []
+        D_ad = zu_ad_l[0].shape[1]
+        cz_a = {c: [] for c in range(1, num_novel + 1)}
+        cc_a = {c: [] for c in range(1, num_novel + 1)}
+        for sc in sorted(by_sc.keys()):
+            hv_a, hsp_a, _, _, _, vsp_a, vr_a, vi_a = _ext_scene(sc)
+            csp_a = None
+            if alpha_ctx > 0.0:
+                ep = os.path.join(edge_dir, f"{sc}.npz") if edge_dir else ""
+                if ep and os.path.isfile(ep):
+                    ed = np.load(ep)
+                    csp_a = build_sp_3d_context(hsp_a.cpu(), ed["edge_src"], ed["edge_dst"], ed["edge_contact"] if "edge_contact" in ed else None)
+                else:
+                    csp_a = hsp_a.cpu()
+            for sit in by_sc[sc]:
+                cid, iid, nix = sit["orig_class_id"], sit["instance_id"], sit["novel_idx"]
+                ma = ((vr_a == cid) & (vi_a == iid)) if iid >= 0 else (vr_a == cid)
+                if ma.any():
+                    im = np.nonzero(ma)[0]
+                    si = im[np.linspace(0, im.size - 1, min(512, im.size)).astype(int)]
+                    sf_za.append(hv_a[torch.from_numpy(si).to(device)].cpu())
+                    sf_ya.append(torch.full((si.size,), nix, dtype=torch.long))
+                    cz_a[nix].append(F.normalize(hv_a[torch.from_numpy(im).to(device)].mean(0), dim=-1).cpu())
+                    if alpha_ctx > 0.0:
+                        sf_ca.append(csp_a[vsp_a[si]])
+                        cc_a[nix].append(F.normalize(csp_a[vsp_a[im]].mean(0), dim=-1))
+        if zdb_al and sf_za:
+            sbs_a = [torch.stack(cz_a[c], 0).to(device) if cz_a[c] else torch.zeros((1, D_ad), device=device) for c in range(1, num_novel + 1)]
+            sbc_a = ([torch.stack(cc_a[c], 0).to(device) if cc_a[c] else torch.zeros((1, D_ad), device=device) for c in range(1, num_novel + 1)] if alpha_ctx > 0.0 else None)
+            nz_a = {c: torch.zeros((0, D_ad), device=device) for c in range(1, num_novel + 1)}
+            _, _, _, out_ad = run_ocsb_v2_bridging(
+                torch.cat(zu_ad_l, 0).to(device), bank["val_u"].to(device),
+                torch.cat(zdb_al, 0).to(device), torch.cat(ydb_al, 0).to(device),
+                torch.cat(sf_za, 0).to(device), torch.cat(sf_ya, 0).to(device),
+                sbs_a, nz_a, num_base, num_novel, bank["sp_vox"],
+                edges_per_scene=(None if no_edges else bank["edges_u"]),
+                offs=bank["offs"],
+                n_em_rounds=(0 if no_bridge else 2),
+                fg_damp=False,
+                seed=seed + 1,
+                alpha_geo=0.0,
+                c_u=(torch.cat(cu_ad_l, 0).to(device) if alpha_ctx > 0.0 else None),
+                c_db=(torch.cat(cdb_al, 0).to(device) if alpha_ctx > 0.0 else None),
+                c_sfg=(torch.cat(sf_ca, 0).to(device) if alpha_ctx > 0.0 else None),
+                sb_ctx=sbc_a, neg_ctx=(nz_a if alpha_ctx > 0.0 else None),
+                alpha_ctx=alpha_ctx,
+                bias_l2=0.20,
+                full_comp_csr=False,
+                no_whiten=no_whiten,
+                no_csr=(dual_csr_mode == "none"),
+                verifier_probs=p20_ad,
+                verifier_logits=lg20_ad,
+                dual_csr_mode=dual_csr_mode,
+                export_csr_mode="none",
+            )
+            P_blend = (0.5 * out_frz["P_bar"] + 0.5 * out_ad["P_bar"]).cpu().numpy()
+            val_np = bank["val_u"].cpu().numpy().astype(bool)
+            cb_np = P_blend.argmax(axis=1)
+            p_sp = np.where(val_np & (cb_np > 0), cb_np, -1).astype(np.int8)
+            w_sp = np.zeros(P_blend.shape[0], dtype=np.float32)
+            m_fg = p_sp > 0
+            if m_fg.any():
+                w_sp[m_fg] = np.clip(P_blend[m_fg, p_sp[m_fg]], 0.0, 1.0).astype(np.float32)
+                if export_csr_mode == "p_mm":
+                    vp_np = p20_ad.cpu().numpy()
+                    for c in range(1, num_novel + 1):
+                        mc = p_sp == c
+                        if int(mc.sum()) >= 4:
+                            pc = vp_np[mc, num_base + c - 1]
+                            pm = max(float(pc.mean()), 1e-6)
+                            w_sp[mc] *= (pc / (pc + pm)).astype(np.float32)
+                if fg_damp:
+                    sp_vox = bank["sp_vox"]
+                    cls_vols = [int(sp_vox[p_sp == c].sum()) for c in range(1, num_novel + 1)]
+                    pos_vols = [v for v in cls_vols if v > 0]
+                    med_v = float(np.median(pos_vols)) if pos_vols else 0.0
+                    if med_v > 0:
+                        for c, v in enumerate(cls_vols, start=1):
+                            if v > med_v:
+                                w_sp[p_sp == c] *= float(np.sqrt(med_v / float(v)))
 
     tp = fp = gt_nv = 0
     wtp = wfp = 0.0
@@ -301,7 +430,7 @@ def run_dual_state_refresh(
     F1 = 2.0 * P * R / max(P + R, 1e-6)
     wP = 100.0 * wtp / max(wtp + wfp, 1e-6)
     diag = dict(step=step_tag, P=round(P, 2), R=round(R, 2), F1=round(F1, 2), wP=round(wP, 2), active_nv=len(act_c), sec=round(time.time() - t0, 1))
-    print(f"  [DUAL_CSR step {step_tag}] mode={dual_csr_mode}+{export_csr_mode} cons={dual_consensus}({dual_consensus_mode}) | P={P:.1f}% R={R:.1f}% F1={F1:.1f}% wP={wP:.1f}% active={len(act_c)}/{bank['num_novel']} (inf={t_inf:.1f}s tot={time.time()-t0:.1f}s)", flush=True)
+    print(f"  [DUAL_CSR step {step_tag}] mode={dual_csr_mode}+{export_csr_mode} cons={dual_consensus}({dual_consensus_mode}) ad_oasb={adapt_oasb_blend} | P={P:.1f}% R={R:.1f}% F1={F1:.1f}% wP={wP:.1f}% active={len(act_c)}/{bank['num_novel']} (inf={t_inf:.1f}s tot={time.time()-t0:.1f}s)", flush=True)
 
     del p20_ad, lg20_ad
     torch.cuda.empty_cache()
