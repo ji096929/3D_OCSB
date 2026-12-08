@@ -559,6 +559,7 @@ def run_ocsb_v2_bridging(
     full_comp_csr: bool = False,
     w_pow: float = 1.0,
     cf_gate: bool = False,
+    no_whiten: bool = False,
 ) -> tuple:
     """Pure-3D Context-Geo 3D-OCSB (Within-Class Base-Debiased Metric + Full-Competitor Counterfactual Bridge EM + 1-Way 3D Edges).
 
@@ -613,7 +614,7 @@ def run_ocsb_v2_bridging(
 
     # 1. Legal 40% D_base Within-Class Covariance Metric A = (Sigma_W + lambda I)^{-1/2}
     y_db_dev = y_db.long().to(device)
-    A = compute_dbase_within_metric(zdb_in, y_db_dev, num_base)
+    A = torch.eye(zdb_in.shape[1], device=device, dtype=torch.float32) if no_whiten else compute_dbase_within_metric(zdb_in, y_db_dev, num_base)
 
     def _tr(x: torch.Tensor) -> torch.Tensor:
         return F.normalize(x.float().to(device) @ A, dim=-1) if x.shape[0] > 0 else x.float().to(device)
