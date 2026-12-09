@@ -69,7 +69,7 @@ def load_u_scene_with_labels(method: str, sc: str, novel_ids: list, cache_dir: s
         lbl = map_raw_to_novel_labels(raw_seg, novel_ids).astype(np.int32)
         w = np.ones(lbl.shape[0], dtype=np.float32)
         return coord, color, normal, lbl, w, sp_full
-    elif method in ("fixmatch_3d", "freematch_3d"):
+    elif method in ("fixmatch_3d", "freematch_3d", "online_sym_oasb", "online_selftrain"):
         lbl = np.full(coord.shape[0], -1, dtype=np.int32)
         w = np.zeros(coord.shape[0], dtype=np.float32)
         return coord, color, normal, lbl, w, sp_full
@@ -89,6 +89,7 @@ def main():
     ap.add_argument("--cache-dir", required=True)
     ap.add_argument("--method", required=True, choices=[
         "s_only", "pifs", "pop_3d", "fixmatch_3d", "freematch_3d",
+        "online_sym_oasb", "online_selftrain",
         "point_conf", "attmpti_3d", "gfsvl_3d", "scope_adapted", "dual_bridge", "spat_bridge", "ocsb_v1", "oracle",
     ])
     ap.add_argument("--pseudo-npz", default="")
@@ -209,7 +210,15 @@ def main():
     # Independent EMA Teacher for online SSL, or frozen Stage-1 reference teacher for PIFS base-logit KD
     teacher = None
     ref_teacher = None
+    sym_oasb_q = None
     is_online_ssl = args.method in ("fixmatch_3d", "freematch_3d")
+    is_online_oasb = args.method in ("online_sym_oasb", "online_selftrain")
+    if is_online_oasb:
+        assert args.joint_head and args.full_sp_dir, "online_sym_oasb / online_selftrain requires --joint-head and --full-sp-dir"
+        from ws_ss_fs3d.methods.online_sym_oasb import OnlineSymOASBQueue
+        sym_oasb_q = OnlineSymOASBQueue(num_base_head, num_novel, model.feat_dim, device)
+        for sc_s_it in sup_scenes:
+            sc_s_it["sp_ids"] = np.load(os.path.join(args.full_sp_dir, "train", f"{sc_s_it['scene_id']}.npz"))["sp_ids"].astype(np.int32)
     if is_online_ssl:
         t_seg = build_ptv3_model(args.ckpt, num_classes=10, device=device)
         teacher = FullBackbonePTv3(t_seg.backbone, num_novel, layer=args.layer, num_base=num_base_head).to(device)
@@ -266,6 +275,7 @@ def main():
     ema_clean_init = np.zeros(num_novel + 1, dtype=bool)
     diag_bg_pass, diag_fg_pass, diag_act_nv = [], [], []
     diag_cv_w, diag_cv_rec = [], []
+    diag_ob_fg, diag_ob_fn, diag_ob_fb = [], [], []
     eval_history = []
 
     u_order = rng.permutation(len(u_scenes))
@@ -307,16 +317,26 @@ def main():
         for _ in range(args.grad_accum):
             # 1. Support S supervised forward
             sc_s = sup_scenes[int(rng.integers(0, len(sup_scenes)))]
-            cs_v, cols_v, nors_v, lbls_v = base_voxelize_and_crop(
-                sc_s["coord"], sc_s["color"], sc_s["normal"], sc_s["lbl"],
-                point_max=65536, rng=rng, center_on_fg=True,
-            )
+            if is_online_oasb:
+                cs_v, cols_v, nors_v, lbls_v, _, sps_v = voxelize_crop_with_weights(
+                    sc_s["coord"], sc_s["color"], sc_s["normal"], sc_s["lbl"], None,
+                    point_max=65536, rng=rng, center_on_fg=True, extra_ids=sc_s["sp_ids"],
+                )
+            else:
+                cs_v, cols_v, nors_v, lbls_v = base_voxelize_and_crop(
+                    sc_s["coord"], sc_s["color"], sc_s["normal"], sc_s["lbl"],
+                    point_max=65536, rng=rng, center_on_fg=True,
+                )
+                sps_v = None
             aug_s = apply_strong_3d_aug(cs_v, cols_v, nors_v, rng=rng)
             y_s = torch.from_numpy(lbls_v[aug_s["keep_idx"]]).long().to(device)
             w_s = torch.ones_like(y_s, dtype=torch.float32)
             b_s = to_batch(aug_s, device)
             lg_s_j, feat_s = model.forward_joint(b_s)
             lg_s = model.marginalize_to_novel(lg_s_j)
+            if args.method == "online_sym_oasb" and sym_oasb_q is not None and sps_v is not None:
+                sp_s_t = torch.from_numpy(sps_v[aug_s["keep_idx"]]).long().to(device)
+                sym_oasb_q.update_from_support(feat_s, y_s, sp_s_t)
             loss_s = weighted_balanced_ce(lg_s, y_s, w_s, num_novel)
             if args.lovasz_w > 0 and (y_s > 0).any():
                 loss_s = loss_s + args.lovasz_w * lovasz_fn(lg_s, y_s)
@@ -353,7 +373,7 @@ def main():
                 u_ptr += 1
 
                 use_clean_v = (clean_head is not None or clean_protos is not None)
-                need_sp = (use_clean_v and bool(args.full_sp_dir))
+                need_sp = ((use_clean_v or is_online_oasb) and bool(args.full_sp_dir))
                 c_u, col_u, nrm_u, lbl_u, wt_u, sp_full_u = load_u_scene_with_labels(
                     args.method, sc_u_id, novel_ids, args.cache_dir, pseudo_npz,
                     full_sp_dir=(args.full_sp_dir if need_sp else ""),
@@ -408,6 +428,23 @@ def main():
                             loss_u = weighted_balanced_ce(lg_u, y_u, w_u, num_novel)
                         if args.pseudo_lovasz_w > 0 and (y_u > 0).any():
                             loss_u = loss_u + args.pseudo_lovasz_w * lovasz_fn(lg_u, y_u)
+                elif is_online_oasb:
+                    aug_st = apply_strong_3d_aug(cu_v, colu_v, noru_v, rng=rng)
+                    kidx = aug_st["keep_idx"]
+                    sp_u_t = torch.from_numpy(spu_v[kidx]).long().to(device)
+                    lg_u_j, feat_u = model.forward_joint(to_batch(aug_st, device))
+                    lg_u = model.marginalize_to_novel(lg_u_j)
+                    y_u, w_u, ob_d = sym_oasb_q.bridge_and_predict(
+                        feat_u, sp_u_t, model.head,
+                        use_bridge=(args.method == "online_sym_oasb"),
+                        update_u_queue=(args.method == "online_sym_oasb"),
+                    )
+                    diag_ob_fg.append(ob_d["fg_ratio"])
+                    diag_ob_fn.append(ob_d["flip_to_nov"])
+                    diag_ob_fb.append(ob_d["flip_to_base"])
+                    if ((y_u >= 0) & (w_u > 0)).any():
+                        loss_u = weighted_pointwise_ce(lg_u, y_u, w_u)
+                    del lg_u_j, feat_u
                 else:
                     # Offline pseudo-label OR Oracle GT
                     aug_st = apply_strong_3d_aug(cu_v, colu_v, noru_v, rng=rng)
@@ -504,13 +541,23 @@ def main():
             yb = np.full(raw_b.shape[0], -1, dtype=np.int32)
             for orig_id, b_idx in base_id_lut.items():
                 yb[raw_b == orig_id] = b_idx
-            cb_v, colb_v, norb_v, yb_v = base_voxelize_and_crop(cb, colb, nrmb, yb, point_max=65536, rng=rng, center_on_fg=False)
+            if args.method == "online_sym_oasb" and sym_oasb_q is not None and args.full_sp_dir:
+                sp_b_full = np.load(os.path.join(args.full_sp_dir, "train", f"{sc_b}.npz"))["sp_ids"].astype(np.int32)
+                cb_v, colb_v, norb_v, yb_v, _, spb_v = voxelize_crop_with_weights(
+                    cb, colb, nrmb, yb, None, point_max=65536, rng=rng, center_on_fg=False, extra_ids=sp_b_full,
+                )
+            else:
+                cb_v, colb_v, norb_v, yb_v = base_voxelize_and_crop(cb, colb, nrmb, yb, point_max=65536, rng=rng, center_on_fg=False)
+                spb_v = None
             aug_b = apply_strong_3d_aug(cb_v, colb_v, norb_v, rng=rng)
             yb_t = torch.from_numpy(yb_v[aug_b["keep_idx"]]).long().to(device)
             mb = yb_t >= 0
             if mb.any():
                 b_b = to_batch(aug_b, device)
                 lg_b, feat_b = model.forward_joint(b_b)
+                if args.method == "online_sym_oasb" and sym_oasb_q is not None and spb_v is not None:
+                    sp_b_t = torch.from_numpy(spb_v[aug_b["keep_idx"]]).long().to(device)
+                    sym_oasb_q.update_from_base(feat_b, yb_t, sp_b_t)
                 loss_rep = joint_base_supervision_loss(lg_b[mb], yb_t[mb], num_base_head, args.base_replay, focal=args.focal_base_replay)
                 if args.method == "pifs" and ref_teacher is not None:
                     with torch.no_grad():
@@ -597,6 +644,10 @@ def main():
             elif diag_cv_w:
                 rec_s = f" rec={100*np.mean(diag_cv_rec[-100:]):.2f}%" if diag_cv_rec else ""
                 extra = f" | cv_w={np.mean(diag_cv_w[-100:]):.3f}{rec_s}"
+            elif diag_ob_fg:
+                qb_a = sum(t.shape[0] for t in sym_oasb_q.q_base_z) / max(sym_oasb_q.num_base, 1)
+                qu_a = sum(t.shape[0] for t in sym_oasb_q.q_u_z) / max(sym_oasb_q.num_novel, 1)
+                extra = f" | fg={100*np.mean(diag_ob_fg[-100:]):.1f}% +N={np.mean(diag_ob_fn[-100:]):.1f} +B={np.mean(diag_ob_fb[-100:]):.1f} qB={qb_a:.0f} qU={qu_a:.0f}"
             print(f"  [step {step:4d}/{args.steps}] loss={tot_loss_val:.3f} lr_enc={opt.param_groups[0]['lr']:.2e}{extra} ({time.time()-t0:.0f}s)", flush=True)
             metrics_logger.log(dict(step=step, elapsed_sec=round(time.time() - t0, 1), lr=opt.param_groups[0]["lr"], loss=round(tot_loss_val, 4)))
 
