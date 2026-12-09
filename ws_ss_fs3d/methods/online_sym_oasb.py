@@ -1,9 +1,11 @@
-"""Online per-class FIFO superpoint queue for 20-class symmetric original OASB (Eq. 6-7).
+"""Online per-class FIFO superpoint queue for 20-class symmetric original OASB (Eq. 3-7).
 
 Zero offline .npz preprocessing, zero mid-training restarts, zero 3D adjacency magic thresholds:
-- Base classes (0..B-1) bridge symmetrically from clean D_base superpoints (q_B = 1.0).
-- Novel classes (B..B+N-1) bridge from clean support S superpoints (q_B = 1.0) + high-confidence
-  cross-scene unlabeled U superpoints (q_20 >= 0.50), with strictly symmetric per-class capacity.
+- All 20 classes (clean D_base, clean S, and high-conf cross-scene U) use the exact same model
+  posterior probability q_20 as bridge reliability q_B (strict 20-class symmetry, no q_B=1 privilege).
+- Strictly follows Original OASB Eq. (3)-(4): confident novel bridges (c20 >= B and q20 >= 0.50)
+  belong to the bridge set B and are preserved; all omitted (c20 < B) and uncertain (q20 < 0.50)
+  superpoints belong to candidate set C and undergo 20-class symmetric Eq. (6)-(7) bridging.
 """
 
 import torch
@@ -11,7 +13,7 @@ import torch.nn.functional as F
 
 
 class OnlineSymOASBQueue:
-    """Strictly symmetric (Base + Novel) online FIFO superpoint bridge bank for Eq. (6)-(7)."""
+    """Strictly symmetric (Base + Novel) online FIFO superpoint bridge bank for Eq. (3)-(7)."""
 
     def __init__(
         self,
@@ -26,6 +28,7 @@ class OnlineSymOASBQueue:
         scale: float = 12.0,
         kappa: float = 1.0,
         topk: int = 16,
+        omission_lock: bool = True,
     ):
         self.num_base = int(num_base)
         self.num_novel = int(num_novel)
@@ -39,9 +42,12 @@ class OnlineSymOASBQueue:
         self.scale = float(scale)
         self.kappa = float(kappa)
         self.topk = int(topk)
+        self.omission_lock = bool(omission_lock)
 
         self.q_base_z = [torch.zeros((0, feat_dim), device=device) for _ in range(self.num_base)]
+        self.q_base_q = [torch.zeros((0,), device=device) for _ in range(self.num_base)]
         self.q_sup_z = [torch.zeros((0, feat_dim), device=device) for _ in range(self.num_novel)]
+        self.q_sup_q = [torch.zeros((0,), device=device) for _ in range(self.num_novel)]
         self.q_u_z = [torch.zeros((0, feat_dim), device=device) for _ in range(self.num_novel)]
         self.q_u_q = [torch.zeros((0,), device=device) for _ in range(self.num_novel)]
 
@@ -55,13 +61,6 @@ class OnlineSymOASBQueue:
         return z_sp, inv_sp, cnt_sp
 
     @staticmethod
-    def _push_fifo(cur_z: torch.Tensor, new_z: torch.Tensor, cap: int) -> torch.Tensor:
-        if new_z.shape[0] == 0:
-            return cur_z
-        out = torch.cat([cur_z, new_z], dim=0)
-        return out[-cap:] if out.shape[0] > cap else out
-
-    @staticmethod
     def _push_fifo_pair(cur_z: torch.Tensor, cur_q: torch.Tensor, new_z: torch.Tensor, new_q: torch.Tensor, cap: int) -> tuple:
         if new_z.shape[0] == 0:
             return cur_z, cur_q
@@ -71,16 +70,17 @@ class OnlineSymOASBQueue:
             out_z, out_q = out_z[-cap:], out_q[-cap:]
         return out_z, out_q
 
-    def _subsample(self, z: torch.Tensor, q: torch.Tensor = None):
+    def _subsample(self, z: torch.Tensor, q: torch.Tensor) -> tuple:
         n = z.shape[0]
         if n <= self.max_per_scene:
-            return (z, q) if q is not None else z
+            return z, q
         idx = torch.linspace(0, n - 1, self.max_per_scene, device=z.device).long()
-        return (z[idx], q[idx]) if q is not None else z[idx]
+        return z[idx], q[idx]
 
     @torch.no_grad()
-    def update_from_support(self, feat_s: torch.Tensor, y_s: torch.Tensor, sp_s: torch.Tensor) -> None:
+    def update_from_support(self, feat_s: torch.Tensor, y_s: torch.Tensor, sp_s: torch.Tensor, head) -> None:
         z_sp, inv_sp, cnt_sp = self.pool_superpoints(feat_s, sp_s)
+        q20 = F.softmax(head(z_sp), dim=-1)
         n_sp = z_sp.shape[0]
         for c in range(1, self.num_novel + 1):
             mc = (y_s == c)
@@ -92,12 +92,16 @@ class OnlineSymOASBQueue:
             if not sel.any():
                 sel = hit_cnt > 0.0
             if sel.any():
-                z_new = self._subsample(z_sp[sel])
-                self.q_sup_z[c - 1] = self._push_fifo(self.q_sup_z[c - 1], z_new, self.sup_cap)
+                k_col = self.num_base + c - 1
+                z_new, q_new = self._subsample(z_sp[sel], q20[sel, k_col].clamp_min(0.10))
+                self.q_sup_z[c - 1], self.q_sup_q[c - 1] = self._push_fifo_pair(
+                    self.q_sup_z[c - 1], self.q_sup_q[c - 1], z_new, q_new, self.sup_cap,
+                )
 
     @torch.no_grad()
-    def update_from_base(self, feat_b: torch.Tensor, y_b: torch.Tensor, sp_b: torch.Tensor) -> None:
+    def update_from_base(self, feat_b: torch.Tensor, y_b: torch.Tensor, sp_b: torch.Tensor, head) -> None:
         z_sp, inv_sp, cnt_sp = self.pool_superpoints(feat_b, sp_b)
+        q20 = F.softmax(head(z_sp), dim=-1)
         n_sp = z_sp.shape[0]
         for b in range(self.num_base):
             mb = (y_b == b)
@@ -105,10 +109,15 @@ class OnlineSymOASBQueue:
                 continue
             hit_cnt = torch.zeros((n_sp,), device=self.device, dtype=torch.float32)
             hit_cnt.index_add_(0, inv_sp, mb.float())
-            sel = (hit_cnt >= 8.0) & (hit_cnt >= 0.7 * cnt_sp.float())
+            pure = (hit_cnt >= 8.0) & (hit_cnt >= 0.7 * cnt_sp.float())
+            sel = pure & (q20[:, b] >= 0.50)
+            if not sel.any():
+                sel = pure
             if sel.any():
-                z_new = self._subsample(z_sp[sel])
-                self.q_base_z[b] = self._push_fifo(self.q_base_z[b], z_new, self.base_cap)
+                z_new, q_new = self._subsample(z_sp[sel], q20[sel, b].clamp_min(0.10))
+                self.q_base_z[b], self.q_base_q[b] = self._push_fifo_pair(
+                    self.q_base_z[b], self.q_base_q[b], z_new, q_new, self.base_cap,
+                )
 
     @torch.no_grad()
     def _bridge_one_class(self, s0_k: torch.Tensor, z_sp: torch.Tensor, z_b: torch.Tensor, q_b: torch.Tensor) -> torch.Tensor:
@@ -139,7 +148,7 @@ class OnlineSymOASBQueue:
         z_sp, inv_sp, cnt_sp = self.pool_superpoints(feat_u, sp_u)
         lg_sp = head(z_sp)
         q20 = F.softmax(lg_sp, dim=-1)
-        c20 = q20.argmax(dim=-1)
+        q20_max, c20 = q20.max(dim=-1)
 
         if not use_bridge:
             s_bar = lg_sp
@@ -147,20 +156,18 @@ class OnlineSymOASBQueue:
             s_cols = []
             for k in range(self.num_all):
                 if k < self.num_base:
-                    zb = self.q_base_z[k]
-                    qb = torch.ones((zb.shape[0],), device=self.device)
+                    zb, qb = self.q_base_z[k], self.q_base_q[k]
                 else:
                     ci = k - self.num_base
-                    zs, zu = self.q_sup_z[ci], self.q_u_z[ci]
+                    zs, qs = self.q_sup_z[ci], self.q_sup_q[ci]
+                    zu, qu = self.q_u_z[ci], self.q_u_q[ci]
                     if zs.shape[0] > 0 and zu.shape[0] > 0:
                         zb = torch.cat([zs, zu], dim=0)
-                        qb = torch.cat([torch.ones((zs.shape[0],), device=self.device), self.q_u_q[ci]], dim=0)
+                        qb = torch.cat([qs, qu], dim=0)
                     elif zs.shape[0] > 0:
-                        zb = zs
-                        qb = torch.ones((zs.shape[0],), device=self.device)
+                        zb, qb = zs, qs
                     else:
-                        zb = zu
-                        qb = self.q_u_q[ci]
+                        zb, qb = zu, qu
                 s_cols.append(self._bridge_one_class(lg_sp[:, k], z_sp, zb, qb))
             s_bar = torch.stack(s_cols, dim=1)
 
@@ -176,9 +183,17 @@ class OnlineSymOASBQueue:
                         )
 
         p_bar20 = F.softmax(s_bar, dim=-1)
-        c_bar20 = p_bar20.argmax(dim=-1)
+        p_bar_max, c_bar20 = p_bar20.max(dim=-1)
+
+        # Original Eq. (3)-(4) Omission-Aware lock: established confident novel bridges (c20 >= B & q20 >= 0.50)
+        # belong to B, not omission candidates C, so symmetric base bridging cannot overwrite them.
+        if use_bridge and self.omission_lock:
+            is_conf_nov = (c20 >= self.num_base) & (q20_max >= 0.50)
+            c_bar20 = torch.where(is_conf_nov, c20, c_bar20)
+            p_bar_max = torch.where(is_conf_nov, torch.maximum(p_bar_max, q20_max), p_bar_max)
+
         c_vox = c_bar20[inv_sp]
-        p_vox = p_bar20[inv_sp, c_vox]
+        p_vox = p_bar_max[inv_sp]
         m_nv = c_vox >= self.num_base
         y_u = torch.where(m_nv, c_vox - self.num_base + 1, torch.full_like(c_vox, -1))
         w_u = torch.where(m_nv, p_vox, torch.zeros_like(p_vox))

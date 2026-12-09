@@ -128,6 +128,8 @@ def main():
     ap.add_argument("--online-clean-verify", action="store_true", help="Enable continuous online false-bridge reweighting via a clean-only (S+D_base) verifier.")
     ap.add_argument("--online-clean-mode", default="head_v1", choices=["head_v1", "head_v2", "proto_v2"], help="Online verifier type: head_v1 (legacy), head_v2 (CE-only + fixed denom + clamp01), proto_v2 (zero-param clean EMA prototypes + fixed denom).")
     ap.add_argument("--online-clean-recover", action="store_true", help="Enable continuous online dual-head agreement recovery on abstained U superpoints.")
+    ap.add_argument("--online-fg-damp", action="store_true", help="Enable parameter-free online inverse-sqrt class volume damping sqrt(med/vol_c) on U novel loss.")
+    ap.add_argument("--online-no-omission-lock", action="store_true", help="Ablation: disable Eq.(3)-(4) confident-novel bridge lock in online_sym_oasb.")
     ap.add_argument("--dbase-sp-pt", default="")
     ap.add_argument("--full-sp-dir", default="")
     ap.add_argument("--edge-dir", default="")
@@ -216,7 +218,10 @@ def main():
     if is_online_oasb:
         assert args.joint_head and args.full_sp_dir, "online_sym_oasb / online_selftrain requires --joint-head and --full-sp-dir"
         from ws_ss_fs3d.methods.online_sym_oasb import OnlineSymOASBQueue
-        sym_oasb_q = OnlineSymOASBQueue(num_base_head, num_novel, model.feat_dim, device)
+        sym_oasb_q = OnlineSymOASBQueue(
+            num_base_head, num_novel, model.feat_dim, device,
+            omission_lock=(not args.online_no_omission_lock),
+        )
         for sc_s_it in sup_scenes:
             sc_s_it["sp_ids"] = np.load(os.path.join(args.full_sp_dir, "train", f"{sc_s_it['scene_id']}.npz"))["sp_ids"].astype(np.int32)
     if is_online_ssl:
@@ -276,6 +281,8 @@ def main():
     diag_bg_pass, diag_fg_pass, diag_act_nv = [], [], []
     diag_cv_w, diag_cv_rec = [], []
     diag_ob_fg, diag_ob_fn, diag_ob_fb = [], [], []
+    ema_u_vol = np.zeros(num_novel + 1, dtype=np.float32)
+    ema_u_vol_steps = 0
     eval_history = []
 
     u_order = rng.permutation(len(u_scenes))
@@ -336,7 +343,7 @@ def main():
             lg_s = model.marginalize_to_novel(lg_s_j)
             if args.method == "online_sym_oasb" and sym_oasb_q is not None and sps_v is not None:
                 sp_s_t = torch.from_numpy(sps_v[aug_s["keep_idx"]]).long().to(device)
-                sym_oasb_q.update_from_support(feat_s, y_s, sp_s_t)
+                sym_oasb_q.update_from_support(feat_s, y_s, sp_s_t, model.head)
             loss_s = weighted_balanced_ce(lg_s, y_s, w_s, num_novel)
             if args.lovasz_w > 0 and (y_s > 0).any():
                 loss_s = loss_s + args.lovasz_w * lovasz_fn(lg_s, y_s)
@@ -443,6 +450,18 @@ def main():
                     diag_ob_fn.append(ob_d["flip_to_nov"])
                     diag_ob_fb.append(ob_d["flip_to_base"])
                     if ((y_u >= 0) & (w_u > 0)).any():
+                        if args.online_fg_damp:
+                            ema_u_vol_steps += 1
+                            mom_v = min(0.98, float(ema_u_vol_steps - 1) / float(max(ema_u_vol_steps, 1)))
+                            for c_i in range(1, num_novel + 1):
+                                cnt_ci = float((y_u == c_i).sum().item())
+                                ema_u_vol[c_i] = mom_v * ema_u_vol[c_i] + (1.0 - mom_v) * cnt_ci
+                            pos_vs = [float(ema_u_vol[c_i]) for c_i in range(1, num_novel + 1) if ema_u_vol[c_i] > 0.0]
+                            if len(pos_vs) >= 2:
+                                med_v = float(np.median(pos_vs))
+                                for c_i in range(1, num_novel + 1):
+                                    if ema_u_vol[c_i] > med_v:
+                                        w_u[y_u == c_i] *= float(np.sqrt(med_v / float(ema_u_vol[c_i])))
                         loss_u = weighted_pointwise_ce(lg_u, y_u, w_u)
                     del lg_u_j, feat_u
                 else:
@@ -557,7 +576,7 @@ def main():
                 lg_b, feat_b = model.forward_joint(b_b)
                 if args.method == "online_sym_oasb" and sym_oasb_q is not None and spb_v is not None:
                     sp_b_t = torch.from_numpy(spb_v[aug_b["keep_idx"]]).long().to(device)
-                    sym_oasb_q.update_from_base(feat_b, yb_t, sp_b_t)
+                    sym_oasb_q.update_from_base(feat_b, yb_t, sp_b_t, model.head)
                 loss_rep = joint_base_supervision_loss(lg_b[mb], yb_t[mb], num_base_head, args.base_replay, focal=args.focal_base_replay)
                 if args.method == "pifs" and ref_teacher is not None:
                     with torch.no_grad():
