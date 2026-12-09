@@ -62,23 +62,24 @@ from ws_ss_fs3d.engine.models import (
 )
 
 
-def load_u_scene_with_labels(method: str, sc: str, novel_ids: list, cache_dir: str, pseudo_npz):
+def load_u_scene_with_labels(method: str, sc: str, novel_ids: list, cache_dir: str, pseudo_npz, full_sp_dir: str = ""):
     coord, color, normal, raw_seg, _ = load_raw_scene("train", sc)
+    sp_full = np.load(os.path.join(full_sp_dir, "train", f"{sc}.npz"))["sp_ids"].astype(np.int32) if full_sp_dir else None
     if method == "oracle":
         lbl = map_raw_to_novel_labels(raw_seg, novel_ids).astype(np.int32)
         w = np.ones(lbl.shape[0], dtype=np.float32)
-        return coord, color, normal, lbl, w
+        return coord, color, normal, lbl, w, sp_full
     elif method in ("fixmatch_3d", "freematch_3d"):
         lbl = np.full(coord.shape[0], -1, dtype=np.int32)
         w = np.zeros(coord.shape[0], dtype=np.float32)
-        return coord, color, normal, lbl, w
+        return coord, color, normal, lbl, w, sp_full
     else:
         # Offline pseudo-label bank mapped losslessly to 100% full-res points via inverse_idx
         inv = np.load(os.path.join(cache_dir, "train", f"{sc}.npz"))["inverse_idx"]
         vp = pseudo_npz[f"{sc}__p"].astype(np.int32)
         raw_w = pseudo_npz[f"{sc}__w"]
         vw = (raw_w.astype(np.float32) / 255.0) if raw_w.dtype == np.uint8 else raw_w.astype(np.float32)
-        return coord, color, normal, vp[inv], vw[inv]
+        return coord, color, normal, vp[inv], vw[inv], sp_full
 
 
 def main():
@@ -123,6 +124,8 @@ def main():
     ap.add_argument("--dual-consensus-from-step", type=int, default=0, help="If >0, blend P_oasb and P_adapted at dual-csr steps >= this value.")
     ap.add_argument("--dual-consensus-mode", default="avg", choices=["avg", "geom", "agree"])
     ap.add_argument("--dual-adapt-oasb-from-step", type=int, default=0, help="If >0, run OASB+CSR in adapted feature space and blend 0.5*P_frz + 0.5*P_ad_oasb at steps >= this value.")
+    ap.add_argument("--online-clean-verify", action="store_true", help="Enable continuous online false-bridge reweighting via a clean-only (S+D_base) auxiliary head.")
+    ap.add_argument("--online-clean-recover", action="store_true", help="Enable continuous online dual-head agreement recovery on abstained U superpoints.")
     ap.add_argument("--dbase-sp-pt", default="")
     ap.add_argument("--full-sp-dir", default="")
     ap.add_argument("--edge-dir", default="")
@@ -222,7 +225,11 @@ def main():
         ref_teacher.eval()
 
     # Full-backbone unfreezing with differential LRs
-    enc_params, dec_params, head_params = [], [], list(model.head.parameters())
+    clean_head = None
+    if args.online_clean_verify and args.joint_head:
+        clean_head = BalancedCosineHead(model.feat_dim, num_base_head + num_novel, scale=12.0).to(device)
+        clean_head.load_state_dict(model.head.state_dict())
+    enc_params, dec_params, head_params = [], [], list(model.head.parameters()) + (list(clean_head.parameters()) if clean_head is not None else [])
     for name, p in model.backbone.named_parameters():
         p.requires_grad = True
         if name.startswith("dec."):
@@ -247,10 +254,13 @@ def main():
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda)
     lovasz_fn = LovaszLoss(mode="multiclass", ignore_index=-1)
 
-    # FreeMatch EMA state
+    # FreeMatch EMA state & online clean-head verification stats
     ema_p_glob = 0.5
     ema_p_cls = np.full(num_novel + 1, 1.0 / (num_novel + 1), dtype=np.float32)
+    ema_clean_p = np.zeros(num_novel + 1, dtype=np.float32)
+    ema_clean_init = np.zeros(num_novel + 1, dtype=bool)
     diag_bg_pass, diag_fg_pass, diag_act_nv = [], [], []
+    diag_cv_w, diag_cv_rec = [], []
     eval_history = []
 
     u_order = rng.permutation(len(u_scenes))
@@ -300,7 +310,7 @@ def main():
             y_s = torch.from_numpy(lbls_v[aug_s["keep_idx"]]).long().to(device)
             w_s = torch.ones_like(y_s, dtype=torch.float32)
             b_s = to_batch(aug_s, device)
-            lg_s_j, _ = model.forward_joint(b_s)
+            lg_s_j, feat_s = model.forward_joint(b_s)
             lg_s = model.marginalize_to_novel(lg_s_j)
             loss_s = weighted_balanced_ce(lg_s, y_s, w_s, num_novel)
             if args.lovasz_w > 0 and (y_s > 0).any():
@@ -313,7 +323,14 @@ def main():
                 loss_s = loss_s + 1.0 * loss_kd
             (loss_s / float(args.grad_accum)).backward()
             tot_loss_val += float(loss_s.item()) / float(args.grad_accum)
-            del lg_s_j, lg_s, loss_s
+            if clean_head is not None:
+                lg_sc = model.marginalize_to_novel(clean_head(feat_s.detach()))
+                loss_sc = weighted_balanced_ce(lg_sc, y_s, w_s, num_novel)
+                if args.lovasz_w > 0 and (y_s > 0).any():
+                    loss_sc = loss_sc + args.lovasz_w * lovasz_fn(lg_sc, y_s)
+                (loss_sc / float(args.grad_accum)).backward()
+                del lg_sc, loss_sc
+            del lg_s_j, feat_s, lg_s, loss_s
 
             if eff_u_scale > 0.0:
                 if u_ptr >= len(u_order):
@@ -322,10 +339,20 @@ def main():
                 sc_u_id = u_scenes[int(u_order[u_ptr])]
                 u_ptr += 1
 
-                c_u, col_u, nrm_u, lbl_u, wt_u = load_u_scene_with_labels(args.method, sc_u_id, novel_ids, args.cache_dir, pseudo_npz)
-                cu_v, colu_v, noru_v, lblu_v, wu_v = voxelize_crop_with_weights(
-                    c_u, col_u, nrm_u, lbl_u, wt_u, point_max=65536, rng=rng, center_on_fg=False,
+                need_sp = (clean_head is not None and bool(args.full_sp_dir))
+                c_u, col_u, nrm_u, lbl_u, wt_u, sp_full_u = load_u_scene_with_labels(
+                    args.method, sc_u_id, novel_ids, args.cache_dir, pseudo_npz,
+                    full_sp_dir=(args.full_sp_dir if need_sp else ""),
                 )
+                if need_sp and sp_full_u is not None:
+                    cu_v, colu_v, noru_v, lblu_v, wu_v, spu_v = voxelize_crop_with_weights(
+                        c_u, col_u, nrm_u, lbl_u, wt_u, point_max=65536, rng=rng, center_on_fg=False, extra_ids=sp_full_u,
+                    )
+                else:
+                    cu_v, colu_v, noru_v, lblu_v, wu_v = voxelize_crop_with_weights(
+                        c_u, col_u, nrm_u, lbl_u, wt_u, point_max=65536, rng=rng, center_on_fg=False,
+                    )
+                    spu_v = None
 
                 loss_u = None
                 if is_online_ssl:
@@ -373,17 +400,72 @@ def main():
                     kidx = aug_st["keep_idx"]
                     y_u = torch.from_numpy(lblu_v[kidx]).long().to(device)
                     w_u = torch.from_numpy(wu_v[kidx]).float().to(device)
-                    if ((y_u >= 0) & (w_u > 0)).any():
-                        lg_u = model(to_batch(aug_st, device))
-                        if args.method == "oracle" or args.u_loss_mode == "balanced":
-                            loss_u = weighted_balanced_ce(lg_u, y_u, w_u, num_novel)
-                        elif args.u_loss_mode == "conf_balanced":
-                            loss_u = conf_balanced_weighted_ce(lg_u, y_u, w_u, num_novel)
-                        else:
-                            loss_u = weighted_pointwise_ce(lg_u, y_u, w_u)
-                        lw = args.lovasz_w if args.method == "oracle" else args.pseudo_lovasz_w
-                        if lw > 0 and ((y_u > 0) & (w_u > 0)).any():
-                            loss_u = loss_u + lw * lovasz_fn(lg_u, y_u)
+                    can_rec = (clean_head is not None and args.online_clean_recover and step > args.u_ramp_steps)
+                    if ((y_u >= 0) & (w_u > 0)).any() or can_rec:
+                        lg_u_j, feat_u = model.forward_joint(to_batch(aug_st, device))
+                        lg_u = model.marginalize_to_novel(lg_u_j)
+                        if clean_head is not None:
+                            with torch.no_grad():
+                                f_n = F.normalize(feat_u.detach().float(), dim=-1)
+                                if spu_v is not None:
+                                    sp_t = torch.from_numpy(spu_v[kidx]).long().to(device)
+                                    uniq_sp, inv_sp, cnt_sp = torch.unique(sp_t, return_inverse=True, return_counts=True)
+                                    sp_sum = torch.zeros((uniq_sp.shape[0], f_n.shape[1]), device=device, dtype=f_n.dtype)
+                                    sp_sum.index_add_(0, inv_sp, f_n)
+                                    z_sp = F.normalize(sp_sum / cnt_sp.float().clamp_min(1.0).unsqueeze(1), dim=-1)
+                                    p_cl_sp = F.softmax(clean_head(z_sp), dim=-1)
+                                    p_mn_sp = F.softmax(model.head(z_sp), dim=-1)
+                                    p_cl_v = p_cl_sp[inv_sp]
+                                    p_mn_v = p_mn_sp[inv_sp]
+                                else:
+                                    p_cl_v = F.softmax(clean_head(f_n), dim=-1)
+                                    p_mn_v = F.softmax(lg_u_j.detach().float(), dim=-1)
+                                m_fg_u = (y_u > 0) & (w_u > 0)
+                                if m_fg_u.any():
+                                    v_acc = []
+                                    for c_i in range(1, num_novel + 1):
+                                        mc = m_fg_u & (y_u == c_i)
+                                        if mc.any():
+                                            pc_v = p_cl_v[mc, num_base_head + c_i - 1]
+                                            cur_m = float(pc_v.mean().item())
+                                            if not ema_clean_init[c_i]:
+                                                ema_clean_p[c_i] = cur_m
+                                                ema_clean_init[c_i] = True
+                                            else:
+                                                ema_clean_p[c_i] = 0.98 * ema_clean_p[c_i] + 0.02 * cur_m
+                                            pm_c = max(float(ema_clean_p[c_i]), 1e-6)
+                                            v_w = pc_v / (pc_v + pm_c)
+                                            w_u[mc] = w_u[mc] * v_w
+                                            v_acc.append(float(v_w.mean().item()))
+                                    if v_acc:
+                                        diag_cv_w.append(float(np.mean(v_acc)))
+                                if can_rec:
+                                    m_unk = y_u < 0
+                                    if m_unk.any():
+                                        P_cl_m = torch.cat([p_cl_v[m_unk, :num_base_head].sum(dim=-1, keepdim=True), p_cl_v[m_unk, num_base_head:]], dim=-1)
+                                        P_mn_m = torch.cat([p_mn_v[m_unk, :num_base_head].sum(dim=-1, keepdim=True), p_mn_v[m_unk, num_base_head:]], dim=-1)
+                                        c_cl = P_cl_m.argmax(dim=-1)
+                                        c_mn = P_mn_m.argmax(dim=-1)
+                                        p_cl_top = P_cl_m.gather(1, c_mn.unsqueeze(1)).squeeze(1)
+                                        p_mn_top = P_mn_m.gather(1, c_mn.unsqueeze(1)).squeeze(1)
+                                        conf_g = torch.sqrt((p_cl_top * p_mn_top).clamp_min(1e-12))
+                                        m_rec = (c_mn > 0) & (c_mn == c_cl) & (conf_g >= 0.50)
+                                        diag_cv_rec.append(float(m_rec.float().mean().item()))
+                                        if m_rec.any():
+                                            unk_idx = torch.nonzero(m_unk, as_tuple=False).squeeze(-1)[m_rec]
+                                            y_u[unk_idx] = c_mn[m_rec]
+                                            w_u[unk_idx] = conf_g[m_rec]
+                        if ((y_u >= 0) & (w_u > 0)).any():
+                            if args.method == "oracle" or args.u_loss_mode == "balanced":
+                                loss_u = weighted_balanced_ce(lg_u, y_u, w_u, num_novel)
+                            elif args.u_loss_mode == "conf_balanced":
+                                loss_u = conf_balanced_weighted_ce(lg_u, y_u, w_u, num_novel)
+                            else:
+                                loss_u = weighted_pointwise_ce(lg_u, y_u, w_u)
+                            lw = args.lovasz_w if args.method == "oracle" else args.pseudo_lovasz_w
+                            if lw > 0 and ((y_u > 0) & (w_u > 0)).any():
+                                loss_u = loss_u + lw * lovasz_fn(lg_u, y_u)
+                        del lg_u_j, feat_u
 
                 if loss_u is not None:
                     ((eff_u_scale * loss_u) / float(args.grad_accum)).backward()
@@ -402,7 +484,7 @@ def main():
             mb = yb_t >= 0
             if mb.any():
                 b_b = to_batch(aug_b, device)
-                lg_b, _ = model.forward_joint(b_b)
+                lg_b, feat_b = model.forward_joint(b_b)
                 loss_rep = joint_base_supervision_loss(lg_b[mb], yb_t[mb], num_base_head, args.base_replay, focal=args.focal_base_replay)
                 if args.method == "pifs" and ref_teacher is not None:
                     with torch.no_grad():
@@ -411,7 +493,11 @@ def main():
                     loss_rep = loss_rep + 1.0 * F.kl_div(F.log_softmax(lg_b[mb, :num_base_head], dim=-1), p_rb, reduction="batchmean")
                 loss_rep.backward()
                 tot_loss_val += float(loss_rep.item())
-                del lg_b, loss_rep
+                if clean_head is not None:
+                    loss_bc = joint_base_supervision_loss(clean_head(feat_b[mb].detach()), yb_t[mb], num_base_head, args.base_replay, focal=False)
+                    loss_bc.backward()
+                    del loss_bc
+                del lg_b, feat_b, loss_rep
 
         if args.method == "pop_3d" and args.joint_head:
             w_all = F.normalize(model.head.weight, dim=-1)
@@ -429,6 +515,8 @@ def main():
             grad_checked = True
 
         torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+        if clean_head is not None:
+            torch.nn.utils.clip_grad_norm_(clean_head.parameters(), 2.0)
         opt.step()
         sched.step()
 
@@ -471,6 +559,9 @@ def main():
             extra = ""
             if diag_fg_pass:
                 extra = f" | bg_p={100*np.mean(diag_bg_pass[-100:]):.1f}% fg_p={100*np.mean(diag_fg_pass[-100:]):.1f}% act_nv={np.mean(diag_act_nv[-100:]):.1f}"
+            elif diag_cv_w:
+                rec_s = f" rec={100*np.mean(diag_cv_rec[-100:]):.2f}%" if diag_cv_rec else ""
+                extra = f" | cv_w={np.mean(diag_cv_w[-100:]):.3f}{rec_s}"
             print(f"  [step {step:4d}/{args.steps}] loss={tot_loss_val:.3f} lr_enc={opt.param_groups[0]['lr']:.2e}{extra} ({time.time()-t0:.0f}s)", flush=True)
             metrics_logger.log(dict(step=step, elapsed_sec=round(time.time() - t0, 1), lr=opt.param_groups[0]["lr"], loss=round(tot_loss_val, 4)))
 
