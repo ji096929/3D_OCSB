@@ -124,7 +124,8 @@ def main():
     ap.add_argument("--dual-consensus-from-step", type=int, default=0, help="If >0, blend P_oasb and P_adapted at dual-csr steps >= this value.")
     ap.add_argument("--dual-consensus-mode", default="avg", choices=["avg", "geom", "agree"])
     ap.add_argument("--dual-adapt-oasb-from-step", type=int, default=0, help="If >0, run OASB+CSR in adapted feature space and blend 0.5*P_frz + 0.5*P_ad_oasb at steps >= this value.")
-    ap.add_argument("--online-clean-verify", action="store_true", help="Enable continuous online false-bridge reweighting via a clean-only (S+D_base) auxiliary head.")
+    ap.add_argument("--online-clean-verify", action="store_true", help="Enable continuous online false-bridge reweighting via a clean-only (S+D_base) verifier.")
+    ap.add_argument("--online-clean-mode", default="head_v1", choices=["head_v1", "head_v2", "proto_v2"], help="Online verifier type: head_v1 (legacy), head_v2 (CE-only + fixed denom + clamp01), proto_v2 (zero-param clean EMA prototypes + fixed denom).")
     ap.add_argument("--online-clean-recover", action="store_true", help="Enable continuous online dual-head agreement recovery on abstained U superpoints.")
     ap.add_argument("--dbase-sp-pt", default="")
     ap.add_argument("--full-sp-dir", default="")
@@ -226,9 +227,13 @@ def main():
 
     # Full-backbone unfreezing with differential LRs
     clean_head = None
+    clean_protos = None
     if args.online_clean_verify and args.joint_head:
-        clean_head = BalancedCosineHead(model.feat_dim, num_base_head + num_novel, scale=12.0).to(device)
-        clean_head.load_state_dict(model.head.state_dict())
+        if args.online_clean_mode == "proto_v2":
+            clean_protos = F.normalize(model.head.weight.detach().float().clone(), dim=-1)
+        else:
+            clean_head = BalancedCosineHead(model.feat_dim, num_base_head + num_novel, scale=12.0).to(device)
+            clean_head.load_state_dict(model.head.state_dict())
     enc_params, dec_params, head_params = [], [], list(model.head.parameters()) + (list(clean_head.parameters()) if clean_head is not None else [])
     for name, p in model.backbone.named_parameters():
         p.requires_grad = True
@@ -326,10 +331,18 @@ def main():
             if clean_head is not None:
                 lg_sc = model.marginalize_to_novel(clean_head(feat_s.detach()))
                 loss_sc = weighted_balanced_ce(lg_sc, y_s, w_s, num_novel)
-                if args.lovasz_w > 0 and (y_s > 0).any():
+                if args.online_clean_mode == "head_v1" and args.lovasz_w > 0 and (y_s > 0).any():
                     loss_sc = loss_sc + args.lovasz_w * lovasz_fn(lg_sc, y_s)
                 (loss_sc / float(args.grad_accum)).backward()
                 del lg_sc, loss_sc
+            elif clean_protos is not None:
+                with torch.no_grad():
+                    fs_d = F.normalize(feat_s.detach().float(), dim=-1)
+                    for c_i in range(1, num_novel + 1):
+                        mcs = y_s == c_i
+                        if int(mcs.sum().item()) >= 16:
+                            mu_c = F.normalize(fs_d[mcs].mean(dim=0), dim=-1)
+                            clean_protos[num_base_head + c_i - 1] = F.normalize(0.95 * clean_protos[num_base_head + c_i - 1] + 0.05 * mu_c, dim=-1)
             del lg_s_j, feat_s, lg_s, loss_s
 
             if eff_u_scale > 0.0:
@@ -339,7 +352,8 @@ def main():
                 sc_u_id = u_scenes[int(u_order[u_ptr])]
                 u_ptr += 1
 
-                need_sp = (clean_head is not None and bool(args.full_sp_dir))
+                use_clean_v = (clean_head is not None or clean_protos is not None)
+                need_sp = (use_clean_v and bool(args.full_sp_dir))
                 c_u, col_u, nrm_u, lbl_u, wt_u, sp_full_u = load_u_scene_with_labels(
                     args.method, sc_u_id, novel_ids, args.cache_dir, pseudo_npz,
                     full_sp_dir=(args.full_sp_dir if need_sp else ""),
@@ -400,27 +414,31 @@ def main():
                     kidx = aug_st["keep_idx"]
                     y_u = torch.from_numpy(lblu_v[kidx]).long().to(device)
                     w_u = torch.from_numpy(wu_v[kidx]).float().to(device)
-                    can_rec = (clean_head is not None and args.online_clean_recover and step > args.u_ramp_steps)
+                    can_rec = (use_clean_v and args.online_clean_recover and step > args.u_ramp_steps)
                     if ((y_u >= 0) & (w_u > 0)).any() or can_rec:
                         lg_u_j, feat_u = model.forward_joint(to_batch(aug_st, device))
                         lg_u = model.marginalize_to_novel(lg_u_j)
-                        if clean_head is not None:
+                        v_u = None
+                        if use_clean_v:
                             with torch.no_grad():
                                 f_n = F.normalize(feat_u.detach().float(), dim=-1)
+                                def _score_clean(z_in):
+                                    if clean_head is not None:
+                                        return F.softmax(clean_head(z_in), dim=-1)
+                                    return F.softmax(12.0 * (z_in @ clean_protos.T), dim=-1)
                                 if spu_v is not None:
                                     sp_t = torch.from_numpy(spu_v[kidx]).long().to(device)
                                     uniq_sp, inv_sp, cnt_sp = torch.unique(sp_t, return_inverse=True, return_counts=True)
                                     sp_sum = torch.zeros((uniq_sp.shape[0], f_n.shape[1]), device=device, dtype=f_n.dtype)
                                     sp_sum.index_add_(0, inv_sp, f_n)
                                     z_sp = F.normalize(sp_sum / cnt_sp.float().clamp_min(1.0).unsqueeze(1), dim=-1)
-                                    p_cl_sp = F.softmax(clean_head(z_sp), dim=-1)
-                                    p_mn_sp = F.softmax(model.head(z_sp), dim=-1)
-                                    p_cl_v = p_cl_sp[inv_sp]
-                                    p_mn_v = p_mn_sp[inv_sp]
+                                    p_cl_v = _score_clean(z_sp)[inv_sp]
+                                    p_mn_v = F.softmax(model.head(z_sp), dim=-1)[inv_sp]
                                 else:
-                                    p_cl_v = F.softmax(clean_head(f_n), dim=-1)
+                                    p_cl_v = _score_clean(f_n)
                                     p_mn_v = F.softmax(lg_u_j.detach().float(), dim=-1)
                                 m_fg_u = (y_u > 0) & (w_u > 0)
+                                v_u = torch.ones_like(w_u)
                                 if m_fg_u.any():
                                     v_acc = []
                                     for c_i in range(1, num_novel + 1):
@@ -434,8 +452,12 @@ def main():
                                             else:
                                                 ema_clean_p[c_i] = 0.98 * ema_clean_p[c_i] + 0.02 * cur_m
                                             pm_c = max(float(ema_clean_p[c_i]), 1e-6)
-                                            v_w = pc_v / (pc_v + pm_c)
-                                            w_u[mc] = w_u[mc] * v_w
+                                            if args.online_clean_mode == "head_v1":
+                                                v_w = pc_v / (pc_v + pm_c)
+                                                w_u[mc] = w_u[mc] * v_w
+                                            else:
+                                                v_w = (pc_v / pm_c).clamp(0.0, 1.0)
+                                                v_u[mc] = v_w
                                             v_acc.append(float(v_w.mean().item()))
                                     if v_acc:
                                         diag_cv_w.append(float(np.mean(v_acc)))
@@ -456,7 +478,11 @@ def main():
                                             y_u[unk_idx] = c_mn[m_rec]
                                             w_u[unk_idx] = conf_g[m_rec]
                         if ((y_u >= 0) & (w_u > 0)).any():
-                            if args.method == "oracle" or args.u_loss_mode == "balanced":
+                            if use_clean_v and args.online_clean_mode != "head_v1" and v_u is not None:
+                                m_vu = (y_u >= 0) & (w_u > 0)
+                                ce_u = F.cross_entropy(lg_u[m_vu], y_u[m_vu], reduction="none")
+                                loss_u = (ce_u * w_u[m_vu] * v_u[m_vu]).sum() / w_u[m_vu].sum().clamp_min(1e-6)
+                            elif args.method == "oracle" or args.u_loss_mode == "balanced":
                                 loss_u = weighted_balanced_ce(lg_u, y_u, w_u, num_novel)
                             elif args.u_loss_mode == "conf_balanced":
                                 loss_u = conf_balanced_weighted_ce(lg_u, y_u, w_u, num_novel)
@@ -497,6 +523,15 @@ def main():
                     loss_bc = joint_base_supervision_loss(clean_head(feat_b[mb].detach()), yb_t[mb], num_base_head, args.base_replay, focal=False)
                     loss_bc.backward()
                     del loss_bc
+                elif clean_protos is not None:
+                    with torch.no_grad():
+                        fb_d = F.normalize(feat_b[mb].detach().float(), dim=-1)
+                        yb_m = yb_t[mb]
+                        for b_i in range(num_base_head):
+                            mcb = yb_m == b_i
+                            if int(mcb.sum().item()) >= 16:
+                                mu_b = F.normalize(fb_d[mcb].mean(dim=0), dim=-1)
+                                clean_protos[b_i] = F.normalize(0.95 * clean_protos[b_i] + 0.05 * mu_b, dim=-1)
                 del lg_b, feat_b, loss_rep
 
         if args.method == "pop_3d" and args.joint_head:
