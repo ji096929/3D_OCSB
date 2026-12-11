@@ -82,6 +82,21 @@ def load_u_scene_with_labels(method: str, sc: str, novel_ids: list, cache_dir: s
         return coord, color, normal, vp[inv], vw[inv], sp_full
 
 
+def _build_cls_u_pools(pseudo_npz, u_scenes, num_novel):
+    pools = {c: [] for c in range(1, num_novel + 1)}
+    for sc in u_scenes:
+        pk = f"{sc}__p"
+        if pk not in pseudo_npz:
+            continue
+        vp = np.asarray(pseudo_npz[pk], dtype=np.int32)
+        if (vp > 0).any():
+            bc = np.bincount(vp[vp > 0], minlength=num_novel + 1)
+            for c in range(1, num_novel + 1):
+                if bc[c] >= 50:
+                    pools[c].append(sc)
+    return {c: v for c, v in pools.items() if v}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--split-json", required=True)
@@ -135,6 +150,13 @@ def main():
     ap.add_argument("--edge-dir", default="")
     ap.add_argument("--eval-every", type=int, default=0)
     ap.add_argument("--out-json", required=True)
+    ap.add_argument("--sup-weight-end", type=float, default=-1.0)
+    ap.add_argument("--cb-u-sample", action="store_true")
+    ap.add_argument("--ocsb-proto-init", action="store_true")
+    ap.add_argument("--reg-consist", type=float, default=0.0)
+    ap.add_argument("--region-cache", default="")
+    ap.add_argument("--extra-cache", default="")
+    ap.add_argument("--region-refresh-steps", type=int, nargs="*", default=[])
     ap.add_argument("--save-ckpt", default="")
     args = ap.parse_args()
 
@@ -189,6 +211,29 @@ def main():
             args.edge_dir, args.dual_alpha_ctx, device,
         )
 
+    reg_refresh_steps = set(args.region_refresh_steps or [])
+    reg_refresh_bank = None
+    reg_refresh_logs = []
+    reg_sp_map = None
+    if reg_refresh_steps:
+        from ws_ss_fs3d.obj_gfs.region_refresh import build_region_refresh_bank, run_region_oasb_refresh
+        assert args.region_cache and args.prep_cache and args.dbase_sp_pt and args.full_sp_dir
+        reg_refresh_bank = build_region_refresh_bank(
+            sp_obj, novel_ids, args.prep_cache, args.dbase_sp_pt, args.region_cache,
+            args.extra_cache, args.full_sp_dir, device,
+            delta_ood=1.0, tau_pi=0.45, post_prior=True, seed=42,
+        )
+        reg_sp_map = reg_refresh_bank["reg_sp_map"]
+    elif args.reg_consist > 0.0 and args.region_cache and os.path.isfile(args.region_cache):
+        rc_tmp = torch.load(args.region_cache, map_location="cpu", weights_only=False)["scenes"]
+        reg_sp_map = {sc: rc_tmp[sc]["r_sp"].astype(np.int32) for sc in u_scenes if sc in rc_tmp}
+        if args.extra_cache and os.path.isfile(args.extra_cache):
+            ex_rc = torch.load(args.extra_cache, map_location="cpu", weights_only=False)["reg_scenes"]
+            for sc in u_scenes:
+                if sc not in reg_sp_map and sc in ex_rc:
+                    reg_sp_map[sc] = ex_rc[sc]["r_sp"].astype(np.int32)
+        del rc_tmp
+
     sup_scenes = prepare_support_scenes(sp_obj, novel_ids)
     val_cache = preload_val_scenes(val_scenes, novel_ids, base_ids=base_ids if args.joint_head else None)
     metrics_logger = MetricsLogger(args.out_json)
@@ -208,6 +253,12 @@ def main():
             p_base_init = torch.load(args.prep_cache, map_location="cpu", weights_only=False)["P_base10"].to(device)
     model = FullBackbonePTv3(seg_model.backbone, num_novel, layer=args.layer, num_base=num_base_head).to(device)
     init_head_from_support(model, sup_scenes, num_novel, device, rng, p_base=p_base_init)
+    if args.joint_head and args.ocsb_proto_init and pseudo_npz is not None and args.prep_cache:
+        from ws_ss_fs3d.obj_gfs.region_refresh import apply_bridged_proto_init
+        apply_bridged_proto_init(
+            model, pseudo_npz, args.prep_cache, args.extra_cache,
+            u_scenes, num_base_head, num_novel, device,
+        )
 
     # Independent EMA Teacher for online SSL, or frozen Stage-1 reference teacher for PIFS base-logit KD
     teacher = None
@@ -287,6 +338,7 @@ def main():
 
     u_order = rng.permutation(len(u_scenes))
     u_ptr = 0
+    cls_u_pools = _build_cls_u_pools(pseudo_npz, u_scenes, num_novel) if (args.cb_u_sample and pseudo_npz is not None) else None
     grad_checked = False
     base_u_scale = 1.0 if args.method == "oracle" else args.u_weight
     if args.joint_head:
@@ -353,8 +405,13 @@ def main():
                     p_ref_b = F.softmax(ref_j[y_s == 0, :num_base_head], dim=-1)
                 loss_kd = F.kl_div(F.log_softmax(lg_s_j[y_s == 0, :num_base_head], dim=-1), p_ref_b, reduction="batchmean")
                 loss_s = loss_s + 1.0 * loss_kd
-            (loss_s / float(args.grad_accum)).backward()
-            tot_loss_val += float(loss_s.item()) / float(args.grad_accum)
+            if args.sup_weight_end >= 0.0:
+                prog_s = float(step - 1) / float(max(1, args.steps - 1))
+                eff_sup_w = args.sup_weight_end + (1.0 - args.sup_weight_end) * 0.5 * (1.0 + float(np.cos(np.pi * prog_s)))
+            else:
+                eff_sup_w = 1.0
+            ((eff_sup_w * loss_s) / float(args.grad_accum)).backward()
+            tot_loss_val += float(eff_sup_w * loss_s.item()) / float(args.grad_accum)
             if clean_head is not None:
                 lg_sc = model.marginalize_to_novel(clean_head(feat_s.detach()))
                 loss_sc = weighted_balanced_ce(lg_sc, y_s, w_s, num_novel)
@@ -373,14 +430,20 @@ def main():
             del lg_s_j, feat_s, lg_s, loss_s
 
             if eff_u_scale > 0.0:
-                if u_ptr >= len(u_order):
-                    u_order = rng.permutation(len(u_scenes))
-                    u_ptr = 0
-                sc_u_id = u_scenes[int(u_order[u_ptr])]
-                u_ptr += 1
+                if cls_u_pools and rng.random() < 0.5:
+                    avail_cls = list(cls_u_pools.keys())
+                    c_pick = avail_cls[int(rng.integers(0, len(avail_cls)))]
+                    sc_list = cls_u_pools[c_pick]
+                    sc_u_id = sc_list[int(rng.integers(0, len(sc_list)))]
+                else:
+                    if u_ptr >= len(u_order):
+                        u_order = rng.permutation(len(u_scenes))
+                        u_ptr = 0
+                    sc_u_id = u_scenes[int(u_order[u_ptr])]
+                    u_ptr += 1
 
                 use_clean_v = (clean_head is not None or clean_protos is not None)
-                need_sp = ((use_clean_v or is_online_oasb) and bool(args.full_sp_dir))
+                need_sp = ((use_clean_v or is_online_oasb or args.reg_consist > 0.0) and bool(args.full_sp_dir))
                 c_u, col_u, nrm_u, lbl_u, wt_u, sp_full_u = load_u_scene_with_labels(
                     args.method, sc_u_id, novel_ids, args.cache_dir, pseudo_npz,
                     full_sp_dir=(args.full_sp_dir if need_sp else ""),
@@ -547,6 +610,23 @@ def main():
                             lw = args.lovasz_w if args.method == "oracle" else args.pseudo_lovasz_w
                             if lw > 0 and ((y_u > 0) & (w_u > 0)).any():
                                 loss_u = loss_u + lw * lovasz_fn(lg_u, y_u)
+                            if args.reg_consist > 0.0 and spu_v is not None and reg_sp_map is not None and sc_u_id in reg_sp_map:
+                                r_lut = reg_sp_map[sc_u_id]
+                                sp_k = np.minimum(spu_v[aug_st["keep_idx"]], r_lut.shape[0] - 1)
+                                reg_t = torch.from_numpy(r_lut[sp_k]).long().to(device)
+                                m_rc = (y_u > 0) & (w_u > 0) & (reg_t >= 0)
+                                if int(m_rc.sum().item()) >= 16:
+                                    r_sel = reg_t[m_rc]
+                                    uniq_r, inv_r, cnt_r = torch.unique(r_sel, return_inverse=True, return_counts=True)
+                                    f_sel = F.normalize(feat_u[m_rc], dim=-1)
+                                    r_sum = torch.zeros((uniq_r.shape[0], f_sel.shape[1]), device=device, dtype=f_sel.dtype)
+                                    r_sum.index_add_(0, inv_r, f_sel.detach())
+                                    r_mean = F.normalize(r_sum / cnt_r.float().clamp_min(1.0).unsqueeze(1), dim=-1)
+                                    multi_r = cnt_r[inv_r] >= 4
+                                    if multi_r.any():
+                                        w_rc = w_u[m_rc][multi_r]
+                                        loss_rc = (((1.0 - (f_sel[multi_r] * r_mean[inv_r[multi_r]]).sum(dim=-1)) * w_rc).sum() / w_rc.sum().clamp_min(1e-6))
+                                        loss_u = loss_u + args.reg_consist * loss_rc
                         del lg_u_j, feat_u
 
                 if loss_u is not None:
@@ -620,6 +700,14 @@ def main():
             torch.nn.utils.clip_grad_norm_(clean_head.parameters(), 2.0)
         opt.step()
         sched.step()
+
+        if step in reg_refresh_steps and reg_refresh_bank is not None:
+            pseudo_npz, r_diag = run_region_oasb_refresh(
+                model, reg_refresh_bank, device, step_tag=step,
+            )
+            reg_refresh_logs.append(r_diag)
+            if args.cb_u_sample:
+                cls_u_pools = _build_cls_u_pools(pseudo_npz, u_scenes, num_novel)
 
         if step in dual_csr_steps and dual_bank is not None:
             use_ad_oasb = (args.dual_adapt_oasb_from_step > 0 and step >= args.dual_adapt_oasb_from_step)
@@ -727,6 +815,8 @@ def main():
     payload = dict(args=vars(args), result=res_final, student_result=res_student, eval_history=eval_history, diag=diag)
     if dual_csr_logs:
         payload["dual_csr_logs"] = dual_csr_logs
+    if reg_refresh_logs:
+        payload["region_refresh_logs"] = reg_refresh_logs
     if gen_final is not None:
         payload["gen_result"] = gen_final
         payload["student_gen_result"] = gen_student
