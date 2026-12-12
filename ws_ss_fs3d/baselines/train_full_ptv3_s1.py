@@ -156,6 +156,11 @@ def main():
     ap.add_argument("--reg-consist", type=float, default=0.0)
     ap.add_argument("--region-cache", default="")
     ap.add_argument("--extra-cache", default="")
+    ap.add_argument("--unified-em-rounds", type=int, default=0)
+    ap.add_argument("--unified-temp-mode", default="nll", choices=["ece", "nll"])
+    ap.add_argument("--unified-rf-ood", default="gmm", choices=["sigma1", "gmm"])
+    ap.add_argument("--unified-rf-fuse", default="poe", choices=["poe", "avg"])
+    ap.add_argument("--online-mem-evolve", action="store_true", help="Zero-stoppage online region memory bank + epoch-boundary graph co-evolution.")
     ap.add_argument("--region-refresh-steps", type=int, nargs="*", default=[])
     ap.add_argument("--save-ckpt", default="")
     args = ap.parse_args()
@@ -192,7 +197,7 @@ def main():
     # Load offline pseudo-label archive into memory (~80 MB) if applicable
     pseudo_npz = None
     dual_csr_steps = set(args.dual_csr_steps or [])
-    need_init_npz = (not dual_csr_steps) or (args.clean_warmup_steps < min(dual_csr_steps))
+    need_init_npz = (not args.online_mem_evolve) and ((not dual_csr_steps) or (args.clean_warmup_steps < min(dual_csr_steps)))
     if args.method in ("point_conf", "attmpti_3d", "gfsvl_3d", "scope_adapted", "dual_bridge", "spat_bridge", "ocsb_v1"):
         if need_init_npz:
             assert args.pseudo_npz and os.path.isfile(args.pseudo_npz), f"Missing --pseudo-npz {args.pseudo_npz}"
@@ -213,16 +218,45 @@ def main():
 
     reg_refresh_steps = set(args.region_refresh_steps or [])
     reg_refresh_bank = None
+    online_mem_bank = None
     reg_refresh_logs = []
     reg_sp_map = None
-    if reg_refresh_steps:
-        from ws_ss_fs3d.obj_gfs.region_refresh import build_region_refresh_bank, run_region_oasb_refresh
+    if args.online_mem_evolve:
+        from ws_ss_fs3d.obj_gfs.unified_osg_em import build_online_memory_bank
         assert args.region_cache and args.prep_cache and args.dbase_sp_pt and args.full_sp_dir
-        reg_refresh_bank = build_region_refresh_bank(
+        online_mem_bank, pseudo_npz, init_mem_diag = build_online_memory_bank(
             sp_obj, novel_ids, args.prep_cache, args.dbase_sp_pt, args.region_cache,
             args.extra_cache, args.full_sp_dir, device,
-            delta_ood=1.0, tau_pi=0.45, post_prior=True, seed=42,
+            n_em_rounds=max(args.unified_em_rounds, 2),
+            temp_mode=args.unified_temp_mode,
+            refresh_ood=args.unified_rf_ood,
+            feat_dim=FullBackbonePTv3.LAYER_DIMS[args.layer],
+            seed=42,
         )
+        init_mem_diag["step"] = 0
+        init_mem_diag["epoch"] = 0
+        reg_refresh_logs.append(init_mem_diag)
+        reg_sp_map = online_mem_bank.reg_sp_map
+    elif reg_refresh_steps:
+        assert args.region_cache and args.prep_cache and args.dbase_sp_pt and args.full_sp_dir
+        if args.unified_em_rounds > 0:
+            from ws_ss_fs3d.obj_gfs.unified_osg_em import build_unified_refresh_bank as _build_rb, run_unified_region_refresh as _run_rr
+            reg_refresh_bank = _build_rb(
+                sp_obj, novel_ids, args.prep_cache, args.dbase_sp_pt, args.region_cache,
+                args.extra_cache, args.full_sp_dir, device,
+                n_em_rounds=args.unified_em_rounds,
+                temp_mode=args.unified_temp_mode,
+                refresh_ood=args.unified_rf_ood,
+                refresh_fuse=args.unified_rf_fuse,
+                seed=42,
+            )
+        else:
+            from ws_ss_fs3d.obj_gfs.region_refresh import build_region_refresh_bank as _build_rb, run_region_oasb_refresh as _run_rr
+            reg_refresh_bank = _build_rb(
+                sp_obj, novel_ids, args.prep_cache, args.dbase_sp_pt, args.region_cache,
+                args.extra_cache, args.full_sp_dir, device,
+                delta_ood=1.0, tau_pi=0.45, post_prior=True, seed=42,
+            )
         reg_sp_map = reg_refresh_bank["reg_sp_map"]
     elif args.reg_consist > 0.0 and args.region_cache and os.path.isfile(args.region_cache):
         rc_tmp = torch.load(args.region_cache, map_location="cpu", weights_only=False)["scenes"]
@@ -443,7 +477,7 @@ def main():
                     u_ptr += 1
 
                 use_clean_v = (clean_head is not None or clean_protos is not None)
-                need_sp = ((use_clean_v or is_online_oasb or args.reg_consist > 0.0) and bool(args.full_sp_dir))
+                need_sp = ((use_clean_v or is_online_oasb or args.reg_consist > 0.0 or (online_mem_bank is not None)) and bool(args.full_sp_dir))
                 c_u, col_u, nrm_u, lbl_u, wt_u, sp_full_u = load_u_scene_with_labels(
                     args.method, sc_u_id, novel_ids, args.cache_dir, pseudo_npz,
                     full_sp_dir=(args.full_sp_dir if need_sp else ""),
@@ -534,8 +568,12 @@ def main():
                     y_u = torch.from_numpy(lblu_v[kidx]).long().to(device)
                     w_u = torch.from_numpy(wu_v[kidx]).float().to(device)
                     can_rec = (use_clean_v and args.online_clean_recover and step > args.u_ramp_steps)
-                    if ((y_u >= 0) & (w_u > 0)).any() or can_rec:
+                    has_u_sup = bool(((y_u >= 0) & (w_u > 0)).any())
+                    if has_u_sup or can_rec:
                         lg_u_j, feat_u = model.forward_joint(to_batch(aug_st, device))
+                        if online_mem_bank is not None and spu_v is not None:
+                            has_col = bool(np.abs(aug_st["feat"][:, :3]).max() > 1e-4)
+                            online_mem_bank.observe_scene(sc_u_id, feat_u, spu_v[kidx], has_color=has_col)
                         lg_u = model.marginalize_to_novel(lg_u_j)
                         v_u = None
                         if use_clean_v:
@@ -628,6 +666,15 @@ def main():
                                         loss_rc = (((1.0 - (f_sel[multi_r] * r_mean[inv_r[multi_r]]).sum(dim=-1)) * w_rc).sum() / w_rc.sum().clamp_min(1e-6))
                                         loss_u = loss_u + args.reg_consist * loss_rc
                         del lg_u_j, feat_u
+                    elif online_mem_bank is not None and spu_v is not None:
+                        has_col = bool(np.abs(aug_st["feat"][:, :3]).max() > 1e-4)
+                        if has_col:
+                            with torch.no_grad():
+                                feat_u_ng = model.extract_feat(to_batch(aug_st, device))
+                            online_mem_bank.observe_scene(sc_u_id, feat_u_ng, spu_v[kidx], has_color=True)
+                            del feat_u_ng
+                        else:
+                            online_mem_bank.observe_scene(sc_u_id, None, None, has_color=False)
 
                 if loss_u is not None:
                     ((eff_u_scale * loss_u) / float(args.grad_accum)).backward()
@@ -701,8 +748,14 @@ def main():
         opt.step()
         sched.step()
 
+        if online_mem_bank is not None and online_mem_bank.ready_to_evolve():
+            pseudo_npz, r_diag = online_mem_bank.evolve(model, device, step_tag=step)
+            reg_refresh_logs.append(r_diag)
+            if args.cb_u_sample:
+                cls_u_pools = _build_cls_u_pools(pseudo_npz, u_scenes, num_novel)
+
         if step in reg_refresh_steps and reg_refresh_bank is not None:
-            pseudo_npz, r_diag = run_region_oasb_refresh(
+            pseudo_npz, r_diag = _run_rr(
                 model, reg_refresh_bank, device, step_tag=step,
             )
             reg_refresh_logs.append(r_diag)
