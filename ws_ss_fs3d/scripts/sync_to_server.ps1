@@ -13,7 +13,7 @@ if ($dirty) {
     Write-Host $dirty
     exit 1
 }
-$sha = git -C $Repo rev-parse --short HEAD
+$sha = (git -C $Repo rev-parse --short $Branch).Trim()
 Write-Host "[SYNC] Pushing $Branch ($sha) -> remote '$Remote' (auto-checkout + py_compile)..."
 git -C $Repo push $Remote "$Branch`:$Branch"
 Write-Host "[OK] Server '$Remote' branch '$Branch' is now strictly at commit $sha." -ForegroundColor Green

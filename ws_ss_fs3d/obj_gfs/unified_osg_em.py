@@ -255,17 +255,16 @@ def fit_soft_map_head(
     base_pools: list,
     sup_pools: list,
     Z_u: torch.Tensor,
-    Q21: torch.Tensor,
-    mass_u: torch.Tensor,
+    qm: torch.Tensor,
     val_t: torch.Tensor,
     dev: torch.device,
-    temp: float,
+    temp: float = 12.0,
     steps: int = 160,
     w_init: torch.Tensor = None,
     b_init: torch.Tensor = None,
     seed: int = 42,
 ):
-    """Soft-MAP Bridge EM M-step: eliminates qm>=0.50, cap=2048, and fixed scale=12.0."""
+    """Posterior-weighted EM M-step with Chow strict-majority selection (Q_c > 0.5, ZERO cap=2048)."""
     torch.manual_seed(seed)
     n_b, n_n = len(base_pools), len(sup_pools)
     C = n_b + n_n
@@ -277,42 +276,48 @@ def fit_soft_map_head(
         W = w_init.clone().detach().requires_grad_(True)
         b = b_init.clone().detach().requires_grad_(True)
 
-    br_idx, br_prob = [None] * n_n, [None] * n_n
-    if Q21 is not None:
-        pred21 = Q21.argmax(dim=1)
+    br_idx, br_w, br_prob = [None] * n_n, [None] * n_n, [None] * n_n
+    if qm is not None:
+        cm = qm.argmax(dim=1)
         for ci in range(n_n):
-            ii = torch.nonzero(val_t & (pred21 == (n_b + ci)), as_tuple=False).squeeze(-1)
-            if ii.numel() > 0:
-                w = (Q21[ii, n_b + ci] * mass_u[ii]).clamp(min=1e-6)
+            # Exact Chow equal-cost Bayes majority boundary: P(y=c) > P(y!=c) <=> qm[:, 1+ci] > 0.5
+            ii = torch.nonzero(val_t & (cm == (1 + ci)) & (qm[:, 1 + ci] > 0.5), as_tuple=False).squeeze(-1)
+            if ii.numel() >= 4:
+                w = qm[ii, 1 + ci].clamp(min=1e-4)
                 br_idx[ci] = ii
+                br_w[ci] = w
                 br_prob[ci] = w / w.sum()
 
     opt = torch.optim.AdamW([W, b], lr=0.05, weight_decay=1e-2)
-    bs_c = 24
     for _ in range(steps):
-        xs, ys = [], []
+        xs, ys, ws = [], [], []
         for ci in range(n_b):
             pl = base_pools[ci]
-            ii = torch.randint(0, pl.shape[0], (bs_c,), device=dev)
-            xs.append(pl[ii])
-            ys.append(torch.full((bs_c,), ci, dtype=torch.long, device=dev))
+            k1 = min(64, pl.shape[0])
+            xs.append(pl[torch.randint(0, pl.shape[0], (k1,), device=dev)])
+            ys.append(torch.full((k1,), ci, dtype=torch.long, device=dev))
+            ws.append(torch.ones((k1,), device=dev))
         for ci in range(n_n):
             pl = sup_pools[ci]
             if br_idx[ci] is not None:
-                n_s = bs_c // 2
-                n_u = bs_c - n_s
-                ii_s = torch.randint(0, pl.shape[0], (n_s,), device=dev)
-                sel = torch.multinomial(br_prob[ci], n_u, replacement=True)
-                xs.append(torch.cat([pl[ii_s], Z_u[br_idx[ci][sel]]], dim=0))
+                xs.append(pl[torch.randint(0, pl.shape[0], (32,), device=dev)])
+                ys.append(torch.full((32,), n_b + ci, dtype=torch.long, device=dev))
+                ws.append(torch.ones((32,), device=dev))
+                sel = torch.multinomial(br_prob[ci], 32, replacement=True)
+                xs.append(Z_u[br_idx[ci][sel]])
+                ys.append(torch.full((32,), n_b + ci, dtype=torch.long, device=dev))
+                ws.append(br_w[ci][sel])
             else:
-                ii_s = torch.randint(0, pl.shape[0], (bs_c,), device=dev)
-                xs.append(pl[ii_s])
-            ys.append(torch.full((bs_c,), n_b + ci, dtype=torch.long, device=dev))
+                k1 = min(64, pl.shape[0])
+                xs.append(pl[torch.randint(0, pl.shape[0], (k1,), device=dev)])
+                ys.append(torch.full((k1,), n_b + ci, dtype=torch.long, device=dev))
+                ws.append(torch.ones((k1,), device=dev))
         xb = torch.cat(xs, 0)
         yb = torch.cat(ys, 0)
+        wb = torch.cat(ws, 0)
         Wn = F.normalize(W, dim=-1)
-        lg = temp * (xb @ Wn.T) + b
-        loss = F.cross_entropy(lg, yb) + 0.20 * (b * b).mean()
+        ce = F.cross_entropy(temp * (xb @ Wn.T) + b, yb, reduction="none")
+        loss = (ce * wb).sum() / wb.sum().clamp(min=1e-6) + 0.20 * (b * b).mean()
         opt.zero_grad()
         loss.backward()
         opt.step()
@@ -330,43 +335,48 @@ def run_unified_osg_em_probs(
     sup_mixed: list,
     z_db: torch.Tensor = None,
     y_db: torch.Tensor = None,
-    temp_mode: str = "ece",
+    temp_mode: str = "nll",
     n_em_rounds: int = 2,
     k_knn: int = 20,
     gamma: float = 3.0,
     alpha: float = 0.80,
     seed: int = 42,
 ):
-    """Symmetric Unified Open-Set Tail-GMM Graph EM + Strict Serial Post-Bayes (ZERO 8 magic constants)."""
+    """Strict Serial M2 OAB (shared cosine scale=12.0, Chow majority Q>0.5, weighted EM, single alpha=0.80)
+    -> M3 SR (post-hoc D_base NLL temperature calibration, Tail-GMM open-set absorbing diffusion,
+              Exact Bayes prior shift tau=1.0, pure 21-class MAP decode).
+    """
     dev = Z_u.device
     S, _ = build_cross_scene_mutual_knn(Z_u, sc_u, k=k_knn, gamma=gamma)
-    assert z_db is not None and y_db is not None, "z_db and y_db required for D_base calibration"
-    T_base = calibrate_temp_on_dbase(z_db, y_db, dev, mode=temp_mode, seed=seed)
+    assert z_db is not None and y_db is not None, "z_db and y_db required for post-hoc D_base temperature scaling"
+    T_cal = calibrate_temp_on_dbase(z_db, y_db, dev, mode=temp_mode, seed=seed)
 
-    W_c, b_c = fit_soft_map_head(base_pools, sup_mixed, Z_u, None, None, val_t, dev, temp=T_base, steps=180, seed=seed)
+    # Module 2 (OAB): 2-round posterior-weighted EM at shared cosine scale 12.0
+    W_c, b_c = fit_soft_map_head(base_pools, sup_mixed, Z_u, None, val_t, dev, temp=12.0, steps=180, seed=seed)
     for r_i in range(n_em_rounds):
         with torch.no_grad():
-            lg = T_base * (Z_u @ W_c.T) + b_c
-            P21 = build_tail_gmm_open_set_probs(lg, val_t)
-            F21 = diffuse_manifold(S, P21, alpha=alpha, iters=20)
-            fm = F21.sum(dim=1, keepdim=True)
-            Q21 = F21 / fm.clamp(min=1e-6)
-            mg = fm.squeeze(1).clamp(0.0, 1.0)
+            lg = 12.0 * (Z_u @ W_c.T) + b_c
+            if r_i == 0:
+                qm = F.softmax(torch.cat([torch.logsumexp(lg[:, :10], dim=1, keepdim=True), lg[:, 10:]], dim=1), dim=1)
+            else:
+                F20 = diffuse_manifold(S, F.softmax(lg, dim=1), alpha=alpha, iters=20)
+                Fn20 = F20 / F20.sum(dim=1, keepdim=True).clamp(min=1e-6)
+                qm = torch.cat([Fn20[:, :10].sum(dim=1, keepdim=True), Fn20[:, 10:]], dim=1)
         W_c, b_c = fit_soft_map_head(
-            base_pools, sup_mixed, Z_u, Q21, mg, val_t, dev, temp=T_base, steps=120,
+            base_pools, sup_mixed, Z_u, qm, val_t, dev, temp=12.0, steps=120,
             w_init=W_c, b_init=b_c, seed=seed + r_i + 1,
         )
 
+    # Module 3 (SR): Post-hoc temperature scaling -> Tail-GMM open-set absorbing diffusion -> Exact Bayes prior
     with torch.no_grad():
-        lg_f = T_base * (Z_u @ W_c.T) + b_c
+        lg_f = T_cal * (Z_u @ W_c.T) + b_c
         P21_f = build_tail_gmm_open_set_probs(lg_f, val_t)
         F21_f = diffuse_manifold(S, P21_f, alpha=alpha, iters=20)
         fm_f = F21_f.sum(dim=1, keepdim=True)
         Q21_f = F21_f / fm_f.clamp(min=1e-6)
         mass_gate = fm_f.squeeze(1).clamp(0.0, 1.0)
-        # Strict serial post-diffusion exact Bayes prior shift correction (tau = 1.0 ONCE!)
         Fn = apply_exact_bayes_novel_prior(Q21_f, vox_t)
-    return Fn.detach().cpu(), mass_gate.detach().cpu(), T_base
+    return Fn.detach().cpu(), mass_gate.detach().cpu(), T_cal
 
 
 @torch.no_grad()
@@ -493,12 +503,23 @@ def build_unified_refresh_bank(
     sup_ob = [torch.stack(cz_ob[c], 0).to(device) for c in range(1, 11)]
     sup_mixed = [torch.cat([sup_sp[i], sup_ob[i].repeat(max(1, sup_sp[i].shape[0] // sup_ob[i].shape[0]), 1)], 0) for i in range(10)]
 
-    rg_z_l, rg_val_l, rg_vox_l, rg_sc_l, rg_offs = [], [], [], [], [0]
+    rg_z_l, rg_h0_l, rg_val_l, rg_vox_l, rg_sc_l, rg_offs = [], [], [], [], [], [0]
     u_ridx_list, u_vgt_list, r_sp_list, n_reg_list = [], [], [], []
     for si, sc in enumerate(u_scenes):
         rs, it = reg_scenes[sc], u_map[sc]
         r_sp, z_r, r_vox = rs["r_sp"].astype(np.int32), rs["z_r"].astype(np.float32), rs["r_vox"].astype(np.int64)
         n_r = z_r.shape[0]
+        # Pool Step-0 unwhitened dec0_dec2 superpoint features into region space for 100%-complete online memory bank
+        zs_raw_t, vs_t = sp_cache[sc]
+        zs_n = F.normalize(zs_raw_t.float(), dim=-1)
+        w_sp = vs_t.float().clamp_min(0.0).unsqueeze(1)
+        h0_r = torch.zeros((n_r, zs_n.shape[1]), dtype=torch.float32)
+        r_sp_t = torch.from_numpy(r_sp[:zs_n.shape[0]]).long()
+        ok_sp = (r_sp_t >= 0) & (r_sp_t < n_r)
+        if ok_sp.any():
+            h0_r.index_add_(0, r_sp_t[ok_sp], zs_n[ok_sp] * w_sp[ok_sp])
+        h0_r = F.normalize(h0_r, dim=-1)
+        rg_h0_l.append(h0_r)
         rg_z_l.append(torch.from_numpy(z_r))
         rg_val_l.append(r_vox > 0)
         rg_vox_l.append(r_vox)
@@ -510,6 +531,7 @@ def build_unified_refresh_bank(
         u_vgt_list.append(it["v_gt"])
 
     Z_u = F.normalize(torch.cat(rg_z_l, 0).to(device), dim=-1)
+    H_0_raw = torch.cat(rg_h0_l, 0)
     val_np = np.concatenate(rg_val_l)
     vox_sizes = np.concatenate(rg_vox_l)
     val_t = torch.from_numpy(val_np).to(device)
@@ -529,7 +551,7 @@ def build_unified_refresh_bank(
         u_scenes=u_scenes, rg_offs=rg_offs, val_np=val_np, vox_sizes=vox_sizes,
         sc_u_np=np.concatenate(rg_sc_l), r_sp_list=r_sp_list, n_reg_list=n_reg_list,
         u_ridx_list=u_ridx_list, u_vgt_list=u_vgt_list, full_sp_dir=full_sp_dir,
-        Fn_0=Fn_0, mass_0=mass_0, refresh_ood=refresh_ood, refresh_fuse=refresh_fuse,
+        Fn_0=Fn_0, mass_0=mass_0, H_0_raw=H_0_raw, refresh_ood=refresh_ood, refresh_fuse=refresh_fuse,
         reg_sp_map={sc: r_sp_list[i] for i, sc in enumerate(u_scenes)},
     )
 
@@ -655,9 +677,13 @@ class OnlineRegionMemoryBank:
         self.mass_mem = bank_dict["mass_0"].float().clone().cpu()
         self.n_ep = torch.ones(self.n_reg, dtype=torch.int32)
 
-        # Online adapted region feature memory (purely in PTv3 native unwhitened space)
+        # Online adapted region feature memory warm-started from Step-0 unwhitened dec0_dec2 features
+        # so the cross-scene mutual kNN graph S_ad is 100%-complete from Epoch 1 onward
         self.feat_dim = int(feat_dim)
-        self.H_mem = torch.zeros((self.n_reg, self.feat_dim), dtype=torch.float32)
+        if "H_0_raw" in bank_dict and bank_dict["H_0_raw"].shape == (self.n_reg, self.feat_dim):
+            self.H_mem = bank_dict["H_0_raw"].float().clone().cpu()
+        else:
+            self.H_mem = torch.zeros((self.n_reg, self.feat_dim), dtype=torch.float32)
         self.H_ep_sum = torch.zeros((self.n_reg, self.feat_dim), dtype=torch.float32)
         self.H_ep_cnt = torch.zeros(self.n_reg, dtype=torch.int32)
         self.seen_ever = torch.zeros(self.n_reg, dtype=torch.bool)
@@ -723,7 +749,8 @@ class OnlineRegionMemoryBank:
             self.H_ep_sum.zero_()
             self.H_ep_cnt.zero_()
 
-        # 2. Run global Tail-GMM + mutual kNN graph diffusion over all adapted regions
+        # 2. Build 100%-complete hybrid graph S_ad over all regions (adapted H_mem for visited + H_0_raw for unvisited)
+        #    Score ONLY adapted visited regions with current model.head -> Tail-GMM; unvisited keep Step-0 P_mem as graph source
         seen_mask = self.seen_ever & self.val_cpu
         idx_seen = torch.nonzero(seen_mask, as_tuple=False).squeeze(-1)
         cov_pct = 100.0 * float(idx_seen.numel()) / float(max(int(self.val_cpu.sum().item()), 1))
@@ -733,31 +760,37 @@ class OnlineRegionMemoryBank:
             diag.update(step=step_tag, epoch=self.epoch_idx, cov=round(cov_pct, 1), sec=round(time.time() - t0, 2))
             return pseudo_dict, diag
 
-        H_s = self.H_mem[idx_seen].to(device)
-        sc_s = self.sc_u_cpu[idx_seen].to(device)
-        LG_s = model.head(H_s)
+        H_all = self.H_mem.to(device)
+        sc_all = self.sc_u_cpu.to(device)
+        P_in = self.P_mem.to(device).clone()
+        idx_seen_dev = idx_seen.to(device)
+        LG_s = model.head(H_all[idx_seen_dev])
         if self.refresh_ood == "sigma1":
-            P_in_s = build_sigma1_open_set_probs(LG_s)
+            P_in[idx_seen_dev] = build_sigma1_open_set_probs(LG_s)
         else:
-            P_in_s = build_tail_gmm_open_set_probs(LG_s, torch.ones(H_s.shape[0], dtype=torch.bool, device=device))
-        S_ad, _ = build_cross_scene_mutual_knn(H_s, sc_s, k=20, gamma=3.0)
-        F_f = diffuse_manifold(S_ad, P_in_s, alpha=0.80, iters=20)
-        F_mass = F_f.sum(dim=1, keepdim=True)
-        Fn_ad_s = (F_f / F_mass.clamp(min=1e-6)).cpu()
-        mass_ad_s = F_mass.squeeze(1).clamp(0.0, 1.0).cpu()
-        del H_s, sc_s, LG_s, P_in_s, S_ad, F_f, F_mass
+            P_in[idx_seen_dev] = build_tail_gmm_open_set_probs(LG_s, torch.ones(idx_seen_dev.shape[0], dtype=torch.bool, device=device))
 
-        # 3. Parameter-free additive cumulative ensemble per region (zero 0.5/0.5, zero PoE lock-out)
-        n_cur = self.n_ep[idx_seen].float()
-        self.P_mem[idx_seen] = (n_cur.unsqueeze(1) * self.P_mem[idx_seen] + Fn_ad_s) / (n_cur.unsqueeze(1) + 1.0)
-        self.mass_mem[idx_seen] = (n_cur * self.mass_mem[idx_seen] + mass_ad_s) / (n_cur + 1.0)
-        self.n_ep[idx_seen] += 1
+        S_ad, _ = build_cross_scene_mutual_knn(H_all, sc_all, k=20, gamma=3.0)
+        F_f = diffuse_manifold(S_ad, P_in, alpha=0.80, iters=20)
+        F_mass = F_f.sum(dim=1, keepdim=True)
+        Fn_ad = (F_f / F_mass.clamp(min=1e-6)).cpu()
+        mass_ad = F_mass.squeeze(1).clamp(0.0, 1.0).cpu()
+        del H_all, sc_all, P_in, idx_seen_dev, LG_s, S_ad, F_f, F_mass
+
+        # 3. Parameter-free Cumulative Geometric Consensus (Logarithmic Opinion Pool across epochs)
+        #    Epoch 1: exact Product of Experts sqrt(Fn_0 * Fn_ad); Epoch e: (Fn_0 * ... * Fn_ad^(e))^(1/(e+1))
+        e_prev = float(self.epoch_idx)
+        w_old = e_prev / (e_prev + 1.0)
+        w_new = 1.0 / (e_prev + 1.0)
+        log_p = w_old * self.P_mem.clamp(min=1e-7).log() + w_new * Fn_ad.clamp(min=1e-7).log()
+        self.P_mem = F.softmax(log_p, dim=1)
+        self.mass_mem = (self.mass_mem.clamp(min=1e-7).pow(w_old) * mass_ad.clamp(min=1e-7).pow(w_new)).clamp(0.0, 1.0)
 
         pseudo_dict, diag = self.decode_current()
         diag.update(
             step=step_tag,
             epoch=self.epoch_idx,
-            mode=f"online_mem_{self.refresh_ood}_cumavg",
+            mode=f"online_mem_{self.refresh_ood}_logpool_fullgraph",
             cov=round(cov_pct, 1),
             upd=round(upd_pct, 1),
             sec=round(time.time() - t0, 2),
