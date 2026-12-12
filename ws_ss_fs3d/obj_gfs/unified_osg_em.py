@@ -107,7 +107,7 @@ def compute_point_schwarz_bic(r_sp: np.ndarray, sp_cls_cnt: np.ndarray) -> float
 # =============================================================================
 # Module 2 + 3: Unified Open-Set Tail-GMM Graph EM + Strict Serial Post-Bayes
 # =============================================================================
-def calibrate_temp_on_dbase(z_db: torch.Tensor, y_db: torch.Tensor, dev: torch.device, mode: str = "ece", seed: int = 42) -> float:
+def calibrate_temp_on_dbase(z_db: torch.Tensor, y_db: torch.Tensor, dev: torch.device, mode: str = "ece", seed: int = 42, num_base: int = 10) -> float:
     """Calibrates cosine temperature T on legal 40% D_base (eliminates scale=12.0).
 
     mode='ece': room-disjoint contiguous 80/20 Expected Calibration Error (T=13.5/13.0).
@@ -116,7 +116,7 @@ def calibrate_temp_on_dbase(z_db: torch.Tensor, y_db: torch.Tensor, dev: torch.d
     torch.manual_seed(seed)
     if mode == "nll":
         tr_pools, va_xs, va_ys = [], [], []
-        for b in range(10):
+        for b in range(num_base):
             pl = z_db[y_db == b]
             n = pl.shape[0]
             perm = torch.randperm(n, device=dev)
@@ -128,9 +128,9 @@ def calibrate_temp_on_dbase(z_db: torch.Tensor, y_db: torch.Tensor, dev: torch.d
                 va_ys.append(torch.full((nva,), b, dtype=torch.long, device=dev))
     else:
         cut = int(0.8 * z_db.shape[0])
-        tr_pools = [z_db[:cut][y_db[:cut] == b] for b in range(10)]
+        tr_pools = [z_db[:cut][y_db[:cut] == b] for b in range(num_base)]
         va_xs, va_ys = [], []
-        for b in range(10):
+        for b in range(num_base):
             vb = z_db[cut:][y_db[cut:] == b]
             nva = min(vb.shape[0], 400)
             if nva > 0:
@@ -230,16 +230,17 @@ def build_tail_gmm_open_set_probs(lg: torch.Tensor, val_t: torch.Tensor, gmm_ite
 
 
 @torch.no_grad()
-def apply_exact_bayes_novel_prior(Fn21: torch.Tensor, vox_t: torch.Tensor) -> torch.Tensor:
+def apply_exact_bayes_novel_prior(Fn_open: torch.Tensor, vox_t: torch.Tensor, num_base: int = 10, num_novel: int = 10) -> torch.Tensor:
     """Strict Post-Diffusion Exact Bayes Prior Shift Correction (tau = 1.0, ZERO exponent hyperparameter!).
 
-    Corrects the uniform novel sampling prior (1/10) back to the empirical unlabeled volume prior pi_n
+    Corrects the uniform novel sampling prior (1/N) back to the empirical unlabeled volume prior pi_n
     while preserving each region's known-vs-unknown and base-vs-novel total probability mass.
     """
-    km = Fn21[:, :20].sum(dim=1, keepdim=True)
-    P20 = Fn21[:, :20] / km.clamp(min=1e-6)
-    P_base = P20[:, :10]
-    P_nov = P20[:, 10:]
+    C = num_base + num_novel
+    km = Fn_open[:, :C].sum(dim=1, keepdim=True)
+    Pk = Fn_open[:, :C] / km.clamp(min=1e-6)
+    P_base = Pk[:, :num_base]
+    P_nov = Pk[:, num_base:]
     nov_m = P_nov.sum(dim=1, keepdim=True)
     Q_nov = P_nov / nov_m.clamp(min=1e-6)
     w_n = vox_t.float().clamp(min=1.0) * (km.squeeze(1) * nov_m.squeeze(1))
@@ -247,8 +248,8 @@ def apply_exact_bayes_novel_prior(Fn21: torch.Tensor, vox_t: torch.Tensor) -> to
     pi = (pi / pi.sum().clamp(min=1e-6)).clamp(min=1e-4)
     Q_adj = Q_nov * pi.unsqueeze(0)
     Q_adj = Q_adj / Q_adj.sum(dim=1, keepdim=True).clamp(min=1e-6)
-    P20_new = torch.cat([P_base, Q_adj * nov_m], dim=1)
-    return torch.cat([P20_new * km, Fn21[:, 20:21]], dim=1)
+    Pk_new = torch.cat([P_base, Q_adj * nov_m], dim=1)
+    return torch.cat([Pk_new * km, Fn_open[:, C:C + 1]], dim=1)
 
 
 def fit_soft_map_head(
@@ -347,9 +348,10 @@ def run_unified_osg_em_probs(
               Exact Bayes prior shift tau=1.0, pure 21-class MAP decode).
     """
     dev = Z_u.device
+    n_b, n_n = len(base_pools), len(sup_mixed)
     S, _ = build_cross_scene_mutual_knn(Z_u, sc_u, k=k_knn, gamma=gamma)
     assert z_db is not None and y_db is not None, "z_db and y_db required for post-hoc D_base temperature scaling"
-    T_cal = calibrate_temp_on_dbase(z_db, y_db, dev, mode=temp_mode, seed=seed)
+    T_cal = calibrate_temp_on_dbase(z_db, y_db, dev, mode=temp_mode, seed=seed, num_base=n_b)
 
     # Module 2 (OAB): 2-round posterior-weighted EM at shared cosine scale 12.0
     W_c, b_c = fit_soft_map_head(base_pools, sup_mixed, Z_u, None, val_t, dev, temp=12.0, steps=180, seed=seed)
@@ -357,11 +359,11 @@ def run_unified_osg_em_probs(
         with torch.no_grad():
             lg = 12.0 * (Z_u @ W_c.T) + b_c
             if r_i == 0:
-                qm = F.softmax(torch.cat([torch.logsumexp(lg[:, :10], dim=1, keepdim=True), lg[:, 10:]], dim=1), dim=1)
+                qm = F.softmax(torch.cat([torch.logsumexp(lg[:, :n_b], dim=1, keepdim=True), lg[:, n_b:]], dim=1), dim=1)
             else:
-                F20 = diffuse_manifold(S, F.softmax(lg, dim=1), alpha=alpha, iters=20)
-                Fn20 = F20 / F20.sum(dim=1, keepdim=True).clamp(min=1e-6)
-                qm = torch.cat([Fn20[:, :10].sum(dim=1, keepdim=True), Fn20[:, 10:]], dim=1)
+                Fk = diffuse_manifold(S, F.softmax(lg, dim=1), alpha=alpha, iters=20)
+                Fnk = Fk / Fk.sum(dim=1, keepdim=True).clamp(min=1e-6)
+                qm = torch.cat([Fnk[:, :n_b].sum(dim=1, keepdim=True), Fnk[:, n_b:]], dim=1)
         W_c, b_c = fit_soft_map_head(
             base_pools, sup_mixed, Z_u, qm, val_t, dev, temp=12.0, steps=120,
             w_init=W_c, b_init=b_c, seed=seed + r_i + 1,
@@ -370,12 +372,12 @@ def run_unified_osg_em_probs(
     # Module 3 (SR): Post-hoc temperature scaling -> Tail-GMM open-set absorbing diffusion -> Exact Bayes prior
     with torch.no_grad():
         lg_f = T_cal * (Z_u @ W_c.T) + b_c
-        P21_f = build_tail_gmm_open_set_probs(lg_f, val_t)
-        F21_f = diffuse_manifold(S, P21_f, alpha=alpha, iters=20)
-        fm_f = F21_f.sum(dim=1, keepdim=True)
-        Q21_f = F21_f / fm_f.clamp(min=1e-6)
+        P_open_f = build_tail_gmm_open_set_probs(lg_f, val_t)
+        F_open_f = diffuse_manifold(S, P_open_f, alpha=alpha, iters=20)
+        fm_f = F_open_f.sum(dim=1, keepdim=True)
+        Q_open_f = F_open_f / fm_f.clamp(min=1e-6)
         mass_gate = fm_f.squeeze(1).clamp(0.0, 1.0)
-        Fn = apply_exact_bayes_novel_prior(Q21_f, vox_t)
+        Fn = apply_exact_bayes_novel_prior(Q_open_f, vox_t, num_base=n_b, num_novel=n_n)
     return Fn.detach().cpu(), mass_gate.detach().cpu(), T_cal
 
 
@@ -389,11 +391,14 @@ def decode_pure_argmax21_pseudo(
     rg_offs: list,
     u_ridx_list: list,
     u_vgt_list: list = None,
+    num_base: int = 10,
+    num_novel: int = 10,
 ):
-    """Pure 21-class MAP decoding (ZERO bg_l2!) with mutual-graph mass damping & sqrt(med_v/v_c)."""
+    """Pure (B+N+1)-class MAP decoding (ZERO bg_l2!) with mutual-graph mass damping & sqrt(med_v/v_c)."""
+    C = num_base + num_novel
     raw_c = Fn.argmax(dim=1).numpy()
-    cb = np.where((raw_c >= 10) & (raw_c < 20), raw_c - 9, 0)
-    nov_conf = (Fn[:, 10:20] * mass_gate.unsqueeze(1)).numpy()
+    cb = np.where((raw_c >= num_base) & (raw_c < C), raw_c - num_base + 1, 0)
+    nov_conf = (Fn[:, num_base:C] * mass_gate.unsqueeze(1)).numpy()
 
     p_u = np.where(val_np & (cb > 0), cb, -1).astype(np.int8)
     w_u = np.zeros(p_u.shape[0], dtype=np.float32)
@@ -401,7 +406,7 @@ def decode_pure_argmax21_pseudo(
     if fg.any():
         w_u[fg] = np.clip(nov_conf[fg, p_u[fg] - 1], 0.0, 1.0).astype(np.float32)
 
-    cls_v = [int(vox_sizes[p_u == c].sum()) for c in range(1, 11)]
+    cls_v = [int(vox_sizes[p_u == c].sum()) for c in range(1, num_novel + 1)]
     pos_v = [v for v in cls_v if v > 0]
     med_v = float(np.median(pos_v)) if pos_v else 0.0
     if med_v > 0:
@@ -411,7 +416,7 @@ def decode_pure_argmax21_pseudo(
 
     out_dict = {}
     tp = fp = gn = 0
-    ptp, pfp, pfn = np.zeros(10, np.int64), np.zeros(10, np.int64), np.zeros(10, np.int64)
+    ptp, pfp, pfn = np.zeros(num_novel, np.int64), np.zeros(num_novel, np.int64), np.zeros(num_novel, np.int64)
     for i, sc in enumerate(u_scenes):
         st, ed = rg_offs[i], rg_offs[i + 1]
         ridx = u_ridx_list[i]
@@ -426,7 +431,7 @@ def decode_pure_argmax21_pseudo(
             gn += int((vgt > 0).sum())
             tp += int((act & (vp == vgt)).sum())
             fp += int((act & kn & (vp != vgt)).sum())
-            for c in range(1, 11):
+            for c in range(1, num_novel + 1):
                 ptp[c - 1] += int((act & (vp == c) & (vgt == c)).sum())
                 pfp[c - 1] += int((act & (vp == c) & kn & (vgt != c)).sum())
                 pfn[c - 1] += int(((~act | (vp != c)) & (vgt == c)).sum())
@@ -434,7 +439,7 @@ def decode_pure_argmax21_pseudo(
     if u_vgt_list is not None:
         pr = 100.0 * tp / max(tp + fp, 1)
         rc_v = 100.0 * tp / max(gn, 1)
-        miou = float(np.mean([100.0 * ptp[c] / max(ptp[c] + pfp[c] + pfn[c], 1) for c in range(10)]))
+        miou = float(np.mean([100.0 * ptp[c] / max(ptp[c] + pfp[c] + pfn[c], 1) for c in range(num_novel)]))
         return out_dict, dict(prec=round(pr, 2), rec=round(rc_v, 2), miou_u=round(miou, 2))
     return out_dict, {}
 
@@ -672,6 +677,8 @@ class OnlineRegionMemoryBank:
         self.reg_sp_map = bank_dict["reg_sp_map"]
         self.refresh_ood = bank_dict.get("refresh_ood", "gmm")
         self.pool_mode = pool_mode
+        self.num_base = int(bank_dict.get("num_base", 10))
+        self.num_novel = int(bank_dict.get("num_novel", 10))
 
         # Probability memory initialized at Step 0 (n_ep = 1)
         self.P_mem = bank_dict["Fn_0"].float().clone().cpu()
@@ -698,6 +705,7 @@ class OnlineRegionMemoryBank:
         return decode_pure_argmax21_pseudo(
             self.P_mem, self.mass_mem, self.val_np, self.vox_sizes,
             self.u_scenes, self.rg_offs, self.u_ridx_list, self.u_vgt_list,
+            num_base=self.num_base, num_novel=self.num_novel,
         )
 
     @torch.no_grad()
