@@ -656,7 +656,7 @@ class OnlineRegionMemoryBank:
       - 0.5/0.5 or PoE lock-out weights -> exact parameter-free additive cumulative epoch ensemble.
     """
 
-    def __init__(self, bank_dict: dict, feat_dim: int = 192):
+    def __init__(self, bank_dict: dict, feat_dim: int = 192, pool_mode: str = "avg"):
         self.u_scenes = bank_dict["u_scenes"]
         self.sc_to_idx = {sc: i for i, sc in enumerate(self.u_scenes)}
         self.rg_offs = bank_dict["rg_offs"]
@@ -671,6 +671,7 @@ class OnlineRegionMemoryBank:
         self.u_vgt_list = bank_dict["u_vgt_list"]
         self.reg_sp_map = bank_dict["reg_sp_map"]
         self.refresh_ood = bank_dict.get("refresh_ood", "gmm")
+        self.pool_mode = pool_mode
 
         # Probability memory initialized at Step 0 (n_ep = 1)
         self.P_mem = bank_dict["Fn_0"].float().clone().cpu()
@@ -777,20 +778,23 @@ class OnlineRegionMemoryBank:
         mass_ad = F_mass.squeeze(1).clamp(0.0, 1.0).cpu()
         del H_all, sc_all, P_in, idx_seen_dev, LG_s, S_ad, F_f, F_mass
 
-        # 3. Parameter-free Cumulative Geometric Consensus (Logarithmic Opinion Pool across epochs)
-        #    Epoch 1: exact Product of Experts sqrt(Fn_0 * Fn_ad); Epoch e: (Fn_0 * ... * Fn_ad^(e))^(1/(e+1))
+        # 3. Parameter-free cumulative epoch pooling (avg = arithmetic running mean; log = geometric log-opinion pool)
         e_prev = float(self.epoch_idx)
         w_old = e_prev / (e_prev + 1.0)
         w_new = 1.0 / (e_prev + 1.0)
-        log_p = w_old * self.P_mem.clamp(min=1e-7).log() + w_new * Fn_ad.clamp(min=1e-7).log()
-        self.P_mem = F.softmax(log_p, dim=1)
-        self.mass_mem = (self.mass_mem.clamp(min=1e-7).pow(w_old) * mass_ad.clamp(min=1e-7).pow(w_new)).clamp(0.0, 1.0)
+        if self.pool_mode == "log":
+            log_p = w_old * self.P_mem.clamp(min=1e-7).log() + w_new * Fn_ad.clamp(min=1e-7).log()
+            self.P_mem = F.softmax(log_p, dim=1)
+            self.mass_mem = (self.mass_mem.clamp(min=1e-7).pow(w_old) * mass_ad.clamp(min=1e-7).pow(w_new)).clamp(0.0, 1.0)
+        else:
+            self.P_mem = w_old * self.P_mem + w_new * Fn_ad
+            self.mass_mem = (w_old * self.mass_mem + w_new * mass_ad).clamp(0.0, 1.0)
 
         pseudo_dict, diag = self.decode_current()
         diag.update(
             step=step_tag,
             epoch=self.epoch_idx,
-            mode=f"online_mem_{self.refresh_ood}_logpool_fullgraph",
+            mode=f"online_mem_{self.refresh_ood}_{self.pool_mode}_fullgraph",
             cov=round(cov_pct, 1),
             upd=round(upd_pct, 1),
             sec=round(time.time() - t0, 2),
@@ -817,6 +821,7 @@ def build_online_memory_bank(
     n_em_rounds: int = 2,
     temp_mode: str = "nll",
     refresh_ood: str = "gmm",
+    pool_mode: str = "avg",
     feat_dim: int = 192,
     seed: int = 42,
 ):
@@ -826,7 +831,7 @@ def build_online_memory_bank(
         n_em_rounds=n_em_rounds, temp_mode=temp_mode,
         refresh_ood=refresh_ood, refresh_fuse="avg", seed=seed,
     )
-    mem_bank = OnlineRegionMemoryBank(bank_dict, feat_dim=feat_dim)
+    mem_bank = OnlineRegionMemoryBank(bank_dict, feat_dim=feat_dim, pool_mode=pool_mode)
     init_pseudo, init_diag = mem_bank.decode_current()
     print(
         f"  [ONLINE_MEM_INIT step 0] P={init_diag['prec']:.1f}% R={init_diag['rec']:.1f}% "

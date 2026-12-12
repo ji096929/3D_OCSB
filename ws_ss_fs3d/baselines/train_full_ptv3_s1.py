@@ -161,6 +161,7 @@ def main():
     ap.add_argument("--unified-rf-ood", default="gmm", choices=["sigma1", "gmm"])
     ap.add_argument("--unified-rf-fuse", default="poe", choices=["poe", "avg"])
     ap.add_argument("--online-mem-evolve", action="store_true", help="Zero-stoppage online region memory bank + epoch-boundary graph co-evolution.")
+    ap.add_argument("--online-mem-pool", default="avg", choices=["avg", "log"], help="Cumulative cross-epoch pooling mode for online region memory.")
     ap.add_argument("--region-refresh-steps", type=int, nargs="*", default=[])
     ap.add_argument("--save-ckpt", default="")
     args = ap.parse_args()
@@ -230,6 +231,7 @@ def main():
             n_em_rounds=max(args.unified_em_rounds, 2),
             temp_mode=args.unified_temp_mode,
             refresh_ood=args.unified_rf_ood,
+            pool_mode=args.online_mem_pool,
             feat_dim=FullBackbonePTv3.LAYER_DIMS[args.layer],
             seed=42,
         )
