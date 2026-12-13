@@ -512,8 +512,8 @@ def evaluate_scpp_official(model: nn.Module, test_dataset, device: torch.device)
                 if isinstance(v, torch.Tensor):
                     inp[k] = v.to(device, non_blocking=True)
             idx_part = inp["index"].cpu()
-            with torch.cuda.amp.autocast(enabled=True):
-                lg = model(inp)["seg_logits"]
+            # Official GFSSemSegTester runs full-room inference in pure fp32 (fp16 autocast breaks spconv implicit_gemm on huge rooms)
+            lg = model(inp)["seg_logits"]
             p_part = F.softmax(lg.float(), dim=-1).cpu()
             pred[idx_part] += p_part
             del inp, lg, p_part
@@ -580,6 +580,7 @@ def main():
     ap.add_argument("--eval-mid", type=int, default=0)
     ap.add_argument("--no-flash", action="store_true")
     ap.add_argument("--save-ckpt", default="")
+    ap.add_argument("--eval-only-ckpt", default="")
     ap.add_argument("--gpu", type=int, default=0)
     ap.add_argument("--out-json", required=True)
     args = ap.parse_args()
@@ -591,6 +592,27 @@ def main():
     use_cross = args.mode == "full_online_mem"
     use_online = args.mode == "full_online_mem"
     eff_reg_consist = args.reg_consist if use_online else 0.0
+
+    if args.eval_only_ckpt:
+        test_cfg_d = build_official_test_cfg()
+        test_ds = ScanNetPPDataset_TEST(
+            split="val",
+            data_root=args.data_root,
+            transform=test_cfg_d["transform"],
+            test_mode=True,
+            test_cfg=ConfigDict(test_cfg_d["test_cfg"]),
+        )
+        model = build_regis_model(args.ckpt, use_cross_dec2=use_cross, device=device, enable_flash=(not args.no_flash))
+        ck = torch.load(args.eval_only_ckpt, map_location="cpu", weights_only=False)
+        sd = ck.get("state_dict", ck)
+        model.load_state_dict(sd, strict=True)
+        print(f"[EVAL_ONLY] Loaded trained weights from {args.eval_only_ckpt}", flush=True)
+        res_final = evaluate_scpp_official(model, test_ds, device)
+        os.makedirs(os.path.dirname(args.out_json), exist_ok=True)
+        with open(args.out_json, "w", encoding="utf-8") as f:
+            json.dump(dict(args=vars(args), final=res_final, total_sec=round(time.time() - t0, 1)), f, indent=2)
+        print(f"[SAVED] {args.out_json}", flush=True)
+        return
 
     online_mem = None
     live_pl_state = None
