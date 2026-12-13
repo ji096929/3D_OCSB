@@ -466,7 +466,7 @@ def build_regis_model(ckpt_path: str, use_cross_dec2: bool, device: torch.device
             shuffle_orders=True,
             pre_norm=True,
             enable_rpe=False,
-            enable_flash=False,
+            enable_flash=True,
             upcast_attention=False,
             upcast_softmax=False,
             cls_mode=False,
