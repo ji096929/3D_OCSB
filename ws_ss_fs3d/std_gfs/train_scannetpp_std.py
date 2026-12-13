@@ -386,24 +386,23 @@ class ScanNetPPOnlineRegionMemory:
         self.H_mem[u_keep] = r_mean
         self.seen_mask[u_keep] = True
 
-    @torch.no_grad()
     def evolve(self, epoch_tag: int) -> dict:
         """Evolves graph in ~3s using 100%-complete hybrid H_mem + symmetric 0.5*Fn_0 + 0.5*P_adapt_avg anchor."""
         t0 = time.time()
         cov = float(self.seen_mask.float().mean().item())
-        Z_ad = F.normalize(self.H_mem.to(self.device), dim=-1)
-        # Re-estimate Base & Support pools directly from H_mem (adapted feature space!)
-        base_pools_ad = []
-        z_db_ad_l, y_db_ad_l = [], []
-        for b in range(NUM_BASE):
-            idx_b = np.nonzero(self.r_base_all == b)[0]
-            tb = Z_ad[torch.from_numpy(idx_b).to(self.device)]
-            base_pools_ad.append(tb)
-            z_db_ad_l.append(tb)
-            y_db_ad_l.append(torch.full((tb.shape[0],), b, dtype=torch.long, device=self.device))
-        z_db_ad = torch.cat(z_db_ad_l, dim=0)
-        y_db_ad = torch.cat(y_db_ad_l, dim=0)
-        sup_pools_ad = [Z_ad[torch.tensor(rids, dtype=torch.long, device=self.device)] for rids in self.sup_reg_ids]
+        with torch.no_grad():
+            Z_ad = F.normalize(self.H_mem.to(self.device), dim=-1)
+            base_pools_ad = []
+            z_db_ad_l, y_db_ad_l = [], []
+            for b in range(NUM_BASE):
+                idx_b = np.nonzero(self.r_base_all == b)[0]
+                tb = Z_ad[torch.from_numpy(idx_b).to(self.device)]
+                base_pools_ad.append(tb)
+                z_db_ad_l.append(tb)
+                y_db_ad_l.append(torch.full((tb.shape[0],), b, dtype=torch.long, device=self.device))
+            z_db_ad = torch.cat(z_db_ad_l, dim=0)
+            y_db_ad = torch.cat(y_db_ad_l, dim=0)
+            sup_pools_ad = [Z_ad[torch.tensor(rids, dtype=torch.long, device=self.device)] for rids in self.sup_reg_ids]
 
         Fn_ad, mass_ad, T_ad = run_unified_osg_em_probs(
             Z_ad, self.val_t, self.vox_t, self.sc_u, base_pools_ad, sup_pools_ad,
@@ -612,9 +611,12 @@ def main():
         k_shot=args.k_shot,
         seed=args.regis_seed,
     )
-    # Pre-warm support instance RAM cache once before fork so all workers share pages via CoW
+    # Pre-warm support instance RAM cache (and inverse_idx cache if online) once before fork for CoW sharing
     for _nc in train_ds.novel_classes:
         train_ds._get_instances_from_class(_nc)
+    if use_online and chunk_reg_info is not None:
+        for _ch in chunk_reg_info:
+            train_ds._get_inv(_ch)
     # With persistent_workers=False on Linux fork, fresh workers per epoch automatically see updated live_pl_state!
     train_loader = DataLoader(
         train_ds,
