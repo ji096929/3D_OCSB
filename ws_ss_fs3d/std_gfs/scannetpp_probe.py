@@ -173,12 +173,11 @@ def extract_scpp_train_cache(
             edge_contact=ect.astype(np.float32),
             edge_normal_cos=enc.astype(np.float32),
             st_cnt=stats["cnt"].astype(np.float32),
-            st_cent=stats["cent"].astype(np.float32),
+            st_cen=stats["cen"].astype(np.float32),
             st_std=stats["std"].astype(np.float32),
             st_rgb=stats["rgb"].astype(np.float32),
             st_nrm=stats["nrm"].astype(np.float32),
-            st_zmin=stats["zmin"].astype(np.float32),
-            st_zmax=stats["zmax"].astype(np.float32),
+            st_nrm_len=stats["nrm_len"].astype(np.float32),
         )
         if idx % 100 == 0 or idx == len(todo):
             dt = time.time() - t0
@@ -242,8 +241,8 @@ def build_scpp_m1_pack(
         enc = npz["edge_normal_cos"].astype(np.float32)
         ect = npz["edge_contact"].astype(np.float32)
         stats = dict(
-            cnt=npz["st_cnt"], cent=npz["st_cent"], std=npz["st_std"],
-            rgb=npz["st_rgb"], nrm=npz["st_nrm"], zmin=npz["st_zmin"], zmax=npz["st_zmax"],
+            cnt=npz["st_cnt"], cen=npz["st_cen"], std=npz["st_std"],
+            rgb=npz["st_rgb"], nrm=npz["st_nrm"], nrm_len=npz["st_nrm_len"],
         )
         if es.size > 0:
             Xg, _ = build_edge_features(stats, es, ed, enc, ect)
