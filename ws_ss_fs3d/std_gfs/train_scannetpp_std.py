@@ -38,6 +38,7 @@ from pointcept.datasets.preprocessing.scannetpp.metadata.semantic_benchmark.top1
 from pointcept.datasets.scannetpp import ScanNetPPDataset_REGISTrain, ScanNetPPDataset_TEST  # noqa: E402
 from pointcept.datasets.utils import collate_fn, point_collate_fn  # noqa: E402
 from pointcept.models import build_model  # noqa: E402
+from pointcept.utils.config import ConfigDict  # noqa: E402
 from ws_ss_fs3d.obj_gfs.manifold_prop import build_cross_scene_mutual_knn, diffuse_manifold  # noqa: E402
 from ws_ss_fs3d.obj_gfs.unified_osg_em import (  # noqa: E402
     apply_exact_bayes_novel_prior,
@@ -632,7 +633,7 @@ def main():
         data_root=args.data_root,
         transform=test_cfg_d["transform"],
         test_mode=True,
-        test_cfg=test_cfg_d["test_cfg"],
+        test_cfg=ConfigDict(test_cfg_d["test_cfg"]),
     )
 
     model = build_regis_model(args.ckpt, use_cross_dec2=use_cross, device=device)
