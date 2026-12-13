@@ -430,7 +430,7 @@ class ScanNetPPOnlineRegionMemory:
         return info
 
 
-def build_regis_model(ckpt_path: str, use_cross_dec2: bool, device: torch.device) -> nn.Module:
+def build_regis_model(ckpt_path: str, use_cross_dec2: bool, device: torch.device, enable_flash: bool = True) -> nn.Module:
     model_cfg = dict(
         type="RegisTrainSegmentor",
         num_base_classes=NUM_BASE,
@@ -465,7 +465,7 @@ def build_regis_model(ckpt_path: str, use_cross_dec2: bool, device: torch.device
             shuffle_orders=True,
             pre_norm=True,
             enable_rpe=False,
-            enable_flash=True,
+            enable_flash=bool(enable_flash),
             upcast_attention=False,
             upcast_softmax=False,
             cls_mode=False,
@@ -494,8 +494,9 @@ def build_regis_model(ckpt_path: str, use_cross_dec2: bool, device: torch.device
 
 @torch.no_grad()
 def evaluate_scpp_official(model: nn.Module, test_dataset, device: torch.device) -> dict:
-    """Exact official GFSSemSegTester fragment inference on all 50 full-res ScanNet++ val rooms."""
+    """Exact official GFSSemSegTester fragment inference on all 50 full-res ScanNet++ val rooms (OOM-safe)."""
     model.eval()
+    torch.cuda.empty_cache()
     num_cls = NUM_BASE + NUM_NOVEL
     conf_mat = np.zeros((num_cls, num_cls), dtype=np.int64)
     t0 = time.time()
@@ -503,18 +504,22 @@ def evaluate_scpp_official(model: nn.Module, test_dataset, device: torch.device)
         data_dict = test_dataset[idx]
         fragment_list = data_dict.pop("fragment_list")
         segment = data_dict.pop("segment")
-        pred = torch.zeros((segment.size, num_cls), device=device, dtype=torch.float32)
+        # Keep large room prediction accumulator on CPU to prevent spconv OOM on huge ScanNet++ rooms
+        pred = torch.zeros((segment.size, num_cls), dtype=torch.float32)
         for frag in fragment_list:
             inp = collate_fn([frag])
             for k, v in inp.items():
                 if isinstance(v, torch.Tensor):
                     inp[k] = v.to(device, non_blocking=True)
-            idx_part = inp["index"]
+            idx_part = inp["index"].cpu()
             with torch.cuda.amp.autocast(enabled=True):
                 lg = model(inp)["seg_logits"]
-            p_part = F.softmax(lg.float(), dim=-1)
+            p_part = F.softmax(lg.float(), dim=-1).cpu()
             pred[idx_part] += p_part
-        pred_cls = pred.argmax(dim=1).cpu().numpy().astype(np.int64)
+            del inp, lg, p_part
+        pred_cls = pred.argmax(dim=1).numpy().astype(np.int64)
+        del pred
+        torch.cuda.empty_cache()
         if "origin_segment" in data_dict:
             pred_cls = pred_cls[data_dict["inverse"]]
             segment = data_dict["origin_segment"]
@@ -572,7 +577,9 @@ def main():
     ap.add_argument("--pl-weight-scale", type=float, default=1.0)
     ap.add_argument("--reg-consist", type=float, default=0.25)
     ap.add_argument("--evolve-every", type=int, default=4)
-    ap.add_argument("--eval-mid", type=int, default=10)
+    ap.add_argument("--eval-mid", type=int, default=0)
+    ap.add_argument("--no-flash", action="store_true")
+    ap.add_argument("--save-ckpt", default="")
     ap.add_argument("--gpu", type=int, default=0)
     ap.add_argument("--out-json", required=True)
     args = ap.parse_args()
@@ -638,7 +645,7 @@ def main():
         test_cfg=ConfigDict(test_cfg_d["test_cfg"]),
     )
 
-    model = build_regis_model(args.ckpt, use_cross_dec2=use_cross, device=device)
+    model = build_regis_model(args.ckpt, use_cross_dec2=use_cross, device=device, enable_flash=(not args.no_flash))
 
     # Exact official GFS-VL optimizer grouping (Adam: backbone 0.0007, cross 0.001, head 0.007)
     bk_params, cross_params, head_params = [], [], []
@@ -734,8 +741,21 @@ def main():
             evolve_logs.append(online_mem.evolve(ep))
 
         if args.eval_mid > 0 and ep == args.eval_mid and ep < args.epochs:
+            opt.zero_grad(set_to_none=True)
+            torch.cuda.empty_cache()
             res_mid = evaluate_scpp_official(model, test_ds, device)
             eval_history.append(dict(epoch=ep, **res_mid))
+
+    # Free training optimizer states & save model checkpoint BEFORE full-resolution 50-room official eval
+    opt.zero_grad(set_to_none=True)
+    del opt, sched, scaler, train_loader
+    if online_mem is not None:
+        del online_mem
+    torch.cuda.empty_cache()
+    if args.save_ckpt:
+        os.makedirs(os.path.dirname(args.save_ckpt), exist_ok=True)
+        torch.save(dict(state_dict=model.state_dict(), args=vars(args)), args.save_ckpt)
+        print(f"[CKPT] Saved {args.save_ckpt}", flush=True)
 
     res_final = evaluate_scpp_official(model, test_ds, device)
     eval_history.append(dict(epoch=args.epochs, **res_final))
