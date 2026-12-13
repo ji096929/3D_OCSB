@@ -28,19 +28,19 @@ from pointcept.datasets.preprocessing.scannetpp.metadata.semantic_benchmark.top1
 from pointcept.datasets.transform import CenterShift, GridSample, NormalizeColor  # noqa: E402
 from ws_ss_fs3d.core.ptv3_extractor import PTv3FeatureHooks, build_ptv3_model  # noqa: E402
 from ws_ss_fs3d.core.superpoints import build_geometric_superpoints, build_spatial_adjacency  # noqa: E402
-from ws_ss_fs3d.obj_gfs.manifold_prop import build_cross_scene_mutual_knn, diffuse_manifold  # noqa: E402
-from ws_ss_fs3d.obj_gfs.region_grouping import (  # noqa: E402
+from ws_ss_fs3d.methods.bridging import compute_dbase_within_metric  # noqa: E402
+from ws_ss_fs3d.obj_gfs.edge_cutter import (  # noqa: E402
     build_edge_features,
     extract_sp_geom_stats,
     group_superpoints_avg_linkage,
     predict_edge_probs,
     train_boundary_cutter,
 )
+from ws_ss_fs3d.obj_gfs.manifold_prop import build_cross_scene_mutual_knn, diffuse_manifold  # noqa: E402
 from ws_ss_fs3d.obj_gfs.unified_osg_em import (  # noqa: E402
     fit_soft_map_head,
     run_unified_osg_em_probs,
 )
-from ws_ss_fs3d.obj_gfs.region_oasb import compute_dbase_within_metric  # noqa: E402
 
 
 BASE_NAMES = list(CLASS_LABELS_BASE)
