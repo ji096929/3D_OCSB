@@ -1,0 +1,750 @@
+"""Official GFS-VL ScanNet++ (12 Base / 18 Novel) Pure-3D Stage-2 Trainer & Exact Evaluator.
+
+100% aligned with GFS-VL (CVPR'25) official protocol (ZERO 2D/VLM, ZERO ELR/EMA/Focal/Lovasz):
+  - Backbone & Base Head: Official RegisTrainSegmentor loaded from scannetpp/ptv3_bk (Stage-1 seg_head 100% preserved!)
+  - Dataset & Augs: Exact official ScanNetPPDataset_REGISTrain (nb_mix_blks=3, 102400 pts, grid_size=0.02, official 3D augs)
+  - Optimizer & Schedule: Exact official Adam (lr=0.007 head, lr=0.0007 backbone, 20 epochs, eff batch_size=12, AMP)
+  - Official Eval: Exact official ScanNetPPDataset_TEST(split='val', test_mode=True) fragment inference on all 50 val rooms
+
+Supports 3 controlled pure-3D arms:
+  1. support_only    : Official RegisTrainSegmentor + Novel-Base Mix, ZERO pseudo-labels on -1 (exact pure-3D lower bound)
+  2. static_oab_sr   : + Pure-3D M1+OAB+SR soft-weighted pseudo-labels injected strictly on segment == -1
+  3. full_online_mem : + Zero-init dec2 cross-layer readout (M5) + L_reg intra-region consistency + Online Region Memory Co-Evolution
+"""
+
+import argparse
+import json
+import os
+import random
+import sys
+import time
+from collections import defaultdict
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import DataLoader
+
+from ws_ss_fs3d.core.paths import setup_sys_path
+
+setup_sys_path()
+
+from pointcept.datasets.preprocessing.scannetpp.metadata.semantic_benchmark.top100 import (  # noqa: E402
+    CLASS_LABELS_100,
+    CLASS_LABELS_BASE,
+    CLASS_LABELS_BASE_NOVEL,
+)
+from pointcept.datasets.scannetpp import ScanNetPPDataset_REGISTrain, ScanNetPPDataset_TEST  # noqa: E402
+from pointcept.datasets.utils import collate_fn, point_collate_fn  # noqa: E402
+from pointcept.models import build_model  # noqa: E402
+from ws_ss_fs3d.obj_gfs.manifold_prop import build_cross_scene_mutual_knn, diffuse_manifold  # noqa: E402
+from ws_ss_fs3d.obj_gfs.unified_osg_em import (  # noqa: E402
+    apply_exact_bayes_novel_prior,
+    build_tail_gmm_open_set_probs,
+    calibrate_temp_on_dbase,
+    fit_soft_map_head,
+    run_unified_osg_em_probs,
+)
+from ws_ss_fs3d.std_gfs.scannetpp_probe import (  # noqa: E402
+    BASE_LUT_100,
+    BASE_NAMES,
+    NOVEL_NAMES,
+    NUM_BASE,
+    NUM_NOVEL,
+    chunk_to_room,
+    load_regis_support,
+)
+
+
+def set_seed(seed: int):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+
+def build_official_train_transform(with_instance: bool = False):
+    grid_keys = ("coord", "color", "normal", "segment", "instance") if with_instance else ("coord", "color", "normal", "segment")
+    collect_keys = ("coord", "grid_coord", "segment", "color", "mask", "pl_weight", "instance") if with_instance else (
+        "coord", "grid_coord", "segment", "color", "mask", "pl_weight",
+    )
+    return [
+        dict(type="CenterShift", apply_z=True),
+        dict(type="RandomDropout", dropout_ratio=0.2, dropout_application_ratio=0.2),
+        dict(type="RandomRotate", angle=[-1, 1], axis="z", center=[0, 0, 0], p=0.5),
+        dict(type="RandomRotate", angle=[-1 / 64, 1 / 64], axis="x", p=0.5),
+        dict(type="RandomRotate", angle=[-1 / 64, 1 / 64], axis="y", p=0.5),
+        dict(type="RandomScale", scale=[0.9, 1.1]),
+        dict(type="RandomFlip", p=0.5),
+        dict(type="RandomJitter", sigma=0.005, clip=0.02),
+        dict(type="ElasticDistortion", distortion_params=[[0.2, 0.4], [0.8, 1.6]]),
+        dict(type="ChromaticAutoContrast", p=0.2, blend_factor=None),
+        dict(type="ChromaticTranslation", p=0.95, ratio=0.05),
+        dict(type="ChromaticJitter", p=0.95, std=0.05),
+        dict(
+            type="GridSample",
+            grid_size=0.02,
+            hash_type="fnv",
+            mode="train",
+            keys=grid_keys,
+            return_grid_coord=True,
+        ),
+        dict(type="SphereCrop", point_max=102400, mode="random"),
+        dict(type="CenterShift", apply_z=False),
+        dict(type="NormalizeColor"),
+        dict(type="ToTensor"),
+        dict(type="Collect", keys=collect_keys, feat_keys=("color", "normal")),
+    ]
+
+
+def build_official_test_cfg():
+    return dict(
+        transform=[
+            dict(type="CenterShift", apply_z=True),
+            dict(type="NormalizeColor"),
+            dict(type="Copy", keys_dict={"segment": "origin_segment"}),
+            dict(
+                type="GridSample",
+                grid_size=0.01,
+                hash_type="fnv",
+                mode="train",
+                keys=("coord", "color", "normal", "segment"),
+                return_inverse=True,
+            ),
+        ],
+        test_cfg=dict(
+            voxelize=dict(
+                type="GridSample",
+                grid_size=0.02,
+                hash_type="fnv",
+                mode="test",
+                keys=("coord", "color", "normal"),
+                return_grid_coord=True,
+            ),
+            crop=None,
+            post_transform=[
+                dict(type="CenterShift", apply_z=False),
+                dict(type="ToTensor"),
+                dict(type="Collect", keys=("coord", "grid_coord", "index", "color"), feat_keys=("color", "normal")),
+            ],
+            aug_transform=[
+                [dict(type="RandomRotateTargetAngle", angle=[0], axis="z", center=[0, 0, 0], p=1)],
+            ],
+        ),
+    )
+
+
+class ScanNetPPPure3DTrainDataset(ScanNetPPDataset_REGISTrain):
+    """Exact official ScanNetPPDataset_REGISTrain + pure-3D soft-weighted PL injection on segment == -1."""
+
+    def __init__(
+        self,
+        pl_dir: str = "",
+        pl_weight_scale: float = 1.0,
+        live_pl_state: dict = None,
+        cache_dir: str = "",
+        chunk_reg_info: dict = None,
+        **kwargs,
+    ):
+        super().__init__(**kwargs)
+        self.pl_dir = pl_dir
+        self.pl_weight_scale = float(pl_weight_scale)
+        self.live_pl_state = live_pl_state  # shared dict: ch_name -> (vox_pl int8, vox_w float16)
+        self.cache_dir = cache_dir
+        self.chunk_reg_info = chunk_reg_info  # ch_name -> (rg_off, r_sp, v_sp)
+        self._inv_cache = {}
+        self._inst_mem_cache = {}
+
+    def _get_instances_from_class(self, class_id):
+        if class_id not in self._inst_mem_cache:
+            self._inst_mem_cache[class_id] = super()._get_instances_from_class(class_id)
+        return self._inst_mem_cache[class_id]
+
+    def _get_inv(self, name: str) -> np.ndarray:
+        if name not in self._inv_cache:
+            self._inv_cache[name] = np.load(os.path.join(self.cache_dir, f"{name}.npz"))["inverse_idx"].astype(np.int32)
+        return self._inv_cache[name]
+
+    def get_data(self, idx):
+        data_path = self.data_list[idx % len(self.data_list)]
+        sample_name = self.get_data_name(idx)
+        sample = {}
+        for fn in os.listdir(data_path):
+            if fn.endswith(".npy") and fn[:-4] in self.VALID_ASSETS:
+                sample[fn[:-4]] = np.load(os.path.join(data_path, fn))
+        sample["name"] = sample_name
+        sample["coord"] = sample["coord"].astype(np.float32)
+        sample["color"] = sample["color"].astype(np.float32)
+        sample["normal"] = sample["normal"].astype(np.float32)
+
+        seg = sample.pop("segment")
+        seg_base = self.convert_index(seg[:, 0]).reshape(-1).astype(np.int32)
+        n_orig = seg_base.shape[0]
+        pl_w = np.ones(n_orig, dtype=np.float32)
+
+        # Inject pure-3D soft-weighted pseudo-labels ONLY into unlabeled (-1) points
+        if self.live_pl_state is not None and sample_name in self.live_pl_state:
+            vp, vw = self.live_pl_state[sample_name]
+            inv = self._get_inv(sample_name)
+            pl = vp[inv].astype(np.int32)
+            wt = vw[inv].astype(np.float32) * self.pl_weight_scale
+            fill = (seg_base == self.bg_label) & (pl >= NUM_BASE) & (wt > 0.0)
+            seg_base[fill] = pl[fill]
+            pl_w[fill] = wt[fill]
+        elif self.pl_dir:
+            p_pl = os.path.join(self.pl_dir, f"{sample_name}_pl.npy")
+            p_wt = os.path.join(self.pl_dir, f"{sample_name}_w.npy")
+            if os.path.isfile(p_pl) and os.path.isfile(p_wt):
+                pl = np.load(p_pl).astype(np.int32)
+                wt = np.load(p_wt).astype(np.float32) * self.pl_weight_scale
+                if pl.shape[0] == n_orig:
+                    fill = (seg_base == self.bg_label) & (pl >= NUM_BASE) & (wt > 0.0)
+                    seg_base[fill] = pl[fill]
+                    pl_w[fill] = wt[fill]
+
+        sample["segment"] = seg_base
+
+        # Official Novel-Base Mix (pure-3D K-shot support blocks, nb_mix_blks=3)
+        selected_novels = random.sample(self.novel_classes, self.nb_mix_blks)
+        novel_instances = []
+        for novel_cls in selected_novels:
+            inst_samples = self._get_instances_from_class(novel_cls)
+            assert len(inst_samples) > 0
+            novel_instances.extend(random.sample(inst_samples, 1))
+
+        (
+            sample["coord"],
+            sample["color"],
+            sample["normal"],
+            sample["segment"],
+            sample["mask"],
+        ) = self._augment_with_novel_instances(
+            sample["coord"], sample["color"], sample["normal"], sample["segment"], novel_instances,
+        )
+
+        n_extra = sample["coord"].shape[0] - n_orig
+        if n_extra > 0:
+            pl_w = np.concatenate([pl_w, np.ones(n_extra, dtype=np.float32)])
+        sample["pl_weight"] = pl_w
+
+        if self.chunk_reg_info is not None and sample_name in self.chunk_reg_info:
+            rg_off, r_sp, v_sp = self.chunk_reg_info[sample_name]
+            inv = self._get_inv(sample_name)
+            reg_orig = (rg_off + r_sp[v_sp])[inv].astype(np.int32)
+            if n_extra > 0:
+                reg_orig = np.concatenate([reg_orig, np.full(n_extra, -1, dtype=np.int32)])
+            sample["instance"] = reg_orig
+        return sample
+
+
+class ScanNetPPOnlineRegionMemory:
+    """Dataset-invariant Online Region-Memory Bank for ScanNet++ (warmup-gated + 0.5*Fn_0 + 0.5*P_adapt_avg)."""
+
+    def __init__(
+        self,
+        pack: dict,
+        chunks: list,
+        data_root: str,
+        split_dir: str,
+        cache_dir: str,
+        k_shot: int,
+        seed: int,
+        device: torch.device,
+    ):
+        self.pack = pack
+        self.chunks = list(chunks)
+        self.device = device
+        self.A = pack["A"].float().to(device)
+        self.z_db_wh = F.normalize(pack["z_db_raw"].float().to(device) @ self.A, dim=-1)
+        self.y_db = pack["y_db"].to(device)
+        self.base_pools = [self.z_db_wh[self.y_db == b] for b in range(NUM_BASE)]
+
+        # Build chunk_reg_info & concatenated Step-0 unwhitened region features H0_raw
+        self.chunk_reg_info = {}
+        self.rg_offs = [0]
+        h0_l, sc_l, vox_l, val_l = [], [], [], []
+        room_to_id = {}
+        for ch in self.chunks:
+            sc_p = pack["scenes"][ch]
+            rm = chunk_to_room(ch)
+            if rm not in room_to_id:
+                room_to_id[rm] = len(room_to_id)
+            nr = int(sc_p["h0_r"].shape[0])
+            self.chunk_reg_info[ch] = (self.rg_offs[-1], sc_p["r_sp"], sc_p["v_sp"])
+            h0_l.append(torch.from_numpy(sc_p["h0_r"].astype(np.float32)))
+            sc_l.append(torch.full((nr,), room_to_id[rm], dtype=torch.long))
+            vox_l.append(sc_p["r_vox"].astype(np.int64))
+            val_l.append((sc_p["r_vox"] >= 4))
+            self.rg_offs.append(self.rg_offs[-1] + nr)
+
+        self.n_reg = self.rg_offs[-1]
+        self.H0_raw = F.normalize(torch.cat(h0_l, dim=0), dim=-1)  # CPU float32 (N_reg, 192)
+        self.sc_u = torch.cat(sc_l, dim=0).to(device)
+        self.vox_np = np.concatenate(vox_l, axis=0)
+        self.vox_t = torch.from_numpy(self.vox_np).to(device)
+        self.val_np = np.concatenate(val_l, axis=0)
+        self.val_t = torch.from_numpy(self.val_np).to(device)
+
+        # Support region IDs for online adapted support prototypes
+        cls2chunks = load_regis_support(data_root, k_shot, seed)
+        chunk_root = os.path.join(data_root, split_dir)
+        self.sup_reg_ids = []
+        sup_mixed_0 = []
+        for n_idx in range(NUM_NOVEL):
+            r_ids = []
+            vecs = []
+            for orig_id, ch_name in cls2chunks[n_idx]:
+                sc_p = pack["scenes"][ch_name]
+                rg_off = self.chunk_reg_info[ch_name][0]
+                npz = np.load(os.path.join(cache_dir, f"{ch_name}.npz"))
+                raw_seg = np.load(os.path.join(chunk_root, ch_name, "segment.npy"))[:, 0].astype(np.int32)
+                sp_full = sc_p["v_sp"][npz["inverse_idx"].astype(np.int32)]
+                n_sp = int(sc_p["sp_sizes"].shape[0])
+                sp_tot = np.bincount(sp_full, minlength=n_sp)
+                m_pos = raw_seg == orig_id
+                if not m_pos.any():
+                    continue
+                sp_pos = np.bincount(sp_full[m_pos], minlength=n_sp)
+                pos_sp = np.nonzero((sp_pos >= 5) & (sp_pos >= 0.4 * np.maximum(sp_tot, 1)))[0]
+                if pos_sp.size == 0:
+                    pos_sp = np.nonzero(sp_pos > 0)[0]
+                if pos_sp.size > 0:
+                    z_sp = F.normalize(torch.from_numpy(sc_p["zs_raw"][pos_sp].astype(np.float32)).to(device) @ self.A, dim=-1)
+                    vecs.append(z_sp)
+                    pos_r = np.unique(sc_p["r_sp"][pos_sp])
+                    r_ids.extend((rg_off + pos_r).tolist())
+                    vecs.append(F.normalize(torch.from_numpy(sc_p["z_r"][pos_r].astype(np.float32)).to(device), dim=-1))
+            self.sup_reg_ids.append(sorted(set(r_ids)))
+            sup_mixed_0.append(torch.cat(vecs, dim=0))
+
+        # Step-0 initial OAB+SR posterior Fn_0 (symmetric anchor!)
+        Z_u0 = F.normalize(self.H0_raw.to(device) @ self.A, dim=-1)
+        self.Fn_0, self.mass_0, self.T_cal = run_unified_osg_em_probs(
+            Z_u0, self.val_t, self.vox_t, self.sc_u, self.base_pools, sup_mixed_0,
+            z_db=self.z_db_wh, y_db=self.y_db, temp_mode="nll", n_em_rounds=2, k_knn=20, gamma=3.0, alpha=0.80, seed=42,
+        )
+        self.live_pl_state = self._decode_to_live_dict(self.Fn_0, self.mass_0)
+
+        # Adapted online feature memory bank (warm-started with H0_raw -> 100%-complete hybrid graph!)
+        self.H_mem = self.H0_raw.clone()
+        self.seen_mask = torch.zeros(self.n_reg, dtype=torch.bool)
+        self.adapt_fn_sum = None
+        self.adapt_mass_sum = None
+        self.n_evolves = 0
+        self.r_base_all = np.concatenate([pack["scenes"][ch]["r_base"] for ch in self.chunks], axis=0)
+
+    def _decode_to_live_dict(self, Fn: torch.Tensor, mass: torch.Tensor) -> dict:
+        C_tot = NUM_BASE + NUM_NOVEL
+        raw_c = Fn.argmax(dim=1).numpy()
+        p_f = np.where(self.val_np & (raw_c >= NUM_BASE) & (raw_c < C_tot), raw_c - NUM_BASE, -1).astype(np.int32)
+        nov_conf = (Fn[:, NUM_BASE:C_tot] * mass.unsqueeze(1)).numpy()
+        w_f = np.zeros(p_f.shape[0], dtype=np.float32)
+        fg = p_f >= 0
+        if fg.any():
+            w_f[fg] = np.clip(nov_conf[fg, p_f[fg]], 0.0, 1.0)
+        cls_v = [int(self.vox_np[p_f == c].sum()) for c in range(NUM_NOVEL)]
+        pos_v = [v for v in cls_v if v > 0]
+        med_v = float(np.median(pos_v)) if pos_v else 0.0
+        if med_v > 0:
+            for c, v in enumerate(cls_v):
+                if v > med_v:
+                    w_f[p_f == c] *= float(np.sqrt(med_v / float(v)))
+
+        out = {}
+        for i, ch in enumerate(self.chunks):
+            st, ed = self.rg_offs[i], self.rg_offs[i + 1]
+            sc_p = self.pack["scenes"][ch]
+            ridx = sc_p["r_sp"][sc_p["v_sp"]]
+            vp = p_f[st:ed][ridx]
+            vw = w_f[st:ed][ridx]
+            v_pl = np.where((vp >= 0) & (vw > 0.0), vp + NUM_BASE, -1).astype(np.int8)
+            v_wt = np.where((vp >= 0) & (vw > 0.0), vw, 0.0).astype(np.float16)
+            out[ch] = (v_pl, v_wt)
+        return out
+
+    @torch.no_grad()
+    def observe_batch(self, con_d0: torch.Tensor, con_d2: torch.Tensor, reg_ids: torch.Tensor, orig_mask: torch.Tensor):
+        """Harvests normalized 192-d region embeddings for free during training forward pass."""
+        m = (orig_mask == 1) & (reg_ids >= 0) & (reg_ids < self.n_reg)
+        if not m.any():
+            return
+        r_sel = reg_ids[m].long()
+        f192 = F.normalize(
+            torch.cat([F.normalize(con_d0[m].float(), dim=-1), F.normalize(con_d2[m].float(), dim=-1)], dim=-1),
+            dim=-1,
+        )
+        uniq_r, inv_r, cnt_r = torch.unique(r_sel, return_inverse=True, return_counts=True)
+        keep = cnt_r >= 4
+        if not keep.any():
+            return
+        r_sum = torch.zeros((uniq_r.shape[0], 192), device=f192.device, dtype=torch.float32)
+        r_sum.index_add_(0, inv_r, f192)
+        r_mean = F.normalize(r_sum[keep], dim=-1).cpu()
+        u_keep = uniq_r[keep].cpu()
+        self.H_mem[u_keep] = r_mean
+        self.seen_mask[u_keep] = True
+
+    @torch.no_grad()
+    def evolve(self, epoch_tag: int) -> dict:
+        """Evolves graph in ~3s using 100%-complete hybrid H_mem + symmetric 0.5*Fn_0 + 0.5*P_adapt_avg anchor."""
+        t0 = time.time()
+        cov = float(self.seen_mask.float().mean().item())
+        Z_ad = F.normalize(self.H_mem.to(self.device), dim=-1)
+        # Re-estimate Base & Support pools directly from H_mem (adapted feature space!)
+        base_pools_ad = []
+        z_db_ad_l, y_db_ad_l = [], []
+        for b in range(NUM_BASE):
+            idx_b = np.nonzero(self.r_base_all == b)[0]
+            tb = Z_ad[torch.from_numpy(idx_b).to(self.device)]
+            base_pools_ad.append(tb)
+            z_db_ad_l.append(tb)
+            y_db_ad_l.append(torch.full((tb.shape[0],), b, dtype=torch.long, device=self.device))
+        z_db_ad = torch.cat(z_db_ad_l, dim=0)
+        y_db_ad = torch.cat(y_db_ad_l, dim=0)
+        sup_pools_ad = [Z_ad[torch.tensor(rids, dtype=torch.long, device=self.device)] for rids in self.sup_reg_ids]
+
+        Fn_ad, mass_ad, T_ad = run_unified_osg_em_probs(
+            Z_ad, self.val_t, self.vox_t, self.sc_u, base_pools_ad, sup_pools_ad,
+            z_db=z_db_ad, y_db=y_db_ad, temp_mode="nll", n_em_rounds=2, k_knn=20, gamma=3.0, alpha=0.80, seed=42 + epoch_tag,
+        )
+        self.n_evolves += 1
+        if self.adapt_fn_sum is None:
+            self.adapt_fn_sum = Fn_ad.clone()
+            self.adapt_mass_sum = mass_ad.clone()
+        else:
+            self.adapt_fn_sum += Fn_ad
+            self.adapt_mass_sum += mass_ad
+
+        # Dataset-invariant symmetric anchor: Step-0 Fn_0 ALWAYS keeps 50% weight vs cumulative adapted average!
+        Fn_cur = 0.5 * self.Fn_0 + 0.5 * (self.adapt_fn_sum / float(self.n_evolves))
+        mass_cur = 0.5 * self.mass_0 + 0.5 * (self.adapt_mass_sum / float(self.n_evolves))
+        new_live = self._decode_to_live_dict(Fn_cur, mass_cur)
+        self.live_pl_state.clear()
+        self.live_pl_state.update(new_live)
+
+        dt = time.time() - t0
+        n_act = sum(int((v[0] >= NUM_BASE).sum()) for v in self.live_pl_state.values())
+        info = dict(epoch=epoch_tag, cov=round(cov, 3), T_ad=round(float(T_ad), 2), active_vox=n_act, sec=round(dt, 2))
+        print(f"  [ONLINE_EVOLVE ep={epoch_tag}] cov={cov*100:.1f}% T_ad={T_ad:.1f} act_vox={n_act:,} ({dt:.2f}s)", flush=True)
+        return info
+
+
+def build_regis_model(ckpt_path: str, use_cross_dec2: bool, device: torch.device) -> nn.Module:
+    model_cfg = dict(
+        type="RegisTrainSegmentor",
+        num_base_classes=NUM_BASE,
+        num_novel_classes=NUM_NOVEL,
+        backbone_out_channels=64,
+        cross_layers=(2,) if use_cross_dec2 else (),
+        cross_dims=(128,) if use_cross_dec2 else (),
+        cross_dim=64,
+        cross_zero_head=bool(use_cross_dec2),
+        base_cross=bool(use_cross_dec2),
+        return_con_feats=bool(use_cross_dec2),
+        con_proj_dim=0,
+        backbone=dict(
+            type="PT-v3m1",
+            in_channels=6,
+            order=["z", "z-trans", "hilbert", "hilbert-trans"],
+            stride=(2, 2, 2, 2),
+            enc_depths=(2, 2, 2, 6, 2),
+            enc_channels=(32, 64, 128, 256, 512),
+            enc_num_head=(2, 4, 8, 16, 32),
+            enc_patch_size=(1024, 1024, 1024, 1024, 1024),
+            dec_depths=(2, 2, 2, 2),
+            dec_channels=(64, 64, 128, 256),
+            dec_num_head=(4, 4, 8, 16),
+            dec_patch_size=(1024, 1024, 1024, 1024),
+            mlp_ratio=4,
+            qkv_bias=True,
+            qk_scale=None,
+            attn_drop=0.0,
+            proj_drop=0.0,
+            drop_path=0.3,
+            shuffle_orders=True,
+            pre_norm=True,
+            enable_rpe=False,
+            enable_flash=False,
+            upcast_attention=False,
+            upcast_softmax=False,
+            cls_mode=False,
+            pdnorm_bn=False,
+            pdnorm_ln=False,
+            pdnorm_decouple=True,
+            pdnorm_adaptive=False,
+            pdnorm_affine=True,
+            pdnorm_conditions=("ScanNet", "S3DIS", "Structured3D"),
+        ),
+        criteria=[dict(type="CrossEntropyLoss", loss_weight=1.0, ignore_index=-1)],
+    )
+    model = build_model(model_cfg)
+    ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    sd = ck.get("state_dict", ck)
+    clean_sd = {}
+    for k, v in sd.items():
+        nk = k[7:] if k.startswith("module.") else k
+        if nk in model.state_dict() and model.state_dict()[nk].shape == v.shape:
+            clean_sd[nk] = v
+    missing, unexpected = model.load_state_dict(clean_sd, strict=False)
+    assert "seg_head.weight" in clean_sd and "seg_head.bias" in clean_sd, "Stage-1 seg_head NOT loaded!"
+    print(f"[MODEL] Loaded {len(clean_sd)} keys (Stage-1 seg_head INTACT; missing={len(missing)}) from {ckpt_path}", flush=True)
+    return model.to(device)
+
+
+@torch.no_grad()
+def evaluate_scpp_official(model: nn.Module, test_dataset, device: torch.device) -> dict:
+    """Exact official GFSSemSegTester fragment inference on all 50 full-res ScanNet++ val rooms."""
+    model.eval()
+    num_cls = NUM_BASE + NUM_NOVEL
+    conf_mat = np.zeros((num_cls, num_cls), dtype=np.int64)
+    t0 = time.time()
+    for idx in range(len(test_dataset)):
+        data_dict = test_dataset[idx]
+        fragment_list = data_dict.pop("fragment_list")
+        segment = data_dict.pop("segment")
+        pred = torch.zeros((segment.size, num_cls), device=device, dtype=torch.float32)
+        for frag in fragment_list:
+            inp = collate_fn([frag])
+            for k, v in inp.items():
+                if isinstance(v, torch.Tensor):
+                    inp[k] = v.to(device, non_blocking=True)
+            idx_part = inp["index"]
+            with torch.cuda.amp.autocast(enabled=True):
+                lg = model(inp)["seg_logits"]
+            p_part = F.softmax(lg.float(), dim=-1)
+            pred[idx_part] += p_part
+        pred_cls = pred.argmax(dim=1).cpu().numpy().astype(np.int64)
+        if "origin_segment" in data_dict:
+            pred_cls = pred_cls[data_dict["inverse"]]
+            segment = data_dict["origin_segment"]
+        valid = (segment >= 0) & (segment < num_cls)
+        if valid.any():
+            g = segment[valid].astype(np.int64)
+            p = pred_cls[valid]
+            conf_mat += np.bincount(g * num_cls + p, minlength=num_cls * num_cls).reshape(num_cls, num_cls)
+
+    tp = np.diag(conf_mat)
+    fp = conf_mat.sum(axis=0) - tp
+    fn = conf_mat.sum(axis=1) - tp
+    denom = tp + fp + fn
+    iou = np.where(denom > 0, tp / np.maximum(denom, 1), 0.0) * 100.0
+    miou_b = float(iou[:NUM_BASE].mean())
+    miou_n = float(iou[NUM_BASE:].mean())
+    miou_a = float(iou.mean())
+    hm = float(2.0 * miou_b * miou_n / max(miou_b + miou_n, 1e-12)) if (miou_b > 0 and miou_n > 0) else 0.0
+    all_names = BASE_NAMES + NOVEL_NAMES
+    print(
+        f"[OFFICIAL_VAL {len(test_dataset)} rooms ({time.time()-t0:.1f}s)] "
+        f"mIoU-B={miou_b:.2f}% | mIoU-N={miou_n:.2f}% | mIoU-A={miou_a:.2f}% | HM={hm:.2f}%",
+        flush=True,
+    )
+    return dict(
+        mIoU_B=miou_b,
+        mIoU_N=miou_n,
+        mIoU_A=miou_a,
+        HM=hm,
+        per_class_base={BASE_NAMES[i]: round(float(iou[i]), 2) for i in range(NUM_BASE)},
+        per_class_novel={NOVEL_NAMES[i]: round(float(iou[NUM_BASE + i]), 2) for i in range(NUM_NOVEL)},
+        per_class_all={all_names[i]: round(float(iou[i]), 2) for i in range(num_cls)},
+    )
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--mode", required=True, choices=["support_only", "static_oab_sr", "full_online_mem"])
+    ap.add_argument("--data-root", default="/data01/jh/data/ScanNetpp")
+    ap.add_argument("--split-dir", default="train_grid1mm_chunk6x6_stride3x3")
+    ap.add_argument("--ckpt", default="/data01/jh/code/GFS-VL/exp/scannetpp/ptv3_bk/model/model_best.pth")
+    ap.add_argument("--cache-dir", default="/data01/jh/exp/20261213_gfs_std_scpp/cache")
+    ap.add_argument("--pack-path", default="/data01/jh/exp/20261213_gfs_std_scpp/packs/scpp_semgeom_t65.pt")
+    ap.add_argument("--pl-dir", default="/data01/jh/exp/20261213_gfs_std_scpp/pl_5s_regis1_oab_sr")
+    ap.add_argument("--k-shot", type=int, default=5)
+    ap.add_argument("--regis-seed", type=int, default=10)
+    ap.add_argument("--train-seed", type=int, default=42)
+    ap.add_argument("--epochs", type=int, default=20)
+    ap.add_argument("--batch-size", type=int, default=4)
+    ap.add_argument("--grad-accum", type=int, default=3)  # 4 * 3 = 12 exact official batch_size!
+    ap.add_argument("--num-workers", type=int, default=4)
+    ap.add_argument("--lr-head", type=float, default=0.007)
+    ap.add_argument("--lr-backbone", type=float, default=0.0007)
+    ap.add_argument("--lr-cross", type=float, default=0.001)
+    ap.add_argument("--pl-weight-scale", type=float, default=1.0)
+    ap.add_argument("--reg-consist", type=float, default=0.25)
+    ap.add_argument("--evolve-every", type=int, default=4)
+    ap.add_argument("--eval-mid", type=int, default=10)
+    ap.add_argument("--gpu", type=int, default=0)
+    ap.add_argument("--out-json", required=True)
+    args = ap.parse_args()
+
+    set_seed(args.train_seed)
+    device = torch.device(f"cuda:{args.gpu}")
+    t0 = time.time()
+
+    use_cross = args.mode == "full_online_mem"
+    use_online = args.mode == "full_online_mem"
+    eff_reg_consist = args.reg_consist if use_online else 0.0
+
+    online_mem = None
+    live_pl_state = None
+    chunk_reg_info = None
+    if use_online:
+        pack = torch.load(args.pack_path, map_location="cpu", weights_only=False)
+        chunks = sorted(pack["scenes"].keys())
+        online_mem = ScanNetPPOnlineRegionMemory(
+            pack, chunks, args.data_root, args.split_dir, args.cache_dir, args.k_shot, args.regis_seed, device,
+        )
+        live_pl_state = online_mem.live_pl_state
+        chunk_reg_info = online_mem.chunk_reg_info
+
+    train_ds = ScanNetPPPure3DTrainDataset(
+        pl_dir="" if args.mode == "support_only" else ("" if use_online else args.pl_dir),
+        pl_weight_scale=args.pl_weight_scale,
+        live_pl_state=live_pl_state,
+        cache_dir=args.cache_dir,
+        chunk_reg_info=chunk_reg_info,
+        split=args.split_dir,
+        data_root=args.data_root,
+        transform=build_official_train_transform(with_instance=use_online),
+        test_mode=False,
+        nb_mix_blks=3,
+        k_shot=args.k_shot,
+        seed=args.regis_seed,
+    )
+    # Pre-warm support instance RAM cache once before fork so all workers share pages via CoW
+    for _nc in train_ds.novel_classes:
+        train_ds._get_instances_from_class(_nc)
+    # With persistent_workers=False on Linux fork, fresh workers per epoch automatically see updated live_pl_state!
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=args.batch_size,
+        shuffle=True,
+        num_workers=args.num_workers,
+        pin_memory=True,
+        collate_fn=point_collate_fn,
+        drop_last=True,
+        persistent_workers=False,
+    )
+
+    test_cfg_d = build_official_test_cfg()
+    test_ds = ScanNetPPDataset_TEST(
+        split="val",
+        data_root=args.data_root,
+        transform=test_cfg_d["transform"],
+        test_mode=True,
+        test_cfg=test_cfg_d["test_cfg"],
+    )
+
+    model = build_regis_model(args.ckpt, use_cross_dec2=use_cross, device=device)
+
+    # Exact official GFS-VL optimizer grouping (Adam: backbone 0.0007, cross 0.001, head 0.007)
+    bk_params, cross_params, head_params = [], [], []
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if "backbone" in name:
+            bk_params.append(p)
+        elif any(k in name for k in ("cross_", "base_cross_head", "novel_cross_head")):
+            cross_params.append(p)
+        else:
+            head_params.append(p)
+    pgs = [
+        dict(params=head_params, lr=args.lr_head),
+        dict(params=bk_params, lr=args.lr_backbone),
+    ]
+    if cross_params:
+        pgs.append(dict(params=cross_params, lr=args.lr_cross))
+    opt = torch.optim.Adam(pgs)
+    sched = torch.optim.lr_scheduler.MultiStepLR(opt, milestones=[50, 100], gamma=0.5)
+    scaler = torch.cuda.amp.GradScaler(enabled=True)
+
+    print(
+        f"[START_SCPP] mode={args.mode} k={args.k_shot} regis_seed={args.regis_seed} train_seed={args.train_seed} "
+        f"epochs={args.epochs} bs={args.batch_size}x{args.grad_accum}={args.batch_size*args.grad_accum} "
+        f"train_chunks={len(train_ds)} val_rooms={len(test_ds)}",
+        flush=True,
+    )
+
+    eval_history = []
+    evolve_logs = []
+    for ep in range(1, args.epochs + 1):
+        model.train()
+        opt.zero_grad(set_to_none=True)
+        ep_loss = 0.0
+        n_batches = 0
+        t_ep = time.time()
+
+        for it, batch in enumerate(train_loader, 1):
+            for k, v in batch.items():
+                if isinstance(v, torch.Tensor):
+                    batch[k] = v.to(device, non_blocking=True)
+            target = batch["segment"].long()
+            pw = batch["pl_weight"].float()
+            valid = (target >= 0) & (pw > 0.0)
+
+            with torch.cuda.amp.autocast(enabled=True):
+                out = model(batch)
+                lg = out["seg_logits"]
+                if valid.any():
+                    ce = F.cross_entropy(lg.float(), target, reduction="none", ignore_index=-1)
+                    loss = (ce[valid] * pw[valid]).sum() / pw[valid].sum().clamp_min(1e-6)
+                else:
+                    loss = lg.sum() * 0.0
+
+                if use_online and "con_dec0" in out and "con_dec2" in out and "instance" in batch:
+                    con_d0 = out["con_dec0"]
+                    con_d2 = out["con_dec2"]
+                    reg_ids = batch["instance"].long()
+                    orig_m = batch["mask"].long()
+                    online_mem.observe_batch(con_d0.detach(), con_d2.detach(), reg_ids, orig_m)
+                    if eff_reg_consist > 0.0:
+                        m_rc = (orig_m == 1) & (target >= NUM_BASE) & (pw > 0.0) & (reg_ids >= 0)
+                        if int(m_rc.sum().item()) >= 16:
+                            r_sel = reg_ids[m_rc]
+                            uniq_r, inv_r, cnt_r = torch.unique(r_sel, return_inverse=True, return_counts=True)
+                            f_sel = F.normalize(
+                                torch.cat([F.normalize(con_d0[m_rc].float(), dim=-1), F.normalize(con_d2[m_rc].float(), dim=-1)], dim=-1),
+                                dim=-1,
+                            )
+                            r_sum = torch.zeros((uniq_r.shape[0], 192), device=device, dtype=torch.float32)
+                            r_sum.index_add_(0, inv_r, f_sel.detach())
+                            r_mean = F.normalize(r_sum / cnt_r.float().clamp_min(1.0).unsqueeze(1), dim=-1)
+                            multi_r = cnt_r[inv_r] >= 4
+                            if multi_r.any():
+                                w_rc = pw[m_rc][multi_r]
+                                loss_rc = (((1.0 - (f_sel[multi_r] * r_mean[inv_r[multi_r]]).sum(dim=-1)) * w_rc).sum() / w_rc.sum().clamp_min(1e-6))
+                                loss = loss + eff_reg_consist * loss_rc
+
+            scaler.scale(loss / float(args.grad_accum)).backward()
+            ep_loss += float(loss.item())
+            n_batches += 1
+
+            if it % args.grad_accum == 0 or it == len(train_loader):
+                scaler.step(opt)
+                scaler.update()
+                opt.zero_grad(set_to_none=True)
+
+        sched.step()
+        print(f"  [ep {ep:2d}/{args.epochs}] loss={ep_loss/max(n_batches,1):.4f} ({time.time()-t_ep:.1f}s)", flush=True)
+
+        if use_online and ep < args.epochs and ep >= args.evolve_every and ep % args.evolve_every == 0:
+            evolve_logs.append(online_mem.evolve(ep))
+
+        if args.eval_mid > 0 and ep == args.eval_mid and ep < args.epochs:
+            res_mid = evaluate_scpp_official(model, test_ds, device)
+            eval_history.append(dict(epoch=ep, **res_mid))
+
+    res_final = evaluate_scpp_official(model, test_ds, device)
+    eval_history.append(dict(epoch=args.epochs, **res_final))
+    os.makedirs(os.path.dirname(args.out_json), exist_ok=True)
+    with open(args.out_json, "w", encoding="utf-8") as f:
+        json.dump(
+            dict(args=vars(args), final=res_final, eval_history=eval_history, evolve_logs=evolve_logs, total_sec=round(time.time() - t0, 1)),
+            f,
+            indent=2,
+        )
+    print(f"[SAVED] {args.out_json} (total={time.time()-t0:.1f}s)", flush=True)
+
+
+if __name__ == "__main__":
+    main()
