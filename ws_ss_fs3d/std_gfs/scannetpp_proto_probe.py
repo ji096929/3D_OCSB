@@ -341,10 +341,11 @@ def run_for_shot(
         res["P10_shot_lse_diff_u10"] = eval_fast_exact(p_p10, w_p10, reg_unk_tot, reg_nov_pts, "P10_shot_lse_diff_u10")
 
     if export_root:
-        export_sp_pl_dir(p_d0, w_d0, pack, chunks, sp_offs, cache_dir, os.path.join(export_root, f"pl_{k_shot}s_P0_raw_sp_dec0"))
-        export_pl_dir(p_p7, w_p7, pack, chunks, rg_offs, cache_dir, os.path.join(export_root, f"pl_{k_shot}s_P7_cf_refine"))
-        export_pl_dir(p_p8, w_p8, pack, chunks, rg_offs, cache_dir, os.path.join(export_root, f"pl_{k_shot}s_P8_cf_softgmm"))
-        export_pl_dir(p_p10, w_p10, pack, chunks, rg_offs, cache_dir, os.path.join(export_root, f"pl_{k_shot}s_P10_lse_diff"))
+        if k_shot == 5:
+            export_sp_pl_dir(p_d0, w_d0, pack, chunks, sp_offs, cache_dir, os.path.join(export_root, "pl_5s_P0_raw_sp_dec0"))
+            export_pl_dir(p_p5, w_p5, pack, chunks, rg_offs, cache_dir, os.path.join(export_root, "pl_5s_P5_proto_diff_u10"))
+        else:
+            export_pl_dir(p_p3, w_p3, pack, chunks, rg_offs, cache_dir, os.path.join(export_root, f"pl_{k_shot}s_P3_m1_proto"))
 
     return res
 
