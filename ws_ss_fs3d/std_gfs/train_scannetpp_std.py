@@ -613,7 +613,8 @@ def main():
         model = build_regis_model(args.ckpt, use_cross_dec2=use_cross, device=device, enable_flash=(not args.no_flash))
         ck = torch.load(args.eval_only_ckpt, map_location="cpu", weights_only=False)
         sd = ck.get("state_dict", ck)
-        model.load_state_dict(sd, strict=True)
+        clean_eval_sd = {(k[7:] if k.startswith("module.") else k): v for k, v in sd.items()}
+        model.load_state_dict(clean_eval_sd, strict=True)
         print(f"[EVAL_ONLY] Loaded trained weights from {args.eval_only_ckpt}", flush=True)
         res_final = evaluate_scpp_official(model, test_ds, device)
         os.makedirs(os.path.dirname(args.out_json), exist_ok=True)
