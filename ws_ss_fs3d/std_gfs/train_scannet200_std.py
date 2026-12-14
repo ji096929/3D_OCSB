@@ -408,6 +408,7 @@ def main():
             flush=True,
         )
 
+    first_step_logged = False
     for ep in range(1, args.epochs + 1):
         model.train()
         opt.zero_grad(set_to_none=True)
@@ -445,6 +446,14 @@ def main():
                 scaler.step(opt)
                 scaler.update()
                 opt.zero_grad(set_to_none=True)
+                if not first_step_logged and rank == 0:
+                    mem_gb = torch.cuda.max_memory_allocated(device) / (1024.0 ** 3)
+                    print(
+                        f"[FIRST_STEP_OK] ep={ep} it={it} loss={float(loss.item()):.4f} "
+                        f"mem_gb={mem_gb:.2f} step_sec={time.time()-t_ep:.1f}",
+                        flush=True,
+                    )
+                    first_step_logged = True
 
         sched.step()
         if rank == 0:
