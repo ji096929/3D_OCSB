@@ -47,6 +47,7 @@ from ws_ss_fs3d.obj_gfs.unified_osg_em import (  # noqa: E402
     fit_soft_map_head,
     run_unified_osg_em_probs,
 )
+from ws_ss_fs3d.std_gfs.gpu_augment import augment_and_collate_scpp_gpu, identity_collate  # noqa: E402
 from ws_ss_fs3d.std_gfs.scannetpp_probe import (  # noqa: E402
     BASE_LUT_100,
     BASE_NAMES,
@@ -143,6 +144,7 @@ class ScanNetPPPure3DTrainDataset(ScanNetPPDataset_REGISTrain):
         self,
         pl_dir: str = "",
         pl_weight_scale: float = 1.0,
+        pl_const_weight: float = -1.0,
         live_pl_state: dict = None,
         cache_dir: str = "",
         chunk_reg_info: dict = None,
@@ -151,6 +153,7 @@ class ScanNetPPPure3DTrainDataset(ScanNetPPDataset_REGISTrain):
         super().__init__(**kwargs)
         self.pl_dir = pl_dir
         self.pl_weight_scale = float(pl_weight_scale)
+        self.pl_const_weight = float(pl_const_weight)
         self.live_pl_state = live_pl_state  # shared dict: ch_name -> (vox_pl int8, vox_w float16)
         self.cache_dir = cache_dir
         self.chunk_reg_info = chunk_reg_info  # ch_name -> (rg_off, r_sp, v_sp)
@@ -202,7 +205,10 @@ class ScanNetPPPure3DTrainDataset(ScanNetPPDataset_REGISTrain):
                 if pl.shape[0] == n_orig:
                     fill = (seg_base == self.bg_label) & (pl >= NUM_BASE) & (wt > 0.0)
                     seg_base[fill] = pl[fill]
-                    pl_w[fill] = wt[fill]
+                    if self.pl_const_weight >= 0.0:
+                        pl_w[fill] = self.pl_const_weight
+                    else:
+                        pl_w[fill] = wt[fill]
 
         sample["segment"] = seg_base
 
@@ -575,9 +581,11 @@ def main():
     ap.add_argument("--lr-backbone", type=float, default=0.0007)
     ap.add_argument("--lr-cross", type=float, default=0.001)
     ap.add_argument("--pl-weight-scale", type=float, default=1.0)
+    ap.add_argument("--pl-const-weight", type=float, default=-1.0)
     ap.add_argument("--reg-consist", type=float, default=0.25)
     ap.add_argument("--evolve-every", type=int, default=4)
     ap.add_argument("--eval-mid", type=int, default=0)
+    ap.add_argument("--gpu-aug", action="store_true")
     ap.add_argument("--no-flash", action="store_true")
     ap.add_argument("--save-ckpt", default="")
     ap.add_argument("--eval-only-ckpt", default="")
@@ -629,12 +637,13 @@ def main():
     train_ds = ScanNetPPPure3DTrainDataset(
         pl_dir="" if args.mode == "support_only" else ("" if use_online else args.pl_dir),
         pl_weight_scale=args.pl_weight_scale,
+        pl_const_weight=args.pl_const_weight,
         live_pl_state=live_pl_state,
         cache_dir=args.cache_dir,
         chunk_reg_info=chunk_reg_info,
         split=args.split_dir,
         data_root=args.data_root,
-        transform=build_official_train_transform(with_instance=use_online),
+        transform=[] if args.gpu_aug else build_official_train_transform(with_instance=use_online),
         test_mode=False,
         nb_mix_blks=3,
         k_shot=args.k_shot,
@@ -646,16 +655,16 @@ def main():
     if use_online and chunk_reg_info is not None:
         for _ch in chunk_reg_info:
             train_ds._get_inv(_ch)
-    # With persistent_workers=False on Linux fork, fresh workers per epoch automatically see updated live_pl_state!
+    # Static modes can safely keep persistent workers; online mode forks per epoch to see updated live_pl_state.
     train_loader = DataLoader(
         train_ds,
         batch_size=args.batch_size,
         shuffle=True,
         num_workers=args.num_workers,
-        pin_memory=True,
-        collate_fn=point_collate_fn,
+        pin_memory=(not args.gpu_aug),
+        collate_fn=identity_collate if args.gpu_aug else point_collate_fn,
         drop_last=True,
-        persistent_workers=False,
+        persistent_workers=(args.num_workers > 0 and not use_online),
     )
 
     test_cfg_d = build_official_test_cfg()
@@ -691,7 +700,8 @@ def main():
     scaler = torch.cuda.amp.GradScaler(enabled=True)
 
     print(
-        f"[START_SCPP] mode={args.mode} k={args.k_shot} regis_seed={args.regis_seed} train_seed={args.train_seed} "
+        f"[START_SCPP] mode={args.mode} gpu_aug={args.gpu_aug} pl_const_w={args.pl_const_weight} "
+        f"k={args.k_shot} regis_seed={args.regis_seed} train_seed={args.train_seed} "
         f"epochs={args.epochs} bs={args.batch_size}x{args.grad_accum}={args.batch_size*args.grad_accum} "
         f"train_chunks={len(train_ds)} val_rooms={len(test_ds)}",
         flush=True,
@@ -707,9 +717,14 @@ def main():
         t_ep = time.time()
 
         for it, batch in enumerate(train_loader, 1):
-            for k, v in batch.items():
-                if isinstance(v, torch.Tensor):
-                    batch[k] = v.to(device, non_blocking=True)
+            if args.gpu_aug:
+                batch = augment_and_collate_scpp_gpu(
+                    batch, device=device, grid_size=0.02, point_max=102400, with_instance=use_online
+                )
+            else:
+                for k, v in batch.items():
+                    if isinstance(v, torch.Tensor):
+                        batch[k] = v.to(device, non_blocking=True)
             target = batch["segment"].long()
             pw = batch["pl_weight"].float()
             valid = (target >= 0) & (pw > 0.0)
