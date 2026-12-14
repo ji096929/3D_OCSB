@@ -35,7 +35,12 @@ from pointcept.datasets.scannet import ScanNet200Dataset_REGISTrain, ScanNet200D
 from pointcept.datasets.utils import collate_fn  # noqa: E402
 from pointcept.models import build_model  # noqa: E402
 from pointcept.utils.config import ConfigDict  # noqa: E402
-from ws_ss_fs3d.std_gfs.gpu_augment import FastAsyncGPUPrefetcher  # noqa: E402
+from ws_ss_fs3d.std_gfs.gpu_augment import (  # noqa: E402
+    FastAsyncGPUPrefetcher,
+    assemble_fast_nbmix_parts,
+    compute_scene_edge_anchors,
+    preextract_nbmix_patch,
+)
 from ws_ss_fs3d.std_gfs.scannet200_probe import BASE_NAMES, NOVEL_NAMES, NUM_BASE, NUM_NOVEL  # noqa: E402
 
 
@@ -126,64 +131,33 @@ class ScanNet200RAMFastDataset(ScanNet200Dataset_REGISTrain):
                     pl_w[fill] = np.float16(self.pl_const_weight)
                 else:
                     pl_w[fill] = wt_f[fill].astype(np.float16)
-            return (name, coord, color, normal, seg_base, pl_w, seg_raw.astype(np.int16))
+            return (name, coord, color, normal, seg_base, pl_w, seg_raw.astype(np.int16), compute_scene_edge_anchors(coord))
 
         with ThreadPoolExecutor(max_workers=8) as ex:
             self._scene_ram = list(ex.map(_load_one, self.data_list))
         self._name_to_ram = {e[0]: e for e in self._scene_ram}
 
-        # Preload K-shot support instances into RAM using the already-loaded scenes
+        # Pre-extract K-shot support NB-Mix patches & 4 edge anchors once at startup (~0.1s)
         self._inst_ram = {}
         for cid_str in self.novel_classes:
             cid_int = int(cid_str)
+            cls_mapped = int(self.regis_lookup_array[cid_int])
             insts = []
             for sample_path in self.regis_cls2scans[cid_str]:
                 sn = os.path.basename(sample_path)
-                _, coord, color, normal, _, _, seg_raw = self._name_to_ram[sn]
-                insts.append(dict(
-                    name=sn,
-                    coord=coord,
-                    color=color.astype(np.float32),
-                    normal=normal.astype(np.float32),
-                    segment=(seg_raw == cid_int).astype(np.int32),
-                    class_id=np.array([self.regis_lookup_array[cid_int]], dtype=np.int32),
-                ))
+                _, coord, color, normal, _, _, seg_raw, _ = self._name_to_ram[sn]
+                insts.append(preextract_nbmix_patch(coord, color, normal, (seg_raw == cid_int).astype(np.int32), cls_mapped))
             self._inst_ram[cid_str] = insts
-        print(f"[SC200_RAM] Preloaded {len(self._scene_ram)} scenes + {len(self._inst_ram)} support classes in {time.time()-t0:.1f}s (pl={'ON' if pl_dict else 'OFF'})", flush=True)
+        print(f"[SC200_RAM] Preloaded {len(self._scene_ram)} scenes + {len(self._inst_ram)} pre-cropped support classes in {time.time()-t0:.1f}s (pl={'ON' if pl_dict else 'OFF'})", flush=True)
 
     def _get_instances_from_class(self, class_id):
         return self._inst_ram[class_id]
 
     def get_data(self, idx):
-        name, coord, color, normal, seg_base, pl_w, _ = self._scene_ram[idx % len(self._scene_ram)]
-        n_orig = coord.shape[0]
-
+        name, coord, color, normal, seg_base, pl_w, _, anchors = self._scene_ram[idx % len(self._scene_ram)]
         selected_novels = random.sample(self.novel_classes, self.nb_mix_blks)
-        novel_instances = []
-        for novel_cls in selected_novels:
-            inst_samples = self._inst_ram[novel_cls]
-            novel_instances.extend(random.sample(inst_samples, 1))
-
-        aug_coord, aug_color, aug_normal, aug_seg, aug_mask = self._augment_with_novel_samples(
-            coord,
-            color.astype(np.float32),
-            normal.astype(np.float32),
-            seg_base.astype(np.int32),
-            novel_instances,
-        )
-        n_extra = aug_coord.shape[0] - n_orig
-        pw = pl_w.astype(np.float32)
-        if n_extra > 0:
-            pw = np.concatenate([pw, np.ones(n_extra, dtype=np.float32)])
-        return dict(
-            name=name,
-            coord=aug_coord,
-            color=aug_color,
-            normal=aug_normal,
-            segment=aug_seg,
-            mask=aug_mask,
-            pl_weight=pw,
-        )
+        chosen = [random.choice(self._inst_ram[nc]) for nc in selected_novels]
+        return assemble_fast_nbmix_parts(name, coord, color, normal, seg_base, pl_w, anchors, chosen)
 
 
 def build_sc200_model(ckpt_path: str, device: torch.device, enable_flash: bool = False) -> nn.Module:

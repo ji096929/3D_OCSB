@@ -52,8 +52,11 @@ from ws_ss_fs3d.obj_gfs.unified_osg_em import (  # noqa: E402
 )
 from ws_ss_fs3d.std_gfs.gpu_augment import (  # noqa: E402
     FastAsyncGPUPrefetcher,
+    assemble_fast_nbmix_parts,
     augment_and_collate_scpp_gpu,
+    compute_scene_edge_anchors,
     identity_collate,
+    preextract_nbmix_patch,
 )
 from ws_ss_fs3d.std_gfs.scannetpp_probe import (  # noqa: E402
     BASE_LUT_100,
@@ -223,35 +226,30 @@ class ScanNetPPPure3DTrainDataset(ScanNetPPDataset_REGISTrain):
                         fill = (seg_base == self.bg_label) & (pl_f >= NUM_BASE) & (wt_f > 0.0)
                         seg_base[fill] = pl_f[fill]
                         pl_w[fill] = np.float16(self.pl_const_weight) if self.pl_const_weight >= 0.0 else wt_f[fill].astype(np.float16)
-                return (name, coord, color, normal, seg_base, pl_w, seg_raw)
+                return (name, coord, color, normal, seg_base, pl_w, seg_raw, compute_scene_edge_anchors(coord))
 
             with ThreadPoolExecutor(max_workers=8) as ex:
                 self._ram_chunks = list(ex.map(_load_1cm, self.data_list))
             self._name_to_ram = {e[0]: e for e in self._ram_chunks}
 
-            # Build K-shot support instances directly from the in-RAM 1cm chunks (zero disk I/O)
+            # Pre-extract K-shot support NB-Mix patches & 4 edge anchors once at startup (zero CPU copy per step!)
+            self._fast_inst_ram = {}
             for cid_str in self.novel_classes:
                 cid_int = int(cid_str)
+                cls_mapped = int(self.regis_lookup_array[cid_int])
                 insts = []
                 for spath in self.regis_cls2scans[cid_str]:
                     sn = os.path.basename(spath)
                     if sn in self._name_to_ram:
-                        _, coord, color, normal, _, _, seg_raw = self._name_to_ram[sn]
-                        insts.append(dict(
-                            name=sn,
-                            coord=coord,
-                            color=color.astype(np.float32),
-                            normal=normal.astype(np.float32),
-                            segment=(seg_raw == cid_int).astype(np.int32),
-                            class_id=np.array([self.regis_lookup_array[cid_int]], dtype=np.int32),
-                        ))
+                        _, coord, color, normal, _, _, seg_raw, _ = self._name_to_ram[sn]
+                        insts.append(preextract_nbmix_patch(coord, color, normal, (seg_raw == cid_int).astype(np.int32), cls_mapped))
                 if len(insts) == len(self.regis_cls2scans[cid_str]):
-                    self._inst_mem_cache[cid_str] = insts
+                    self._fast_inst_ram[cid_str] = insts
             if int(os.environ.get("RANK", "0")) == 0:
                 pl_tag = "PT" if self._pl_dict else ("DIR" if self.pl_dir else "OFF")
                 print(
                     f"[SCPP_RAM_1CM] Preloaded {len(self._ram_chunks)} 1cm chunks + "
-                    f"{len(self._inst_mem_cache)}/{len(self.novel_classes)} support classes in "
+                    f"{len(self._fast_inst_ram)}/{len(self.novel_classes)} pre-cropped support classes in "
                     f"{time.time()-t_ram:.1f}s (pl={pl_tag})",
                     flush=True,
                 )
@@ -268,33 +266,10 @@ class ScanNetPPPure3DTrainDataset(ScanNetPPDataset_REGISTrain):
 
     def get_data(self, idx):
         if self._ram_chunks is not None:
-            sample_name, coord, color, normal, seg_base, pl_w, _ = self._ram_chunks[idx % len(self._ram_chunks)]
-            n_orig = coord.shape[0]
+            sample_name, coord, color, normal, seg_base, pl_w, _, anchors = self._ram_chunks[idx % len(self._ram_chunks)]
             selected_novels = random.sample(self.novel_classes, self.nb_mix_blks)
-            novel_instances = []
-            for novel_cls in selected_novels:
-                inst_samples = self._get_instances_from_class(novel_cls)
-                novel_instances.extend(random.sample(inst_samples, 1))
-            aug_coord, aug_color, aug_normal, aug_seg, aug_mask = self._augment_with_novel_instances(
-                coord,
-                color.astype(np.float32),
-                normal.astype(np.float32),
-                seg_base.astype(np.int32),
-                novel_instances,
-            )
-            n_extra = aug_coord.shape[0] - n_orig
-            pw = pl_w.astype(np.float32)
-            if n_extra > 0:
-                pw = np.concatenate([pw, np.ones(n_extra, dtype=np.float32)])
-            return dict(
-                name=sample_name,
-                coord=aug_coord,
-                color=aug_color,
-                normal=aug_normal,
-                segment=aug_seg,
-                mask=aug_mask,
-                pl_weight=pw,
-            )
+            chosen = [random.choice(self._fast_inst_ram[nc]) for nc in selected_novels]
+            return assemble_fast_nbmix_parts(sample_name, coord, color, normal, seg_base, pl_w, anchors, chosen)
 
         data_path = self.data_list[idx % len(self.data_list)]
         sample_name = self.get_data_name(idx)
@@ -807,8 +782,9 @@ def main():
         seed=args.regis_seed,
     )
     # Pre-warm support instance RAM cache (and inverse_idx cache if online) once before fork for CoW sharing
-    for _nc in train_ds.novel_classes:
-        train_ds._get_instances_from_class(_nc)
+    if not use_fast_ram:
+        for _nc in train_ds.novel_classes:
+            train_ds._get_instances_from_class(_nc)
     if use_online and chunk_reg_info is not None:
         for _ch in chunk_reg_info:
             train_ds._get_inv(_ch)
