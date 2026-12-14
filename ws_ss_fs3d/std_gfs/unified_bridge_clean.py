@@ -175,10 +175,11 @@ def run_clean_open_bridge(
     nb: int,
     nn_: int,
     open_mode: str = "eb_tmm",
-    lam_prox: float = 1.0,
-    lam_unk: float = 0.5,
-    unk_mode: str = "nov",
+    lam_prox: float = 0.8,
+    lam_unk: float = 0.35,
+    unk_mode: str = "all",
     unk_q: float = 0.10,
+    pos_c1: bool = False,
     init_estep_first: bool = True,
     use_bias: bool = False,
     scale: float = 12.0,
@@ -264,7 +265,11 @@ def run_clean_open_bridge(
             xb, yb, wb = torch.cat(xs, 0), torch.cat(ys, 0), torch.cat(ws, 0)
             Wn = F.normalize(W, dim=-1)
             lg_b = scale * (xb @ Wn.T) + (b if use_bias else 0.0)
-            ce = F.cross_entropy(lg_b, yb, reduction="none")
+            if pos_c1 and unk_idx is not None:
+                s_col_b = torch.full((lg_b.shape[0], 1), s_unk_val, device=dev, dtype=lg_b.dtype)
+                ce = F.cross_entropy(torch.cat([lg_b, s_col_b], dim=1), yb, reduction="none")
+            else:
+                ce = F.cross_entropy(lg_b, yb, reduction="none")
             loss = (ce * wb).sum() / wb.sum().clamp_min(1e-6)
             if use_bias:
                 loss = loss + 0.20 * (b * b).mean()
@@ -340,76 +345,69 @@ def run_benchmark(st: dict, shots: list, regis_seed: int, device: torch.device) 
         res["L1_M1_proto"] = evaluate_candidate(st, sup, "rg", pa, wa, "L1_M1_proto", device)
 
         # Ladder 2: Cross-Scene Bridge ONLY (open_mode='none', lam_unk=0, E-step-first on W_ref)
-        for lp, fd in ((0.5, False), (1.0, False), (1.0, True), (1.5, True)):
-            ftag = "df" if fd else "nd"
-            tag = f"L2_br_lp{lp}_{ftag}"
+        for lp in (0.5, 0.8, 1.0):
+            tag = f"L2_br_lp{lp}_nd"
             p, w, _ = run_clean_open_bridge(
                 rg["Z"], rg["S10"], rg["u_idx"], rg["unlab"], base_mask, base_y, sup_mask_t, pos_r, y_r,
                 st["base_pools"], sp_rg, st["W_base"], nb, nn_,
-                open_mode="none", lam_prox=lp, lam_unk=0.0, use_final_diff=fd,
+                open_mode="none", lam_prox=lp, lam_unk=0.0, use_final_diff=False,
             )
             res[tag] = evaluate_candidate(st, sup, "rg", p, w, tag, device)
 
-        # V1: Pure Empirical-Bayes cond_tmm (no M-step clutter repulsion)
-        for lp, fd in ((0.5, False), (1.0, True)):
-            ftag = "df" if fd else "nd"
-            tag = f"V1_ebtmm_lu0_lp{lp}_{ftag}"
-            p, w, _ = run_clean_open_bridge(
-                rg["Z"], rg["S10"], rg["u_idx"], rg["unlab"], base_mask, base_y, sup_mask_t, pos_r, y_r,
-                st["base_pools"], sp_rg, st["W_base"], nb, nn_,
-                open_mode="eb_tmm", lam_prox=lp, lam_unk=0.0, use_final_diff=fd,
-            )
-            res[tag] = evaluate_candidate(st, sup, "rg", p, w, tag, device)
-
-        # V2: Unified (C+1) Open-Set Bridge: EB-cond_tmm + Unknown-channel Novel Clutter Rejection (unk_mode='nov')
+        # Group A: Symmetric (C+1) Open-Set Bridge (unk_mode='all', eb_tmm) sweep around V3 breakthrough
         for lu, lp, fd in (
-            (0.3, 0.5, False),
-            (0.5, 0.5, False),
-            (0.5, 1.0, False),
-            (0.5, 1.0, True),
-            (1.0, 1.0, False),
-            (1.0, 1.0, True),
-            (1.0, 1.5, True),
+            (0.20, 0.5, False),
+            (0.35, 0.5, False),
+            (0.35, 0.8, False),
+            (0.50, 0.8, False),
+            (0.50, 1.0, False),
+            (0.35, 0.8, True),
+            (0.50, 1.0, True),
         ):
             ftag = "df" if fd else "nd"
-            tag = f"V2_eb_nov{lu}_lp{lp}_{ftag}"
+            tag = f"A_eb_lu{lu}_lp{lp}_{ftag}"
             p, w, _ = run_clean_open_bridge(
                 rg["Z"], rg["S10"], rg["u_idx"], rg["unlab"], base_mask, base_y, sup_mask_t, pos_r, y_r,
                 st["base_pools"], sp_rg, st["W_base"], nb, nn_,
-                open_mode="eb_tmm", lam_prox=lp, lam_unk=lu, unk_mode="nov", use_final_diff=fd,
+                open_mode="eb_tmm", lam_prox=lp, lam_unk=lu, unk_mode="all", pos_c1=False, use_final_diff=fd,
             )
             res[tag] = evaluate_candidate(st, sup, "rg", p, w, tag, device)
 
-        # V3: Compare unk_mode='all' (repels Base+Novel equally on U_unk)
-        for fd in (False, True):
+        # Group U: Fully Unified Single (C+1)-Class CE on BOTH known positives AND unknown clutter (pos_c1=True)
+        for lu, lp, fd in ((0.35, 0.8, False), (0.50, 1.0, False), (0.35, 0.8, True)):
             ftag = "df" if fd else "nd"
-            tag = f"V3_eb_all0.5_lp1.0_{ftag}"
+            tag = f"U_eb_lu{lu}_lp{lp}_{ftag}"
             p, w, _ = run_clean_open_bridge(
                 rg["Z"], rg["S10"], rg["u_idx"], rg["unlab"], base_mask, base_y, sup_mask_t, pos_r, y_r,
                 st["base_pools"], sp_rg, st["W_base"], nb, nn_,
-                open_mode="eb_tmm", lam_prox=1.0, lam_unk=0.5, unk_mode="all", use_final_diff=fd,
+                open_mode="eb_tmm", lam_prox=lp, lam_unk=lu, unk_mode="all", pos_c1=True, use_final_diff=fd,
             )
             res[tag] = evaluate_candidate(st, sup, "rg", p, w, tag, device)
 
-        # V4: ZERO-GMM Base-Calibrated Energy (energy_q10) + Unknown-channel Novel Clutter Rejection
-        for lu, lp, fd in ((0.5, 1.0, False), (0.5, 1.0, True), (1.0, 1.0, True)):
-            ftag = "df" if fd else "nd"
-            tag = f"V4_eq10_nov{lu}_lp{lp}_{ftag}"
+        # Group H: Hybrid EB-tmm + mild energy floor (e05/e10) with symmetric unk_mode='all'
+        for om, lu, lp, pc1 in (
+            ("eb_tmm_e05", 0.35, 0.8, False),
+            ("eb_tmm_e05", 0.50, 1.0, False),
+            ("eb_tmm_e10", 0.35, 0.8, False),
+            ("eb_tmm_e05", 0.35, 0.8, True),
+        ):
+            ptag = "_pc1" if pc1 else ""
+            tag = f"H_{om.replace('eb_tmm_', '')}_lu{lu}_lp{lp}{ptag}"
             p, w, _ = run_clean_open_bridge(
                 rg["Z"], rg["S10"], rg["u_idx"], rg["unlab"], base_mask, base_y, sup_mask_t, pos_r, y_r,
                 st["base_pools"], sp_rg, st["W_base"], nb, nn_,
-                open_mode="energy_q10", lam_prox=lp, lam_unk=lu, unk_mode="nov", use_final_diff=fd,
+                open_mode=om, lam_prox=lp, lam_unk=lu, unk_mode="all", pos_c1=pc1, use_final_diff=False,
             )
             res[tag] = evaluate_candidate(st, sup, "rg", p, w, tag, device)
 
-        # V5: Hybrid EB-cond_tmm + base energy q05 floor + Unknown-channel Novel Clutter Rejection
-        for lu, lp, fd in ((0.5, 1.0, False), (0.5, 1.0, True)):
-            ftag = "df" if fd else "nd"
-            tag = f"V5_ebe05_nov{lu}_lp{lp}_{ftag}"
+        # Group E: ZERO-GMM pure energy (energy_q10/q15) with symmetric unk_mode='all'
+        for om, pc1 in (("energy_q10", False), ("energy_q15", False), ("energy_q10", True)):
+            ptag = "_pc1" if pc1 else ""
+            tag = f"E_{om.replace('energy_', '')}_lu0.5_lp1.0{ptag}"
             p, w, _ = run_clean_open_bridge(
                 rg["Z"], rg["S10"], rg["u_idx"], rg["unlab"], base_mask, base_y, sup_mask_t, pos_r, y_r,
                 st["base_pools"], sp_rg, st["W_base"], nb, nn_,
-                open_mode="eb_tmm_e05", lam_prox=lp, lam_unk=lu, unk_mode="nov", use_final_diff=fd,
+                open_mode=om, lam_prox=1.0, lam_unk=0.5, unk_mode="all", pos_c1=pc1, use_final_diff=False,
             )
             res[tag] = evaluate_candidate(st, sup, "rg", p, w, tag, device)
 
@@ -425,6 +423,7 @@ def export_pt(
     lam_prox: float,
     lam_unk: float,
     unk_mode: str,
+    pos_c1: bool,
     use_final_diff: bool,
     out_pt: str,
     device: torch.device,
@@ -451,7 +450,8 @@ def export_pt(
         p_out, w_out, _ = run_clean_open_bridge(
             rg["Z"], rg["S10"], rg["u_idx"], rg["unlab"], base_mask, base_y, sup_mask_t, pos_r, y_r,
             st["base_pools"], sp_rg, st["W_base"], nb, nn_,
-            open_mode=open_mode, lam_prox=lam_prox, lam_unk=lam_unk, unk_mode=unk_mode, use_final_diff=use_final_diff,
+            open_mode=open_mode, lam_prox=lam_prox, lam_unk=lam_unk, unk_mode=unk_mode,
+            pos_c1=pos_c1, use_final_diff=use_final_diff,
         )
     evaluate_candidate(st, sup, "rg", p_out, w_out, f"EXPORT_{open_mode}_lp{lam_prox}_lu{lam_unk}", device)
     os.makedirs(os.path.dirname(out_pt), exist_ok=True)
@@ -478,9 +478,10 @@ def main():
     ap.add_argument("--regis-seed", type=int, default=10)
     ap.add_argument("--export-pt", default="")
     ap.add_argument("--open-mode", default="eb_tmm")
-    ap.add_argument("--lam-prox", type=float, default=1.0)
-    ap.add_argument("--lam-unk", type=float, default=0.5)
-    ap.add_argument("--unk-mode", default="nov", choices=["nov", "all"])
+    ap.add_argument("--lam-prox", type=float, default=0.8)
+    ap.add_argument("--lam-unk", type=float, default=0.35)
+    ap.add_argument("--unk-mode", default="all", choices=["nov", "all"])
+    ap.add_argument("--pos-c1", action="store_true")
     ap.add_argument("--use-final-diff", action="store_true")
     ap.add_argument("--out-json", default="")
     ap.add_argument("--gpu", type=int, default=0)
@@ -494,7 +495,7 @@ def main():
 
     if args.export_pt:
         k = int(args.shots.split(",")[0].strip())
-        export_pt(st, k, args.regis_seed, args.open_mode, args.lam_prox, args.lam_unk, args.unk_mode, args.use_final_diff, args.export_pt, device)
+        export_pt(st, k, args.regis_seed, args.open_mode, args.lam_prox, args.lam_unk, args.unk_mode, args.pos_c1, args.use_final_diff, args.export_pt, device)
         return
 
     shots = [int(x.strip()) for x in args.shots.split(",")]
