@@ -179,6 +179,7 @@ def run_unified_prox_open_bridge(
     scale=12.0,
     n_rounds=2,
     use_final_diff=False,
+    out_q_key="q05",
     seed=42,
 ):
     """Unified Spherical Proximal Open-Set Bridge (A -> B -> C):
@@ -203,7 +204,7 @@ def run_unified_prox_open_bridge(
     # Low-similarity open-set outlier pool for optional max-entropy repulsion
     with torch.no_grad():
         s0_u = (Z[u_idx] @ W_ref.T).max(dim=1).values
-        out_mask = s0_u < float(base_q["q05"])
+        out_mask = s0_u < float(base_q[out_q_key])
         out_idx = u_idx[out_mask] if out_mask.any() else None
 
     def _fit_mstep(P_open, W_init, b_init, steps, sd):
@@ -285,16 +286,18 @@ def run_unified_prox_open_bridge(
             if r_i >= 1:
                 P_cl = _support_clamped_diffuse(S_u10, P_cl, u_idx, sup_u_pos, sup_u_y, alpha=0.80, iters=20)
             lg_eff = torch.log(P_cl.clamp_min(1e-6)) if r_i >= 1 else lg
-            P_op = build_unbiased_open_probs(
-                lg if open_mode != "tmm_p1_diff" else lg_eff,
-                unlab_t,
-                mode=("tmm_p1" if open_mode == "tmm_p1_diff" else open_mode),
-                Z=Z, W_proto=W_ref, base_q=base_q,
-            )
-            if r_i >= 1 and open_mode.startswith("base_"):
-                # Diffuse known probabilities while keeping geometric open-set gate intact
-                p_unk = P_op[:, -1:]
-                P_op = torch.cat([P_cl * (1.0 - p_unk), p_unk], dim=1)
+            if open_mode == "none":
+                P_op = torch.cat([P_cl, torch.zeros((P_cl.shape[0], 1), device=dev, dtype=P_cl.dtype)], dim=1)
+            else:
+                P_op = build_unbiased_open_probs(
+                    lg if open_mode != "tmm_p1_diff" else lg_eff,
+                    unlab_t,
+                    mode=("tmm_p1" if open_mode == "tmm_p1_diff" else open_mode),
+                    Z=Z, W_proto=W_ref, base_q=base_q,
+                )
+                if r_i >= 1 and open_mode.startswith("base_"):
+                    p_unk = P_op[:, -1:]
+                    P_op = torch.cat([P_cl * (1.0 - p_unk), p_unk], dim=1)
         W_e, b_e = _fit_mstep(P_op, W_e, b_e, 100, seed + r_i + 1)
 
     with torch.no_grad():
@@ -302,10 +305,13 @@ def run_unified_prox_open_bridge(
         P_cl_f = F.softmax(lg_f, dim=1)
         if use_final_diff:
             P_cl_f = _support_clamped_diffuse(S_u10, P_cl_f, u_idx, sup_u_pos, sup_u_y, alpha=0.80, iters=20)
-        P_op_f = build_unbiased_open_probs(lg_f, unlab_t, mode=open_mode, Z=Z, W_proto=W_ref, base_q=base_q)
-        if use_final_diff:
-            p_unk_f = P_op_f[:, -1:]
-            P_op_f = torch.cat([P_cl_f * (1.0 - p_unk_f), p_unk_f], dim=1)
+        if open_mode == "none":
+            P_op_f = torch.cat([P_cl_f, torch.zeros((P_cl_f.shape[0], 1), device=dev, dtype=P_cl_f.dtype)], dim=1)
+        else:
+            P_op_f = build_unbiased_open_probs(lg_f, unlab_t, mode=open_mode, Z=Z, W_proto=W_ref, base_q=base_q)
+            if use_final_diff:
+                p_unk_f = P_op_f[:, -1:]
+                P_op_f = torch.cat([P_cl_f * (1.0 - p_unk_f), p_unk_f], dim=1)
     return decode_single_clean(P_op_f, nb, nn_)
 
 
@@ -461,9 +467,84 @@ def run_sweep(st: dict, shots: list, regis_seed: int, device: torch.device) -> d
     return out
 
 
+def run_refine(st: dict, shots: list, regis_seed: int, device: torch.device) -> dict:
+    """Focused refinement of U3 (Spherical Proximal Bridge + Base-Calibrated Max-Entropy Repulsion)
+    comparing ZERO-GMM base_q gating vs unbiased linear Tail-GMM, plus full monotonic ablation ladder."""
+    nb, nn_ = st["num_base"], st["num_novel"]
+    out = {}
+    for k_shot in shots:
+        print(f"\n==================== REFINE {st['dataset'].upper()} {k_shot}-shot (regis={regis_seed}) ====================", flush=True)
+        sup = extract_pure_unweighted_pools(st, k_shot, regis_seed, device)
+        rg = st["rg"]
+        u_idx_np = rg["u_idx"].cpu().numpy()
+        s_mask = sup["rg"]["mask"][u_idx_np]
+        s_cls = sup["rg"]["cls"][u_idx_np]
+        valid_s = s_mask & (s_cls >= 0)
+        pos_r = torch.from_numpy(np.nonzero(valid_s)[0]).long().to(device)
+        y_r = torch.from_numpy((nb + s_cls[valid_s]).astype(np.int64)).to(device)
+        sp_rg = sup["rg"]["pools_pure"]
+
+        res = {}
+        # Ladder 0 & 1: support_only & +A (M1 whitened proto)
+        res["L0_sup_only"] = evaluate_candidate(st, sup, "rg", np.full(rg["Z"].shape[0], -1, np.int32), np.zeros(rg["Z"].shape[0], np.float32), "L0_sup_only", device)
+        W_a = torch.cat([st["W_base"], torch.stack([F.normalize(p.mean(0), dim=-1) for p in sp_rg], 0)], 0)
+        pa, wa = _decode_probs(F.softmax(12.0 * (rg["Z"] @ W_a.T), dim=1), nb)
+        res["L1_M1_proto"] = evaluate_candidate(st, sup, "rg", pa, wa, "L1_M1_proto", device)
+
+        # Ladder 2: Closed-set Proximal Bridge ONLY (no ent repulsion, no open-set gate)
+        p, w = run_unified_prox_open_bridge(
+            rg["Z"], rg["S10"], rg["u_idx"], rg["unlab"], pos_r, y_r, st["base_pools"], sp_rg, st["W_base"], st["base_q"],
+            nb, nn_, open_mode="none", lam_prox_nov=0.4, ent_weight=0.0, use_final_diff=True,
+        )
+        res["L2_bridge_only"] = evaluate_candidate(st, sup, "rg", p, w, "L2_bridge_only", device)
+
+        # Ladder 2b: Proximal Bridge + Max-Entropy Repulsion ONLY (no decode open-set rejection)
+        p, w = run_unified_prox_open_bridge(
+            rg["Z"], rg["S10"], rg["u_idx"], rg["unlab"], pos_r, y_r, st["base_pools"], sp_rg, st["W_base"], st["base_q"],
+            nb, nn_, open_mode="none", lam_prox_nov=0.4, ent_weight=0.10, use_final_diff=True,
+        )
+        res["L2b_bridge_ent"] = evaluate_candidate(st, sup, "rg", p, w, "L2b_bridge_ent", device)
+
+        # Sweep ZERO-GMM Base-Calibrated Open-Set (base_q05 / base_q10 / base_q15) x ent_weight (0.05, 0.10, 0.15)
+        for om in ("base_q05", "base_q10", "base_q15"):
+            for ew in (0.05, 0.10, 0.15):
+                p, w = run_unified_prox_open_bridge(
+                    rg["Z"], rg["S10"], rg["u_idx"], rg["unlab"], pos_r, y_r, st["base_pools"], sp_rg, st["W_base"], st["base_q"],
+                    nb, nn_, open_mode=om, lam_prox_nov=0.4, ent_weight=ew, use_final_diff=True, out_q_key="q05",
+                )
+                res[f"R_{om}_e{ew}"] = evaluate_candidate(st, sup, "rg", p, w, f"R_{om}_e{ew}", device)
+
+        # Compare tmm_p1 with ent_weight (0.05, 0.10, 0.15) & lam_prox_nov=0.4, plus no-final-diff check
+        for ew in (0.05, 0.10, 0.15):
+            p, w = run_unified_prox_open_bridge(
+                rg["Z"], rg["S10"], rg["u_idx"], rg["unlab"], pos_r, y_r, st["base_pools"], sp_rg, st["W_base"], st["base_q"],
+                nb, nn_, open_mode="tmm_p1", lam_prox_nov=0.4, ent_weight=ew, use_final_diff=True, out_q_key="q05",
+            )
+            res[f"R_tmmp1_e{ew}_df"] = evaluate_candidate(st, sup, "rg", p, w, f"R_tmmp1_e{ew}_df", device)
+
+        for ew in (0.05, 0.10):
+            p, w = run_unified_prox_open_bridge(
+                rg["Z"], rg["S10"], rg["u_idx"], rg["unlab"], pos_r, y_r, st["base_pools"], sp_rg, st["W_base"], st["base_q"],
+                nb, nn_, open_mode="tmm_p1", lam_prox_nov=0.4, ent_weight=ew, use_final_diff=False, out_q_key="q05",
+            )
+            res[f"R_tmmp1_e{ew}_nd"] = evaluate_candidate(st, sup, "rg", p, w, f"R_tmmp1_e{ew}_nd", device)
+
+        # Also test energy/logit Base-calibrated open-set (Z=None -> s_unk = 12 * tau directly in softmax!)
+        for om in ("base_q10", "base_q15"):
+            p, w = run_unified_prox_open_bridge(
+                rg["Z"], rg["S10"], rg["u_idx"], rg["unlab"], pos_r, y_r, st["base_pools"], sp_rg, st["W_base"], st["base_q"],
+                nb, nn_, open_mode=om, lam_prox_nov=0.4, ent_weight=0.10, use_final_diff=False, out_q_key="q05",
+            )
+            res[f"R_{om}_e0.10_nd"] = evaluate_candidate(st, sup, "rg", p, w, f"R_{om}_e0.10_nd", device)
+
+        out[f"{k_shot}shot"] = res
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dataset", required=True, choices=["scpp", "sc200"])
+    ap.add_argument("--mode", default="sweep", choices=["sweep", "refine"])
     ap.add_argument("--shots", default="5,1")
     ap.add_argument("--regis-seed", type=int, default=10)
     ap.add_argument("--out-json", required=True)
@@ -476,7 +557,8 @@ def main():
         st = build_dataset_state("scpp", "/tmp/jh_ssd/data/ScanNetpp", "/tmp/jh_ssd/scpp_cache", "/tmp/jh_ssd/scpp_packs/scpp_semgeom_t65.pt", device)
     else:
         st = build_dataset_state("sc200", "/tmp/jh_ssd/data/scannet200_gfs", "/tmp/jh_ssd/sc200_cache", "/tmp/jh_ssd/sc200_packs/sc200_semgeom_t65.pt", device)
-    res = {args.dataset: run_sweep(st, shots, args.regis_seed, device)}
+    fn = run_refine if args.mode == "refine" else run_sweep
+    res = {args.dataset: fn(st, shots, args.regis_seed, device)}
     os.makedirs(os.path.dirname(args.out_json), exist_ok=True)
     with open(args.out_json, "w", encoding="utf-8") as f:
         json.dump(res, f, indent=2)
