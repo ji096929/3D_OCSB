@@ -496,10 +496,17 @@ def run_for_shot(
     p_old, w_old = decode_open_probs(Fn_old, mass_old, val4_np, vox_np, use_inv_sqrt_damp=True)
     res["V6_old_oab_sr"] = eval_fast_exact(p_old, w_old, reg_unk_tot, reg_nov_pts, f"V6_old_oab_sr(s={T_old:.1f})")
 
-    # V7a: Slim OAB(unlab k=10) + Slim SR (ZERO s_cal, ZERO pi_n, Tail-GMM absorbing diffusion on S_unlab10, r_vox>=1)
+    # D1_oab_direct_gmm: Proposed Slimmed Full Method
+    # Fixed unlabeled-graph OAB (k=10, balanced 64/64 weight, no Q>0.5) + Direct Tail-GMM SR
+    # (ZERO s_cal calibration, ZERO pi_n^{+1.0} volume prior, ZERO redundant 3rd absorbing diffusion, r_vox >= 1)
     with torch.no_grad():
         lg_u10 = 12.0 * (Z_u @ W_u10.T) + b_u10
         P_open_u10 = build_tail_gmm_open_set_probs(lg_u10, val1_t & unlab_t)
+        p_d1, w_d1 = decode_open_probs(P_open_u10.cpu(), (1.0 - P_open_u10[:, -1]).cpu(), val1_np, vox_np, use_inv_sqrt_damp=True)
+    res["D1_oab_direct_gmm"] = eval_fast_exact(p_d1, w_d1, reg_unk_tot, reg_nov_pts, "D1_oab_direct_gmm")
+
+    # V7a: Slim OAB(unlab k=10) + Slim SR WITH absorbing diffusion (for reference)
+    with torch.no_grad():
         Fn_u10 = _diffuse_unlab(S_unlab10, P_open_u10, alpha=0.80, iters=20).cpu()
         mass_u10 = (1.0 - Fn_u10[:, -1])
         p_v7a, w_v7a = decode_open_probs(Fn_u10, mass_u10, val1_np, vox_np, use_inv_sqrt_damp=True)
@@ -529,12 +536,14 @@ def run_for_shot(
     res["V8_full20_slim_sr"] = eval_fast_exact(p_v8, w_v8, reg_unk_tot, reg_nov_pts, "V8_full20_slim_sr")
 
     if export_root:
-        export_pl_dir(p_pr, w_pr, pack, chunks, rg_offs, cache_dir, os.path.join(export_root, f"pl_{k_shot}s_proto"))
-        export_pl_dir(p0, w0, pack, chunks, rg_offs, cache_dir, os.path.join(export_root, f"pl_{k_shot}s_m1_nobridge"))
-        export_pl_dir(pu10, wu10, pack, chunks, rg_offs, cache_dir, os.path.join(export_root, f"pl_{k_shot}s_oab_u10"))
-        export_pl_dir(p_sro, w_sro, pack, chunks, rg_offs, cache_dir, os.path.join(export_root, f"pl_{k_shot}s_m1_sr"))
-        export_pl_dir(p_v7a, w_v7a, pack, chunks, rg_offs, cache_dir, os.path.join(export_root, f"pl_{k_shot}s_slim_u10_sr"))
-        export_pl_dir(p_v8, w_v8, pack, chunks, rg_offs, cache_dir, os.path.join(export_root, f"pl_{k_shot}s_full20_slim_sr"))
+        if k_shot == 5:
+            export_pl_dir(p_pr, w_pr, pack, chunks, rg_offs, cache_dir, os.path.join(export_root, "pl_5s_proto"))
+            export_pl_dir(p0, w0, pack, chunks, rg_offs, cache_dir, os.path.join(export_root, "pl_5s_m1_nobridge"))
+            export_pl_dir(pu10, wu10, pack, chunks, rg_offs, cache_dir, os.path.join(export_root, "pl_5s_oab_u10"))
+            export_pl_dir(p_sro, w_sro, pack, chunks, rg_offs, cache_dir, os.path.join(export_root, "pl_5s_m1_sr"))
+            export_pl_dir(p_d1, w_d1, pack, chunks, rg_offs, cache_dir, os.path.join(export_root, "pl_5s_d1_direct_gmm"))
+        else:
+            export_pl_dir(p_d1, w_d1, pack, chunks, rg_offs, cache_dir, os.path.join(export_root, f"pl_{k_shot}s_d1_direct_gmm"))
 
     return res
 
