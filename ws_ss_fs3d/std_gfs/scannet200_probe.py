@@ -413,6 +413,42 @@ def eval_sc200_fast(p_arr: np.ndarray, w_arr: np.ndarray, unk_tot: np.ndarray, n
     )
 
 
+def export_sc200_pl_pt(
+    p_unit: np.ndarray,
+    w_unit: np.ndarray,
+    pack: dict,
+    scenes: list,
+    offs: list,
+    is_region: bool,
+    out_pt: str,
+):
+    """Exports compact single-file voxel-level pseudo-labels (~50 MB, <1.5s): {scene: (int8 vp, float16 vw)}."""
+    t0 = time.time()
+    out_dict = {}
+    n_vox_tot, n_pl_tot = 0, 0
+    for si, sc in enumerate(scenes):
+        sc_p = pack["scenes"][sc]
+        s0, s1 = offs[si], offs[si + 1]
+        pu = p_unit[s0:s1]
+        wu = w_unit[s0:s1]
+        v_unit = sc_p["r_sp"][sc_p["v_sp"]] if is_region else sc_p["v_sp"]
+        p_vox = pu[v_unit]
+        w_vox = wu[v_unit]
+        vp = np.where((p_vox >= 0) & (w_vox > 0.0), NUM_BASE + p_vox, -1).astype(np.int8)
+        vw = np.where(vp >= NUM_BASE, w_vox, 0.0).astype(np.float16)
+        out_dict[sc] = (vp, vw)
+        n_vox_tot += vp.size
+        n_pl_tot += int((vp >= NUM_BASE).sum())
+    os.makedirs(os.path.dirname(out_pt), exist_ok=True)
+    torch.save(out_dict, out_pt)
+    mb = os.path.getsize(out_pt) / (1024.0 * 1024.0)
+    print(
+        f"  [EXPORT_PT] {os.path.basename(out_pt)}: {mb:.1f} MB | active_vox={n_pl_tot}/{n_vox_tot} "
+        f"({100.0*n_pl_tot/max(n_vox_tot,1):.2f}%) ({time.time()-t0:.2f}s)",
+        flush=True,
+    )
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data-root", default="/tmp/jh_ssd/data/scannet200_gfs")
@@ -422,6 +458,7 @@ def main():
     ap.add_argument("--regis-seed", type=int, default=10)
     ap.add_argument("--shots", default="5,1")
     ap.add_argument("--lam-prox", type=float, default=1.0)
+    ap.add_argument("--export-pl-root", default="")
     ap.add_argument("--out-json", required=True)
     ap.add_argument("--gpu", type=int, default=0)
     args = ap.parse_args()
@@ -557,6 +594,13 @@ def main():
         res_k["PX_m1_oab"] = eval_sc200_fast(p_mo, w_mo, rg_unk, rg_nov, "PX_m1_oab")
         res_k["PX_m1_gmm"] = eval_sc200_fast(p_mg, w_mg, rg_unk, rg_nov, "PX_m1_gmm")
         all_res[f"{k_shot}shot"] = res_k
+
+        if args.export_pl_root:
+            tag_base = f"pl_{k_shot}s_r{args.regis_seed}"
+            export_sc200_pl_pt(p3, w3, pack, scenes, rg_offs, True, os.path.join(args.export_pl_root, f"{tag_base}_p3_m1_proto.pt"))
+            export_sc200_pl_pt(p_mo, w_mo, pack, scenes, rg_offs, True, os.path.join(args.export_pl_root, f"{tag_base}_px{args.lam_prox:g}_m1_oab.pt"))
+            export_sc200_pl_pt(p_mg, w_mg, pack, scenes, rg_offs, True, os.path.join(args.export_pl_root, f"{tag_base}_px{args.lam_prox:g}_m1_gmm.pt"))
+            export_sc200_pl_pt(p_sg, w_sg, pack, scenes, sp_offs, False, os.path.join(args.export_pl_root, f"{tag_base}_px{args.lam_prox:g}_sp_gmm.pt"))
 
     os.makedirs(os.path.dirname(args.out_json), exist_ok=True)
     with open(args.out_json, "w", encoding="utf-8") as f:

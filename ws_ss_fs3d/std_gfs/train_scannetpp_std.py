@@ -22,9 +22,12 @@ from collections import defaultdict
 
 import numpy as np
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader
+from torch.utils.data.distributed import DistributedSampler
 
 from ws_ss_fs3d.core.paths import setup_sys_path
 
@@ -47,7 +50,11 @@ from ws_ss_fs3d.obj_gfs.unified_osg_em import (  # noqa: E402
     fit_soft_map_head,
     run_unified_osg_em_probs,
 )
-from ws_ss_fs3d.std_gfs.gpu_augment import augment_and_collate_scpp_gpu, identity_collate  # noqa: E402
+from ws_ss_fs3d.std_gfs.gpu_augment import (  # noqa: E402
+    FastAsyncGPUPrefetcher,
+    augment_and_collate_scpp_gpu,
+    identity_collate,
+)
 from ws_ss_fs3d.std_gfs.scannetpp_probe import (  # noqa: E402
     BASE_LUT_100,
     BASE_NAMES,
@@ -57,6 +64,17 @@ from ws_ss_fs3d.std_gfs.scannetpp_probe import (  # noqa: E402
     chunk_to_room,
     load_regis_support,
 )
+
+
+def init_dist_if_needed(gpu_arg: int):
+    if "RANK" in os.environ and "WORLD_SIZE" in os.environ:
+        rank = int(os.environ["RANK"])
+        world_size = int(os.environ["WORLD_SIZE"])
+        local_rank = int(os.environ.get("LOCAL_RANK", 0))
+        torch.cuda.set_device(local_rank)
+        dist.init_process_group(backend="nccl", init_method="env://")
+        return True, rank, world_size, torch.device(f"cuda:{local_rank}")
+    return False, 0, 1, torch.device(f"cuda:{gpu_arg}")
 
 
 def set_seed(seed: int):
@@ -143,6 +161,8 @@ class ScanNetPPPure3DTrainDataset(ScanNetPPDataset_REGISTrain):
     def __init__(
         self,
         pl_dir: str = "",
+        pl_file: str = "",
+        ram_1cm_dir: str = "",
         pl_weight_scale: float = 1.0,
         pl_const_weight: float = -1.0,
         live_pl_state: dict = None,
@@ -152,6 +172,8 @@ class ScanNetPPPure3DTrainDataset(ScanNetPPDataset_REGISTrain):
     ):
         super().__init__(**kwargs)
         self.pl_dir = pl_dir
+        self.pl_file = pl_file
+        self.ram_1cm_dir = ram_1cm_dir
         self.pl_weight_scale = float(pl_weight_scale)
         self.pl_const_weight = float(pl_const_weight)
         self.live_pl_state = live_pl_state  # shared dict: ch_name -> (vox_pl int8, vox_w float16)
@@ -159,6 +181,80 @@ class ScanNetPPPure3DTrainDataset(ScanNetPPDataset_REGISTrain):
         self.chunk_reg_info = chunk_reg_info  # ch_name -> (rg_off, r_sp, v_sp)
         self._inv_cache = {}
         self._inst_mem_cache = {}
+        self._pl_dict = (
+            torch.load(pl_file, map_location="cpu", weights_only=False)
+            if (pl_file and os.path.isfile(pl_file))
+            else None
+        )
+        self._ram_chunks = None
+        self._name_to_ram = None
+
+        if self.ram_1cm_dir and os.path.isdir(self.ram_1cm_dir):
+            from concurrent.futures import ThreadPoolExecutor
+
+            t_ram = time.time()
+
+            def _load_1cm(data_path: str):
+                name = os.path.basename(data_path)
+                d = np.load(os.path.join(self.ram_1cm_dir, f"{name}.npz"))
+                coord = d["coord"].astype(np.float32)
+                color = d["color"].astype(np.uint8)
+                normal = d["normal"].astype(np.float16)
+                seg_raw = d["segment"].astype(np.int16)
+                orig_idx = d["orig_idx"].astype(np.int32)
+                seg_base = self.convert_index(seg_raw.astype(np.int32)).reshape(-1).astype(np.int16)
+                pl_w = np.ones(seg_base.shape[0], dtype=np.float16)
+
+                if self._pl_dict is not None and name in self._pl_dict:
+                    vp, vw = self._pl_dict[name]
+                    inv = np.load(os.path.join(self.cache_dir, f"{name}.npz"))["inverse_idx"].astype(np.int32)
+                    inv_sub = inv[orig_idx]
+                    pl_f = vp[inv_sub].astype(np.int16)
+                    wt_f = vw[inv_sub].astype(np.float32) * self.pl_weight_scale
+                    fill = (seg_base == self.bg_label) & (pl_f >= NUM_BASE) & (wt_f > 0.0)
+                    seg_base[fill] = pl_f[fill]
+                    pl_w[fill] = np.float16(self.pl_const_weight) if self.pl_const_weight >= 0.0 else wt_f[fill].astype(np.float16)
+                elif self.pl_dir:
+                    p_pl = os.path.join(self.pl_dir, f"{name}_pl.npy")
+                    p_wt = os.path.join(self.pl_dir, f"{name}_w.npy")
+                    if os.path.isfile(p_pl) and os.path.isfile(p_wt):
+                        pl_f = np.load(p_pl)[orig_idx].astype(np.int16)
+                        wt_f = np.load(p_wt)[orig_idx].astype(np.float32) * self.pl_weight_scale
+                        fill = (seg_base == self.bg_label) & (pl_f >= NUM_BASE) & (wt_f > 0.0)
+                        seg_base[fill] = pl_f[fill]
+                        pl_w[fill] = np.float16(self.pl_const_weight) if self.pl_const_weight >= 0.0 else wt_f[fill].astype(np.float16)
+                return (name, coord, color, normal, seg_base, pl_w, seg_raw)
+
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                self._ram_chunks = list(ex.map(_load_1cm, self.data_list))
+            self._name_to_ram = {e[0]: e for e in self._ram_chunks}
+
+            # Build K-shot support instances directly from the in-RAM 1cm chunks (zero disk I/O)
+            for cid_str in self.novel_classes:
+                cid_int = int(cid_str)
+                insts = []
+                for spath in self.regis_cls2scans[cid_str]:
+                    sn = os.path.basename(spath)
+                    if sn in self._name_to_ram:
+                        _, coord, color, normal, _, _, seg_raw = self._name_to_ram[sn]
+                        insts.append(dict(
+                            name=sn,
+                            coord=coord,
+                            color=color.astype(np.float32),
+                            normal=normal.astype(np.float32),
+                            segment=(seg_raw == cid_int).astype(np.int32),
+                            class_id=np.array([self.regis_lookup_array[cid_int]], dtype=np.int32),
+                        ))
+                if len(insts) == len(self.regis_cls2scans[cid_str]):
+                    self._inst_mem_cache[cid_str] = insts
+            if int(os.environ.get("RANK", "0")) == 0:
+                pl_tag = "PT" if self._pl_dict else ("DIR" if self.pl_dir else "OFF")
+                print(
+                    f"[SCPP_RAM_1CM] Preloaded {len(self._ram_chunks)} 1cm chunks + "
+                    f"{len(self._inst_mem_cache)}/{len(self.novel_classes)} support classes in "
+                    f"{time.time()-t_ram:.1f}s (pl={pl_tag})",
+                    flush=True,
+                )
 
     def _get_instances_from_class(self, class_id):
         if class_id not in self._inst_mem_cache:
@@ -171,6 +267,35 @@ class ScanNetPPPure3DTrainDataset(ScanNetPPDataset_REGISTrain):
         return self._inv_cache[name]
 
     def get_data(self, idx):
+        if self._ram_chunks is not None:
+            sample_name, coord, color, normal, seg_base, pl_w, _ = self._ram_chunks[idx % len(self._ram_chunks)]
+            n_orig = coord.shape[0]
+            selected_novels = random.sample(self.novel_classes, self.nb_mix_blks)
+            novel_instances = []
+            for novel_cls in selected_novels:
+                inst_samples = self._get_instances_from_class(novel_cls)
+                novel_instances.extend(random.sample(inst_samples, 1))
+            aug_coord, aug_color, aug_normal, aug_seg, aug_mask = self._augment_with_novel_instances(
+                coord,
+                color.astype(np.float32),
+                normal.astype(np.float32),
+                seg_base.astype(np.int32),
+                novel_instances,
+            )
+            n_extra = aug_coord.shape[0] - n_orig
+            pw = pl_w.astype(np.float32)
+            if n_extra > 0:
+                pw = np.concatenate([pw, np.ones(n_extra, dtype=np.float32)])
+            return dict(
+                name=sample_name,
+                coord=aug_coord,
+                color=aug_color,
+                normal=aug_normal,
+                segment=aug_seg,
+                mask=aug_mask,
+                pl_weight=pw,
+            )
+
         data_path = self.data_list[idx % len(self.data_list)]
         sample_name = self.get_data_name(idx)
         sample = {}
@@ -196,6 +321,14 @@ class ScanNetPPPure3DTrainDataset(ScanNetPPDataset_REGISTrain):
             fill = (seg_base == self.bg_label) & (pl >= NUM_BASE) & (wt > 0.0)
             seg_base[fill] = pl[fill]
             pl_w[fill] = wt[fill]
+        elif self._pl_dict is not None and sample_name in self._pl_dict:
+            vp, vw = self._pl_dict[sample_name]
+            inv = self._get_inv(sample_name)
+            pl = vp[inv].astype(np.int32)
+            wt = vw[inv].astype(np.float32) * self.pl_weight_scale
+            fill = (seg_base == self.bg_label) & (pl >= NUM_BASE) & (wt > 0.0)
+            seg_base[fill] = pl[fill]
+            pl_w[fill] = self.pl_const_weight if self.pl_const_weight >= 0.0 else wt[fill]
         elif self.pl_dir:
             p_pl = os.path.join(self.pl_dir, f"{sample_name}_pl.npy")
             p_wt = os.path.join(self.pl_dir, f"{sample_name}_w.npy")
@@ -499,14 +632,22 @@ def build_regis_model(ckpt_path: str, use_cross_dec2: bool, device: torch.device
 
 
 @torch.no_grad()
-def evaluate_scpp_official(model: nn.Module, test_dataset, device: torch.device) -> dict:
-    """Exact official GFSSemSegTester fragment inference on all 50 full-res ScanNet++ val rooms (OOM-safe)."""
-    model.eval()
+def evaluate_scpp_official(
+    model: nn.Module,
+    test_dataset,
+    device: torch.device,
+    is_ddp: bool = False,
+    rank: int = 0,
+    world_size: int = 1,
+) -> dict:
+    """Exact official GFSSemSegTester fragment inference on all 50 full-res ScanNet++ val rooms (OOM-safe, DDP-sharded)."""
+    raw_m = model.module if isinstance(model, DDP) else model
+    raw_m.eval()
     torch.cuda.empty_cache()
     num_cls = NUM_BASE + NUM_NOVEL
     conf_mat = np.zeros((num_cls, num_cls), dtype=np.int64)
     t0 = time.time()
-    for idx in range(len(test_dataset)):
+    for idx in range(rank, len(test_dataset), world_size):
         data_dict = test_dataset[idx]
         fragment_list = data_dict.pop("fragment_list")
         segment = data_dict.pop("segment")
@@ -519,7 +660,7 @@ def evaluate_scpp_official(model: nn.Module, test_dataset, device: torch.device)
                     inp[k] = v.to(device, non_blocking=True)
             idx_part = inp["index"].cpu()
             # Official GFSSemSegTester runs full-room inference in pure fp32 (fp16 autocast breaks spconv implicit_gemm on huge rooms)
-            lg = model(inp)["seg_logits"]
+            lg = raw_m(inp)["seg_logits"]
             p_part = F.softmax(lg.float(), dim=-1).cpu()
             pred[idx_part] += p_part
             del inp, lg, p_part
@@ -535,6 +676,11 @@ def evaluate_scpp_official(model: nn.Module, test_dataset, device: torch.device)
             p = pred_cls[valid]
             conf_mat += np.bincount(g * num_cls + p, minlength=num_cls * num_cls).reshape(num_cls, num_cls)
 
+    if is_ddp:
+        cm_t = torch.from_numpy(conf_mat).to(device)
+        dist.all_reduce(cm_t, op=dist.ReduceOp.SUM)
+        conf_mat = cm_t.cpu().numpy()
+
     tp = np.diag(conf_mat)
     fp = conf_mat.sum(axis=0) - tp
     fn = conf_mat.sum(axis=1) - tp
@@ -545,11 +691,12 @@ def evaluate_scpp_official(model: nn.Module, test_dataset, device: torch.device)
     miou_a = float(iou.mean())
     hm = float(2.0 * miou_b * miou_n / max(miou_b + miou_n, 1e-12)) if (miou_b > 0 and miou_n > 0) else 0.0
     all_names = BASE_NAMES + NOVEL_NAMES
-    print(
-        f"[OFFICIAL_VAL {len(test_dataset)} rooms ({time.time()-t0:.1f}s)] "
-        f"mIoU-B={miou_b:.2f}% | mIoU-N={miou_n:.2f}% | mIoU-A={miou_a:.2f}% | HM={hm:.2f}%",
-        flush=True,
-    )
+    if rank == 0:
+        print(
+            f"[OFFICIAL_VAL {len(test_dataset)} rooms ({time.time()-t0:.1f}s)] "
+            f"mIoU-B={miou_b:.2f}% | mIoU-N={miou_n:.2f}% | mIoU-A={miou_a:.2f}% | HM={hm:.2f}%",
+            flush=True,
+        )
     return dict(
         mIoU_B=miou_b,
         mIoU_N=miou_n,
@@ -570,6 +717,8 @@ def main():
     ap.add_argument("--cache-dir", default="/data01/jh/exp/20261213_gfs_std_scpp/cache")
     ap.add_argument("--pack-path", default="/data01/jh/exp/20261213_gfs_std_scpp/packs/scpp_semgeom_t65.pt")
     ap.add_argument("--pl-dir", default="/data01/jh/exp/20261213_gfs_std_scpp/pl_5s_regis1_oab_sr")
+    ap.add_argument("--pl-file", default="")
+    ap.add_argument("--ram-1cm-dir", default="")
     ap.add_argument("--k-shot", type=int, default=5)
     ap.add_argument("--regis-seed", type=int, default=10)
     ap.add_argument("--train-seed", type=int, default=42)
@@ -593,8 +742,8 @@ def main():
     ap.add_argument("--out-json", required=True)
     args = ap.parse_args()
 
-    set_seed(args.train_seed)
-    device = torch.device(f"cuda:{args.gpu}")
+    is_ddp, rank, world_size, device = init_dist_if_needed(args.gpu)
+    set_seed(args.train_seed + rank)
     t0 = time.time()
 
     use_cross = args.mode == "full_online_mem"
@@ -615,12 +764,16 @@ def main():
         sd = ck.get("state_dict", ck)
         clean_eval_sd = {(k[7:] if k.startswith("module.") else k): v for k, v in sd.items()}
         model.load_state_dict(clean_eval_sd, strict=True)
-        print(f"[EVAL_ONLY] Loaded trained weights from {args.eval_only_ckpt}", flush=True)
-        res_final = evaluate_scpp_official(model, test_ds, device)
-        os.makedirs(os.path.dirname(args.out_json), exist_ok=True)
-        with open(args.out_json, "w", encoding="utf-8") as f:
-            json.dump(dict(args=vars(args), final=res_final, total_sec=round(time.time() - t0, 1)), f, indent=2)
-        print(f"[SAVED] {args.out_json}", flush=True)
+        if rank == 0:
+            print(f"[EVAL_ONLY] Loaded trained weights from {args.eval_only_ckpt}", flush=True)
+        res_final = evaluate_scpp_official(model, test_ds, device, is_ddp, rank, world_size)
+        if rank == 0:
+            os.makedirs(os.path.dirname(args.out_json), exist_ok=True)
+            with open(args.out_json, "w", encoding="utf-8") as f:
+                json.dump(dict(args=vars(args), final=res_final, total_sec=round(time.time() - t0, 1)), f, indent=2)
+            print(f"[SAVED] {args.out_json}", flush=True)
+        if is_ddp:
+            dist.destroy_process_group()
         return
 
     online_mem = None
@@ -635,8 +788,11 @@ def main():
         live_pl_state = online_mem.live_pl_state
         chunk_reg_info = online_mem.chunk_reg_info
 
+    use_fast_ram = bool(args.ram_1cm_dir and os.path.isdir(args.ram_1cm_dir) and args.gpu_aug and not use_online)
     train_ds = ScanNetPPPure3DTrainDataset(
-        pl_dir="" if args.mode == "support_only" else ("" if use_online else args.pl_dir),
+        pl_dir="" if args.mode == "support_only" else ("" if use_online else ("" if args.pl_file else args.pl_dir)),
+        pl_file="" if args.mode == "support_only" else ("" if use_online else args.pl_file),
+        ram_1cm_dir=args.ram_1cm_dir if use_fast_ram else "",
         pl_weight_scale=args.pl_weight_scale,
         pl_const_weight=args.pl_const_weight,
         live_pl_state=live_pl_state,
@@ -656,17 +812,23 @@ def main():
     if use_online and chunk_reg_info is not None:
         for _ch in chunk_reg_info:
             train_ds._get_inv(_ch)
-    # Static modes can safely keep persistent workers; online mode forks per epoch to see updated live_pl_state.
-    train_loader = DataLoader(
-        train_ds,
-        batch_size=args.batch_size,
-        shuffle=True,
-        num_workers=args.num_workers,
-        pin_memory=(not args.gpu_aug),
-        collate_fn=identity_collate if args.gpu_aug else point_collate_fn,
-        drop_last=True,
-        persistent_workers=(args.num_workers > 0 and not use_online),
-    )
+    train_sampler = None
+    train_loader = None
+    if not use_fast_ram:
+        if is_ddp:
+            train_sampler = DistributedSampler(train_ds, num_replicas=world_size, rank=rank, shuffle=True, drop_last=True)
+        # Static modes can safely keep persistent workers; online mode forks per epoch to see updated live_pl_state.
+        train_loader = DataLoader(
+            train_ds,
+            batch_size=args.batch_size,
+            shuffle=(train_sampler is None),
+            sampler=train_sampler,
+            num_workers=args.num_workers,
+            pin_memory=(not args.gpu_aug),
+            collate_fn=identity_collate if args.gpu_aug else point_collate_fn,
+            drop_last=True,
+            persistent_workers=(args.num_workers > 0 and not use_online),
+        )
 
     test_cfg_d = build_official_test_cfg()
     test_ds = ScanNetPPDataset_TEST(
@@ -678,10 +840,13 @@ def main():
     )
 
     model = build_regis_model(args.ckpt, use_cross_dec2=use_cross, device=device, enable_flash=(not args.no_flash))
+    if is_ddp:
+        model = DDP(model, device_ids=[device.index], find_unused_parameters=False)
+    raw_m = model.module if is_ddp else model
 
     # Exact official GFS-VL optimizer grouping (Adam: backbone 0.0007, cross 0.001, head 0.007)
     bk_params, cross_params, head_params = [], [], []
-    for name, p in model.named_parameters():
+    for name, p in raw_m.named_parameters():
         if not p.requires_grad:
             continue
         if "backbone" in name:
@@ -700,13 +865,15 @@ def main():
     sched = torch.optim.lr_scheduler.MultiStepLR(opt, milestones=[50, 100], gamma=0.5)
     scaler = torch.cuda.amp.GradScaler(enabled=True)
 
-    print(
-        f"[START_SCPP] mode={args.mode} gpu_aug={args.gpu_aug} pl_const_w={args.pl_const_weight} "
-        f"k={args.k_shot} regis_seed={args.regis_seed} train_seed={args.train_seed} "
-        f"epochs={args.epochs} bs={args.batch_size}x{args.grad_accum}={args.batch_size*args.grad_accum} "
-        f"train_chunks={len(train_ds)} val_rooms={len(test_ds)}",
-        flush=True,
-    )
+    eff_bs = args.batch_size * args.grad_accum * world_size
+    if rank == 0:
+        print(
+            f"[START_SCPP] mode={args.mode} world={world_size} fast_ram={use_fast_ram} gpu_aug={args.gpu_aug} "
+            f"pl_const_w={args.pl_const_weight} k={args.k_shot} regis_seed={args.regis_seed} train_seed={args.train_seed} "
+            f"epochs={args.epochs} bs={args.batch_size}x{args.grad_accum}x{world_size}={eff_bs} "
+            f"train_chunks={len(train_ds)} val_rooms={len(test_ds)}",
+            flush=True,
+        )
 
     eval_history = []
     evolve_logs = []
@@ -717,15 +884,32 @@ def main():
         n_batches = 0
         t_ep = time.time()
 
-        for it, batch in enumerate(train_loader, 1):
-            if args.gpu_aug:
-                batch = augment_and_collate_scpp_gpu(
-                    batch, device=device, grid_size=0.02, point_max=102400, with_instance=use_online
-                )
-            else:
-                for k, v in batch.items():
-                    if isinstance(v, torch.Tensor):
-                        batch[k] = v.to(device, non_blocking=True)
+        if use_fast_ram:
+            rng = np.random.default_rng(args.train_seed + ep * 1009)
+            perm = rng.permutation(len(train_ds)).tolist()
+            n_per_rank = (len(perm) // world_size) * world_size
+            shard = perm[rank:n_per_rank:world_size]
+            ep_iter = FastAsyncGPUPrefetcher(
+                train_ds, shard, batch_size=args.batch_size, device=device,
+                grid_size=0.02, point_max=102400, with_instance=False, drop_last=True,
+            )
+            n_tot_b = len(ep_iter)
+        else:
+            if train_sampler is not None:
+                train_sampler.set_epoch(ep)
+            ep_iter = train_loader
+            n_tot_b = len(train_loader)
+
+        for it, batch in enumerate(ep_iter, 1):
+            if not use_fast_ram:
+                if args.gpu_aug:
+                    batch = augment_and_collate_scpp_gpu(
+                        batch, device=device, grid_size=0.02, point_max=102400, with_instance=use_online
+                    )
+                else:
+                    for k, v in batch.items():
+                        if isinstance(v, torch.Tensor):
+                            batch[k] = v.to(device, non_blocking=True)
             target = batch["segment"].long()
             pw = batch["pl_weight"].float()
             valid = (target >= 0) & (pw > 0.0)
@@ -767,13 +951,14 @@ def main():
             ep_loss += float(loss.item())
             n_batches += 1
 
-            if it % args.grad_accum == 0 or it == len(train_loader):
+            if it % args.grad_accum == 0 or it == n_tot_b:
                 scaler.step(opt)
                 scaler.update()
                 opt.zero_grad(set_to_none=True)
 
         sched.step()
-        print(f"  [ep {ep:2d}/{args.epochs}] loss={ep_loss/max(n_batches,1):.4f} ({time.time()-t_ep:.1f}s)", flush=True)
+        if rank == 0:
+            print(f"  [ep {ep:2d}/{args.epochs}] loss={ep_loss/max(n_batches,1):.4f} ({time.time()-t_ep:.1f}s)", flush=True)
 
         if use_online and ep < args.epochs and ep >= args.evolve_every and ep % args.evolve_every == 0:
             evolve_logs.append(online_mem.evolve(ep))
@@ -781,30 +966,38 @@ def main():
         if args.eval_mid > 0 and ep == args.eval_mid and ep < args.epochs:
             opt.zero_grad(set_to_none=True)
             torch.cuda.empty_cache()
-            res_mid = evaluate_scpp_official(model, test_ds, device)
+            res_mid = evaluate_scpp_official(model, test_ds, device, is_ddp, rank, world_size)
             eval_history.append(dict(epoch=ep, **res_mid))
 
     # Free training optimizer states & save model checkpoint BEFORE full-resolution 50-room official eval
     opt.zero_grad(set_to_none=True)
-    del opt, sched, scaler, train_loader
+    del opt, sched, scaler
+    if train_loader is not None:
+        del train_loader
+    del train_ds
     if online_mem is not None:
         del online_mem
     torch.cuda.empty_cache()
-    if args.save_ckpt:
+    if rank == 0 and args.save_ckpt:
         os.makedirs(os.path.dirname(args.save_ckpt), exist_ok=True)
-        torch.save(dict(state_dict=model.state_dict(), args=vars(args)), args.save_ckpt)
+        torch.save(dict(state_dict=raw_m.state_dict(), args=vars(args)), args.save_ckpt)
         print(f"[CKPT] Saved {args.save_ckpt}", flush=True)
+    if is_ddp:
+        dist.barrier()
 
-    res_final = evaluate_scpp_official(model, test_ds, device)
+    res_final = evaluate_scpp_official(model, test_ds, device, is_ddp, rank, world_size)
     eval_history.append(dict(epoch=args.epochs, **res_final))
-    os.makedirs(os.path.dirname(args.out_json), exist_ok=True)
-    with open(args.out_json, "w", encoding="utf-8") as f:
-        json.dump(
-            dict(args=vars(args), final=res_final, eval_history=eval_history, evolve_logs=evolve_logs, total_sec=round(time.time() - t0, 1)),
-            f,
-            indent=2,
-        )
-    print(f"[SAVED] {args.out_json} (total={time.time()-t0:.1f}s)", flush=True)
+    if rank == 0:
+        os.makedirs(os.path.dirname(args.out_json), exist_ok=True)
+        with open(args.out_json, "w", encoding="utf-8") as f:
+            json.dump(
+                dict(args=vars(args), final=res_final, eval_history=eval_history, evolve_logs=evolve_logs, total_sec=round(time.time() - t0, 1)),
+                f,
+                indent=2,
+            )
+        print(f"[SAVED] {args.out_json} (total={time.time()-t0:.1f}s)", flush=True)
+    if is_ddp:
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":

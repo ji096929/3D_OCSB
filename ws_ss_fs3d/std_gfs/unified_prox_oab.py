@@ -209,7 +209,8 @@ def main():
     ap.add_argument("--regis-seed", type=int, default=10)
     ap.add_argument("--shots", default="5,1")
     ap.add_argument("--lam-prox", type=float, default=1.0)
-    ap.add_argument("--export-root", required=True)
+    ap.add_argument("--export-root", default="")
+    ap.add_argument("--export-pt-dir", default="")
     ap.add_argument("--gpu", type=int, default=0)
     args = ap.parse_args()
 
@@ -282,8 +283,24 @@ def main():
         )
         eval_fast_exact(p_oab, w_oab, reg_unk_tot, reg_nov_pts, f"SCPP_{k_shot}s_px{args.lam_prox:g}_oab")
         eval_fast_exact(p_gmm, w_gmm, reg_unk_tot, reg_nov_pts, f"SCPP_{k_shot}s_px{args.lam_prox:g}_gmm")
-        out_dir = os.path.join(args.export_root, f"pl_{k_shot}s_px{args.lam_prox:g}_direct_gmm")
-        export_pl_dir(p_gmm, w_gmm, pack, chunks, rg_offs, args.cache_dir, out_dir)
+        if args.export_root:
+            out_dir = os.path.join(args.export_root, f"pl_{k_shot}s_px{args.lam_prox:g}_direct_gmm")
+            export_pl_dir(p_gmm, w_gmm, pack, chunks, rg_offs, args.cache_dir, out_dir)
+        if args.export_pt_dir:
+            os.makedirs(args.export_pt_dir, exist_ok=True)
+            out_pt = os.path.join(args.export_pt_dir, f"pl_{k_shot}s_r{args.regis_seed}_px{args.lam_prox:g}_direct_gmm.pt")
+            pt_dict = {}
+            for ci, ch in enumerate(chunks):
+                sc_p = pack["scenes"][ch]
+                s0, s1 = rg_offs[ci], rg_offs[ci + 1]
+                v_reg = sc_p["r_sp"][sc_p["v_sp"]]
+                pv = p_gmm[s0:s1][v_reg]
+                wv = w_gmm[s0:s1][v_reg]
+                vp = np.where((pv >= 0) & (wv > 0.0), NUM_BASE + pv, -1).astype(np.int8)
+                vw = np.where(vp >= NUM_BASE, wv, 0.0).astype(np.float16)
+                pt_dict[ch] = (vp, vw)
+            torch.save(pt_dict, out_pt)
+            print(f"  [EXPORT_PT] {out_pt} ({os.path.getsize(out_pt)/1048576.0:.1f} MB)", flush=True)
     print(f"[DONE] All ScanNet++ unified PL exports finished in {time.time()-t0:.1f}s", flush=True)
 
 
