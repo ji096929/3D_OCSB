@@ -71,15 +71,18 @@ def build_clean_open_probs(
     base_mask: torch.Tensor,
     base_y: torch.Tensor,
     unlab_t: torch.Tensor,
+    sup_mask_t: torch.Tensor = None,
     open_mode: str = "energy_q10",
     scale: float = 12.0,
     use_bias: bool = False,
     gmm_iters: int = 20,
+    eb_m0: float = 16.0,
 ) -> torch.Tensor:
     """Computes clean (N, C+1) open-set probabilities with ZERO feature/classifier mismatch."""
     cos_all = Z @ W_e.T
     lg = scale * cos_all + (b_e if use_bias else 0.0)
     C = W_e.shape[0]
+    u_nonsup = unlab_t & (~sup_mask_t) if sup_mask_t is not None else unlab_t
 
     if open_mode == "none":
         P_c = F.softmax(lg, dim=1)
@@ -93,33 +96,41 @@ def build_clean_open_probs(
         s_unk = torch.full((lg.shape[0], 1), scale * tau_q, device=lg.device, dtype=lg.dtype)
         return F.softmax(torch.cat([lg, s_unk], dim=1), dim=1)
 
-    if open_mode == "cond_tmm":
-        # Strictly prediction-conditioned (pred == c) linear-weighted Tail-GMM (fixes background tail bias!)
+    if open_mode in ("cond_tmm", "eb_tmm"):
+        # Strictly prediction-conditioned (pred == c) linear-weighted Tail-GMM.
+        # In 'eb_tmm', novel-class moments use ONLY unlabeled non-support regions (eliminating 1-shot support overfit bias!)
+        # with Empirical-Bayes shrinkage toward global unlabeled moments when class count n_c is small.
         P_c = F.softmax(lg, dim=1)
         pred = lg.argmax(dim=1)
         peak_lg = lg[torch.arange(lg.shape[0], device=lg.device), pred]
         peak_p = P_c[torch.arange(lg.shape[0], device=lg.device), pred].clamp_min(1e-4)
 
-        # Global peak fallback moments on unlabeled regions
-        u_pk = peak_lg[unlab_t]
-        u_wp = peak_p[unlab_t]
+        stat_unlab = u_nonsup if open_mode == "eb_tmm" else unlab_t
+        u_pk = peak_lg[stat_unlab]
+        u_wp = peak_p[stat_unlab]
         g_mu = (u_wp * u_pk).sum() / u_wp.sum().clamp_min(1e-6)
         g_sig = ((u_wp * (u_pk - g_mu).pow(2)).sum() / u_wp.sum().clamp_min(1e-6)).clamp_min(1e-4).sqrt()
 
         mu = torch.full((C,), float(g_mu.item()), device=lg.device, dtype=lg.dtype)
         sig = torch.full((C,), float(g_sig.item()), device=lg.device, dtype=lg.dtype)
         for c in range(C):
-            mc = pred == c
-            if int(mc.sum().item()) >= 4:
+            mc = (pred == c) & (~sup_mask_t) if (open_mode == "eb_tmm" and sup_mask_t is not None) else (pred == c)
+            nc = int(mc.sum().item())
+            if nc >= 4:
                 wc = peak_p[mc]
                 lc = peak_lg[mc]
                 m_c = (wc * lc).sum() / wc.sum().clamp_min(1e-6)
                 s_c = ((wc * (lc - m_c).pow(2)).sum() / wc.sum().clamp_min(1e-6)).clamp_min(1e-4).sqrt()
-                mu[c] = m_c
-                sig[c] = s_c
+                if open_mode == "eb_tmm":
+                    alpha_eb = float(nc) / (float(nc) + float(eb_m0))
+                    mu[c] = alpha_eb * m_c + (1.0 - alpha_eb) * g_mu
+                    sig[c] = alpha_eb * s_c + (1.0 - alpha_eb) * g_sig
+                else:
+                    mu[c] = m_c
+                    sig[c] = s_c
 
         z = (peak_lg - mu[pred]) / sig[pred]
-        zv = z[unlab_t].float()
+        zv = z[stat_unlab].float()
         m0 = torch.tensor(-1.5, device=z.device)
         v0 = torch.tensor(1.0, device=z.device)
         pi0 = torch.tensor(0.3, device=z.device)
@@ -136,12 +147,11 @@ def build_clean_open_probs(
         p_unk = torch.sigmoid(ll0_a - ll1_a).unsqueeze(1)
         return torch.cat([P_c * (1.0 - p_unk), p_unk], dim=1)
 
-    if open_mode.startswith("cond_tmm_e"):
-        # Hybrid: prediction-conditioned Tail-GMM combined with mild energy floor (base q05)
-        P_t = build_clean_open_probs(Z, W_e, b_e, base_mask, base_y, unlab_t, "cond_tmm", scale, use_bias, gmm_iters)
-        q_str = "energy_q" + open_mode.replace("cond_tmm_e", "")
-        P_e = build_clean_open_probs(Z, W_e, b_e, base_mask, base_y, unlab_t, q_str, scale, use_bias, gmm_iters)
-        # Union unknown probability: region rejected if flagged by either relative tail OR absolute energy floor
+    if open_mode.startswith("cond_tmm_e") or open_mode.startswith("eb_tmm_e"):
+        base_tmm = "eb_tmm" if open_mode.startswith("eb_tmm_e") else "cond_tmm"
+        q_str = "energy_q" + open_mode.split("_e", 1)[1]
+        P_t = build_clean_open_probs(Z, W_e, b_e, base_mask, base_y, unlab_t, sup_mask_t, base_tmm, scale, use_bias, gmm_iters, eb_m0)
+        P_e = build_clean_open_probs(Z, W_e, b_e, base_mask, base_y, unlab_t, sup_mask_t, q_str, scale, use_bias, gmm_iters, eb_m0)
         p_unk = torch.maximum(P_t[:, -1:], P_e[:, -1:])
         P_c = F.softmax(lg, dim=1)
         return torch.cat([P_c * (1.0 - p_unk), p_unk], dim=1)
@@ -164,15 +174,28 @@ def run_clean_open_bridge(
     W_base: torch.Tensor,
     nb: int,
     nn_: int,
-    open_mode: str = "energy_q10",
-    lam_prox: float = 0.4,
+    open_mode: str = "eb_tmm",
+    lam_prox: float = 1.0,
+    lam_unk: float = 0.5,
+    unk_mode: str = "nov",
+    unk_q: float = 0.10,
+    init_estep_first: bool = True,
     use_bias: bool = False,
     scale: float = 12.0,
     n_rounds: int = 2,
     use_final_diff: bool = False,
     seed: int = 42,
 ):
-    """Unified Symmetric Spherical Proximal Open-Set Bridge (A -> B -> C)."""
+    """Unified Symmetric Spherical Proximal Open-Set Bridge (A -> B -> C).
+
+    Key mathematical properties:
+      - Starts E-step directly on verified W_ref (NO blind closed-set drift before bridging!).
+      - Support-clamped (C+1)-dim cross-scene mutual-kNN graph propagation finds diverse bridges (B)
+        and self-consistent open-set clutter (U_unk) jointly.
+      - M-step optimizes ONE unified (C+1)-class objective:
+          L_CE(Base + Support + Bridges) + lam_unk * L_unk(U_unk -> Unknown channel) + lam_prox * ||W - W_ref||_sph^2.
+        Because dL_unk/dl_k = +P(k|x_o) > 0 strictly, clutter repulsion NEVER pulls novel classes toward clutter.
+    """
     dev = Z.device
     W_nov_sup = torch.stack([F.normalize(p.mean(0), dim=-1) for p in sup_pools], dim=0)
     W_ref = torch.cat([W_base, W_nov_sup], dim=0).detach()
@@ -184,6 +207,7 @@ def run_clean_open_bridge(
         W = W_init.clone().detach().requires_grad_(True)
         b = (b_init.clone().detach() if b_init is not None else torch.zeros(C, device=dev)).requires_grad_(use_bias)
         br_idx, br_w, br_prob = [None] * nn_, [None] * nn_, [None] * nn_
+        unk_idx, unk_w, unk_prob, s_unk_val = None, None, None, 0.0
         if P_open is not None:
             cm = P_open.argmax(dim=1)
             for ci in range(nn_):
@@ -193,6 +217,17 @@ def run_clean_open_bridge(
                     br_idx[ci] = ii
                     br_w[ci] = w
                     br_prob[ci] = w / w.sum()
+            if lam_unk > 0.0 and open_mode != "none":
+                ui = torch.nonzero(br_cand_mask & (cm == C), as_tuple=False).squeeze(-1)
+                if ui.numel() >= 32:
+                    uw = P_open[ui, C].clamp(1e-4, 1.0)
+                    unk_idx = ui
+                    unk_w = uw
+                    unk_prob = uw / uw.sum()
+                    with torch.no_grad():
+                        b_cos = (Z[base_mask] * W_init[base_y]).sum(dim=-1)
+                        s_unk_val = float(scale * torch.quantile(b_cos, float(unk_q)).item())
+
         params = [W, b] if use_bias else [W]
         opt = torch.optim.Adam(params, lr=0.03)
         for _ in range(steps):
@@ -234,9 +269,21 @@ def run_clean_open_bridge(
             if use_bias:
                 loss = loss + 0.20 * (b * b).mean()
             if lam_prox > 0.0:
-                # Per-class symmetric proximal pull invariant to total class count C (30 vs 57 vs 19!)
-                # Normalized by fixed reference C_ref=30 so per-class gradient scale stays identical across benchmarks.
                 loss = loss + float(lam_prox) * (1.0 - (Wn * W_ref).sum(dim=-1)).sum() / 30.0
+            if unk_idx is not None:
+                k_u = min(256, unk_idx.numel())
+                sel_u = torch.multinomial(unk_prob, k_u, replacement=(unk_idx.numel() < 256))
+                xu = Z[unk_idx[sel_u]]
+                wu = unk_w[sel_u]
+                if unk_mode == "nov":
+                    lg_k = scale * (xu @ Wn[nb:].T) + (b[nb:] if use_bias else 0.0)
+                    y_unk = torch.full((k_u,), nn_, dtype=torch.long, device=dev)
+                else:
+                    lg_k = scale * (xu @ Wn.T) + (b if use_bias else 0.0)
+                    y_unk = torch.full((k_u,), C, dtype=torch.long, device=dev)
+                s_col = torch.full((k_u, 1), s_unk_val, device=dev, dtype=lg_k.dtype)
+                ce_u = F.cross_entropy(torch.cat([lg_k, s_col], dim=1), y_unk, reduction="none")
+                loss = loss + float(lam_unk) * ((ce_u * wu).sum() / wu.sum().clamp_min(1e-6))
             opt.zero_grad()
             loss.backward()
             opt.step()
@@ -244,14 +291,22 @@ def run_clean_open_bridge(
                 W.copy_(F.normalize(W, dim=-1))
         return F.normalize(W.detach(), dim=-1), b.detach()
 
-    W_e, b_e = _fit_mstep(None, W_ref, None, 120, seed)
-    for r_i in range(n_rounds):
-        P_op = build_clean_open_probs(Z, W_e, b_e, base_mask, base_y, unlab_t, open_mode=open_mode, scale=scale, use_bias=use_bias)
-        if r_i >= 1:
+    if init_estep_first:
+        W_e = W_ref.clone()
+        b_e = torch.zeros(C, device=dev)
+        for r_i in range(n_rounds):
+            P_op = build_clean_open_probs(Z, W_e, b_e, base_mask, base_y, unlab_t, sup_mask_t, open_mode=open_mode, scale=scale, use_bias=use_bias)
             P_op = support_clamped_open_diffuse(S_u10, P_op, u_idx, sup_u_pos, sup_u_y, alpha=0.80, iters=20)
-        W_e, b_e = _fit_mstep(P_op, W_e, b_e, 100, seed + r_i + 1)
+            W_e, b_e = _fit_mstep(P_op, W_e, b_e, 100, seed + r_i + 1)
+    else:
+        W_e, b_e = _fit_mstep(None, W_ref, None, 120, seed)
+        for r_i in range(n_rounds):
+            P_op = build_clean_open_probs(Z, W_e, b_e, base_mask, base_y, unlab_t, sup_mask_t, open_mode=open_mode, scale=scale, use_bias=use_bias)
+            if r_i >= 1:
+                P_op = support_clamped_open_diffuse(S_u10, P_op, u_idx, sup_u_pos, sup_u_y, alpha=0.80, iters=20)
+            W_e, b_e = _fit_mstep(P_op, W_e, b_e, 100, seed + r_i + 1)
 
-    P_fin = build_clean_open_probs(Z, W_e, b_e, base_mask, base_y, unlab_t, open_mode=open_mode, scale=scale, use_bias=use_bias)
+    P_fin = build_clean_open_probs(Z, W_e, b_e, base_mask, base_y, unlab_t, sup_mask_t, open_mode=open_mode, scale=scale, use_bias=use_bias)
     if use_final_diff:
         P_fin = support_clamped_open_diffuse(S_u10, P_fin, u_idx, sup_u_pos, sup_u_y, alpha=0.80, iters=20)
     p_out, w_out = decode_single_clean(P_fin, nb, nn_)
@@ -284,52 +339,96 @@ def run_benchmark(st: dict, shots: list, regis_seed: int, device: torch.device) 
         pa, wa = _decode_probs(F.softmax(12.0 * (rg["Z"] @ W_a.T), dim=1), nb)
         res["L1_M1_proto"] = evaluate_candidate(st, sup, "rg", pa, wa, "L1_M1_proto", device)
 
-        # Ladder 2: Symmetric Proximal Bridge ONLY (open_mode='none', no open-set rejection)
-        p_b, w_b, _ = run_clean_open_bridge(
-            rg["Z"], rg["S10"], rg["u_idx"], rg["unlab"], base_mask, base_y, sup_mask_t, pos_r, y_r,
-            st["base_pools"], sp_rg, st["W_base"], nb, nn_, open_mode="none", lam_prox=0.3, use_final_diff=False,
-        )
-        res["L2_bridge_only_nd"] = evaluate_candidate(st, sup, "rg", p_b, w_b, "L2_bridge_only_nd", device)
-
-        # Candidate A: Same-space Base-calibrated (C+1)-class energy threshold (ZERO GMM!)
-        for q_tag in ("energy_q05", "energy_q10", "energy_q15", "energy_q20"):
-            for lp in (0.2, 0.4):
-                p, w, _ = run_clean_open_bridge(
-                    rg["Z"], rg["S10"], rg["u_idx"], rg["unlab"], base_mask, base_y, sup_mask_t, pos_r, y_r,
-                    st["base_pools"], sp_rg, st["W_base"], nb, nn_, open_mode=q_tag, lam_prox=lp, use_final_diff=False,
-                )
-                res[f"A_{q_tag}_lp{lp}_nd"] = evaluate_candidate(st, sup, "rg", p, w, f"A_{q_tag}_lp{lp}_nd", device)
-
-        for q_tag in ("energy_q10", "energy_q15"):
+        # Ladder 2: Cross-Scene Bridge ONLY (open_mode='none', lam_unk=0, E-step-first on W_ref)
+        for lp, fd in ((0.5, False), (1.0, False), (1.0, True), (1.5, True)):
+            ftag = "df" if fd else "nd"
+            tag = f"L2_br_lp{lp}_{ftag}"
             p, w, _ = run_clean_open_bridge(
                 rg["Z"], rg["S10"], rg["u_idx"], rg["unlab"], base_mask, base_y, sup_mask_t, pos_r, y_r,
-                st["base_pools"], sp_rg, st["W_base"], nb, nn_, open_mode=q_tag, lam_prox=0.3, use_final_diff=True,
+                st["base_pools"], sp_rg, st["W_base"], nb, nn_,
+                open_mode="none", lam_prox=lp, lam_unk=0.0, use_final_diff=fd,
             )
-            res[f"A_{q_tag}_lp0.3_df"] = evaluate_candidate(st, sup, "rg", p, w, f"A_{q_tag}_lp0.3_df", device)
+            res[tag] = evaluate_candidate(st, sup, "rg", p, w, tag, device)
 
-        # Candidate B: Strictly prediction-conditioned linear Tail-GMM (fixes background tail bug!)
-        for lp in (0.0, 0.2, 0.4):
-            for fd in (False, True):
-                ftag = "df" if fd else "nd"
-                p, w, _ = run_clean_open_bridge(
-                    rg["Z"], rg["S10"], rg["u_idx"], rg["unlab"], base_mask, base_y, sup_mask_t, pos_r, y_r,
-                    st["base_pools"], sp_rg, st["W_base"], nb, nn_, open_mode="cond_tmm", lam_prox=lp, use_final_diff=fd,
-                )
-                res[f"B_condtmm_lp{lp}_{ftag}"] = evaluate_candidate(st, sup, "rg", p, w, f"B_condtmm_lp{lp}_{ftag}", device)
-
-        # Candidate C: Hybrid (prediction-conditioned Tail-GMM + base energy q05/q10 floor)
-        for om in ("cond_tmm_e05", "cond_tmm_e10"):
+        # V1: Pure Empirical-Bayes cond_tmm (no M-step clutter repulsion)
+        for lp, fd in ((0.5, False), (1.0, True)):
+            ftag = "df" if fd else "nd"
+            tag = f"V1_ebtmm_lu0_lp{lp}_{ftag}"
             p, w, _ = run_clean_open_bridge(
                 rg["Z"], rg["S10"], rg["u_idx"], rg["unlab"], base_mask, base_y, sup_mask_t, pos_r, y_r,
-                st["base_pools"], sp_rg, st["W_base"], nb, nn_, open_mode=om, lam_prox=0.3, use_final_diff=False,
+                st["base_pools"], sp_rg, st["W_base"], nb, nn_,
+                open_mode="eb_tmm", lam_prox=lp, lam_unk=0.0, use_final_diff=fd,
             )
-            res[f"C_{om}_lp0.3_nd"] = evaluate_candidate(st, sup, "rg", p, w, f"C_{om}_lp0.3_nd", device)
+            res[tag] = evaluate_candidate(st, sup, "rg", p, w, tag, device)
+
+        # V2: Unified (C+1) Open-Set Bridge: EB-cond_tmm + Unknown-channel Novel Clutter Rejection (unk_mode='nov')
+        for lu, lp, fd in (
+            (0.3, 0.5, False),
+            (0.5, 0.5, False),
+            (0.5, 1.0, False),
+            (0.5, 1.0, True),
+            (1.0, 1.0, False),
+            (1.0, 1.0, True),
+            (1.0, 1.5, True),
+        ):
+            ftag = "df" if fd else "nd"
+            tag = f"V2_eb_nov{lu}_lp{lp}_{ftag}"
+            p, w, _ = run_clean_open_bridge(
+                rg["Z"], rg["S10"], rg["u_idx"], rg["unlab"], base_mask, base_y, sup_mask_t, pos_r, y_r,
+                st["base_pools"], sp_rg, st["W_base"], nb, nn_,
+                open_mode="eb_tmm", lam_prox=lp, lam_unk=lu, unk_mode="nov", use_final_diff=fd,
+            )
+            res[tag] = evaluate_candidate(st, sup, "rg", p, w, tag, device)
+
+        # V3: Compare unk_mode='all' (repels Base+Novel equally on U_unk)
+        for fd in (False, True):
+            ftag = "df" if fd else "nd"
+            tag = f"V3_eb_all0.5_lp1.0_{ftag}"
+            p, w, _ = run_clean_open_bridge(
+                rg["Z"], rg["S10"], rg["u_idx"], rg["unlab"], base_mask, base_y, sup_mask_t, pos_r, y_r,
+                st["base_pools"], sp_rg, st["W_base"], nb, nn_,
+                open_mode="eb_tmm", lam_prox=1.0, lam_unk=0.5, unk_mode="all", use_final_diff=fd,
+            )
+            res[tag] = evaluate_candidate(st, sup, "rg", p, w, tag, device)
+
+        # V4: ZERO-GMM Base-Calibrated Energy (energy_q10) + Unknown-channel Novel Clutter Rejection
+        for lu, lp, fd in ((0.5, 1.0, False), (0.5, 1.0, True), (1.0, 1.0, True)):
+            ftag = "df" if fd else "nd"
+            tag = f"V4_eq10_nov{lu}_lp{lp}_{ftag}"
+            p, w, _ = run_clean_open_bridge(
+                rg["Z"], rg["S10"], rg["u_idx"], rg["unlab"], base_mask, base_y, sup_mask_t, pos_r, y_r,
+                st["base_pools"], sp_rg, st["W_base"], nb, nn_,
+                open_mode="energy_q10", lam_prox=lp, lam_unk=lu, unk_mode="nov", use_final_diff=fd,
+            )
+            res[tag] = evaluate_candidate(st, sup, "rg", p, w, tag, device)
+
+        # V5: Hybrid EB-cond_tmm + base energy q05 floor + Unknown-channel Novel Clutter Rejection
+        for lu, lp, fd in ((0.5, 1.0, False), (0.5, 1.0, True)):
+            ftag = "df" if fd else "nd"
+            tag = f"V5_ebe05_nov{lu}_lp{lp}_{ftag}"
+            p, w, _ = run_clean_open_bridge(
+                rg["Z"], rg["S10"], rg["u_idx"], rg["unlab"], base_mask, base_y, sup_mask_t, pos_r, y_r,
+                st["base_pools"], sp_rg, st["W_base"], nb, nn_,
+                open_mode="eb_tmm_e05", lam_prox=lp, lam_unk=lu, unk_mode="nov", use_final_diff=fd,
+            )
+            res[tag] = evaluate_candidate(st, sup, "rg", p, w, tag, device)
 
         out[f"{k_shot}shot"] = res
     return out
 
 
-def export_pt(st: dict, k_shot: int, regis_seed: int, open_mode: str, lam_prox: float, use_final_diff: bool, out_pt: str, device: torch.device):
+def export_pt(
+    st: dict,
+    k_shot: int,
+    regis_seed: int,
+    open_mode: str,
+    lam_prox: float,
+    lam_unk: float,
+    unk_mode: str,
+    use_final_diff: bool,
+    out_pt: str,
+    device: torch.device,
+):
     """Exports exact voxel-level compact .pt pseudo-labels {scene: (int8 vp, float16 vw)} for Stage-2 training."""
     nb, nn_ = st["num_base"], st["num_novel"]
     rg = st["rg"]
@@ -352,9 +451,9 @@ def export_pt(st: dict, k_shot: int, regis_seed: int, open_mode: str, lam_prox: 
         p_out, w_out, _ = run_clean_open_bridge(
             rg["Z"], rg["S10"], rg["u_idx"], rg["unlab"], base_mask, base_y, sup_mask_t, pos_r, y_r,
             st["base_pools"], sp_rg, st["W_base"], nb, nn_,
-            open_mode=open_mode, lam_prox=lam_prox, use_final_diff=use_final_diff,
+            open_mode=open_mode, lam_prox=lam_prox, lam_unk=lam_unk, unk_mode=unk_mode, use_final_diff=use_final_diff,
         )
-    evaluate_candidate(st, sup, "rg", p_out, w_out, f"EXPORT_{open_mode}_lp{lam_prox}", device)
+    evaluate_candidate(st, sup, "rg", p_out, w_out, f"EXPORT_{open_mode}_lp{lam_prox}_lu{lam_unk}", device)
     os.makedirs(os.path.dirname(out_pt), exist_ok=True)
     pt_dict = {}
     pack = st["pack"]
@@ -378,8 +477,10 @@ def main():
     ap.add_argument("--shots", default="5,1")
     ap.add_argument("--regis-seed", type=int, default=10)
     ap.add_argument("--export-pt", default="")
-    ap.add_argument("--open-mode", default="energy_q10")
-    ap.add_argument("--lam-prox", type=float, default=0.3)
+    ap.add_argument("--open-mode", default="eb_tmm")
+    ap.add_argument("--lam-prox", type=float, default=1.0)
+    ap.add_argument("--lam-unk", type=float, default=0.5)
+    ap.add_argument("--unk-mode", default="nov", choices=["nov", "all"])
     ap.add_argument("--use-final-diff", action="store_true")
     ap.add_argument("--out-json", default="")
     ap.add_argument("--gpu", type=int, default=0)
@@ -393,7 +494,7 @@ def main():
 
     if args.export_pt:
         k = int(args.shots.split(",")[0].strip())
-        export_pt(st, k, args.regis_seed, args.open_mode, args.lam_prox, args.use_final_diff, args.export_pt, device)
+        export_pt(st, k, args.regis_seed, args.open_mode, args.lam_prox, args.lam_unk, args.unk_mode, args.use_final_diff, args.export_pt, device)
         return
 
     shots = [int(x.strip()) for x in args.shots.split(",")]
