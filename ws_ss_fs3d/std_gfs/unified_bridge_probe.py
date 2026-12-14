@@ -111,7 +111,8 @@ def build_dataset_state(dataset: str, data_root: str, cache_dir: str, pack_path:
         sp_raw_l.append(torch.from_numpy(p["zs_raw"].astype(np.float32)))
         sp_sc_l.append(torch.full((nsp,), rm_id, dtype=torch.long))
         sp_vox_l.append(p["sp_sizes"].astype(np.int64))
-        sp_b_l.append(p["sp_base"].astype(np.int16))
+        sp_b_arr = p["sp_base"] if "sp_base" in p else p["r_base"][p["r_sp"]]
+        sp_b_l.append(sp_b_arr.astype(np.int16))
         sp_offs.append(sp_offs[-1] + nsp)
 
         rg_z_l.append(torch.from_numpy(p["z_r"].astype(np.float32)))
