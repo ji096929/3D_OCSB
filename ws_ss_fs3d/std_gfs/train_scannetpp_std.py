@@ -615,41 +615,50 @@ def evaluate_scpp_official(
     rank: int = 0,
     world_size: int = 1,
 ) -> dict:
-    """Exact official GFSSemSegTester fragment inference on all 50 full-res ScanNet++ val rooms (OOM-safe, DDP-sharded)."""
+    """Exact official GFSSemSegTester fragment inference on all 50 full-res ScanNet++ val rooms (OOM-safe, prefetched)."""
+    from concurrent.futures import ThreadPoolExecutor
+
     raw_m = model.module if isinstance(model, DDP) else model
     raw_m.eval()
     torch.cuda.empty_cache()
     num_cls = NUM_BASE + NUM_NOVEL
     conf_mat = np.zeros((num_cls, num_cls), dtype=np.int64)
     t0 = time.time()
-    for idx in range(rank, len(test_dataset), world_size):
-        data_dict = test_dataset[idx]
-        fragment_list = data_dict.pop("fragment_list")
-        segment = data_dict.pop("segment")
-        # Keep large room prediction accumulator on CPU to prevent spconv OOM on huge ScanNet++ rooms
-        pred = torch.zeros((segment.size, num_cls), dtype=torch.float32)
-        for frag in fragment_list:
-            inp = collate_fn([frag])
-            for k, v in inp.items():
-                if isinstance(v, torch.Tensor):
-                    inp[k] = v.to(device, non_blocking=True)
-            idx_part = inp["index"].cpu()
-            # Official GFSSemSegTester runs full-room inference in pure fp32 (fp16 autocast breaks spconv implicit_gemm on huge rooms)
-            lg = raw_m(inp)["seg_logits"]
-            p_part = F.softmax(lg.float(), dim=-1).cpu()
-            pred[idx_part] += p_part
-            del inp, lg, p_part
-        pred_cls = pred.argmax(dim=1).numpy().astype(np.int64)
-        del pred
-        torch.cuda.empty_cache()
-        if "origin_segment" in data_dict:
-            pred_cls = pred_cls[data_dict["inverse"]]
-            segment = data_dict["origin_segment"]
-        valid = (segment >= 0) & (segment < num_cls)
-        if valid.any():
-            g = segment[valid].astype(np.int64)
-            p = pred_cls[valid]
-            conf_mat += np.bincount(g * num_cls + p, minlength=num_cls * num_cls).reshape(num_cls, num_cls)
+    indices = list(range(rank, len(test_dataset), world_size))
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        futs = [ex.submit(test_dataset.__getitem__, idx) for idx in indices[:2]]
+        next_sub = 2
+        for _ in range(len(indices)):
+            data_dict = futs.pop(0).result()
+            if next_sub < len(indices):
+                futs.append(ex.submit(test_dataset.__getitem__, indices[next_sub]))
+                next_sub += 1
+            fragment_list = data_dict.pop("fragment_list")
+            segment = data_dict.pop("segment")
+            # Keep large room prediction accumulator on CPU to prevent spconv OOM on huge ScanNet++ rooms
+            pred = torch.zeros((segment.size, num_cls), dtype=torch.float32)
+            for frag in fragment_list:
+                inp = collate_fn([frag])
+                for k, v in inp.items():
+                    if isinstance(v, torch.Tensor):
+                        inp[k] = v.to(device, non_blocking=True)
+                idx_part = inp["index"].cpu().long()
+                # Official GFSSemSegTester runs full-room inference in pure fp32 (fp16 autocast breaks spconv implicit_gemm on huge rooms)
+                lg = raw_m(inp)["seg_logits"]
+                p_part = F.softmax(lg.float(), dim=-1).cpu()
+                pred.index_add_(0, idx_part, p_part)
+                del inp, lg, p_part
+            pred_cls = pred.argmax(dim=1).numpy().astype(np.int64)
+            del pred
+            torch.cuda.empty_cache()
+            if "origin_segment" in data_dict:
+                pred_cls = pred_cls[data_dict["inverse"]]
+                segment = data_dict["origin_segment"]
+            valid = (segment >= 0) & (segment < num_cls)
+            if valid.any():
+                g = segment[valid].astype(np.int64)
+                p = pred_cls[valid]
+                conf_mat += np.bincount(g * num_cls + p, minlength=num_cls * num_cls).reshape(num_cls, num_cls)
 
     if is_ddp:
         cm_t = torch.from_numpy(conf_mat).to(device)
