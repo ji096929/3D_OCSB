@@ -144,6 +144,7 @@ def run_unified_prox_oab_sr(
     gamma: float = 3.0,
     alpha: float = 0.80,
     n_em_rounds: int = 2,
+    use_abs_diff: bool = False,
     use_inv_sqrt_damp: bool = True,
     seed: int = 42,
 ):
@@ -190,8 +191,10 @@ def run_unified_prox_oab_sr(
         p_oab = np.where(val_np & (raw_o >= num_base), raw_o - num_base, -1).astype(np.int32)
         w_oab = np.where(p_oab >= 0, P_diff[np.arange(len(p_oab)), np.clip(raw_o, 0, num_base + num_novel - 1)].numpy(), 0.0).astype(np.float32)
 
-        P_open = build_tail_gmm_open_set_probs(lg_e, val_t & unlab_t).cpu()
-        p_gmm, w_gmm = decode_open_map(P_open, val_np, vox_np, num_base, num_novel, use_inv_sqrt_damp=use_inv_sqrt_damp)
+        P_open = build_tail_gmm_open_set_probs(lg_e, val_t & unlab_t)
+        if use_abs_diff:
+            P_open = _diff(P_open)
+        p_gmm, w_gmm = decode_open_map(P_open.cpu(), val_np, vox_np, num_base, num_novel, use_inv_sqrt_damp=use_inv_sqrt_damp)
 
     return p_gmm, w_gmm, p_oab, w_oab, W_e
 
@@ -304,6 +307,7 @@ def run_unified_osem(
     gamma: float = 3.0,
     alpha: float = 0.80,
     n_em_rounds: int = 2,
+    use_abs_diff: bool = False,
     use_inv_sqrt_damp: bool = True,
     seed: int = 42,
 ):
@@ -345,8 +349,10 @@ def run_unified_osem(
         p_oab = np.where(val_np & (raw_o >= num_base), raw_o - num_base, -1).astype(np.int32)
         w_oab = np.where(p_oab >= 0, P_diff[np.arange(len(p_oab)), np.clip(raw_o, 0, num_base + num_novel - 1)].numpy(), 0.0).astype(np.float32)
 
-        P_open = build_tail_gmm_open_set_probs(lg_e, val_t & unlab_t).cpu()
-        p_gmm, w_gmm = decode_open_map(P_open, val_np, vox_np, num_base, num_novel, use_inv_sqrt_damp=use_inv_sqrt_damp)
+        P_open = build_tail_gmm_open_set_probs(lg_e, val_t & unlab_t)
+        if use_abs_diff:
+            P_open = _diff(P_open)
+        p_gmm, w_gmm = decode_open_map(P_open.cpu(), val_np, vox_np, num_base, num_novel, use_inv_sqrt_damp=use_inv_sqrt_damp)
 
     return p_gmm, w_gmm, p_oab, w_oab, (W_e, b_e)
 
@@ -364,6 +370,7 @@ def main():
     ap.add_argument("--regis-seed", type=int, default=10)
     ap.add_argument("--shots", default="5,1")
     ap.add_argument("--algo", default="osem", choices=["osem", "prox"])
+    ap.add_argument("--use-abs-diff", action="store_true")
     ap.add_argument("--lam-prox", type=float, default=1.0)
     ap.add_argument("--export-root", default="")
     ap.add_argument("--export-pt-dir", default="")
@@ -436,9 +443,9 @@ def main():
         if args.algo == "osem":
             p_gmm, w_gmm, p_oab, w_oab, _ = run_unified_osem(
                 Z_u, val1_t, vox_np, sc_u, unlab_t, base_pools, sup_mixed,
-                S_unlab=S_u10, u_idx=u_idx, seed=42,
+                S_unlab=S_u10, u_idx=u_idx, use_abs_diff=args.use_abs_diff, seed=42,
             )
-            tag_algo = "osem"
+            tag_algo = "osem_ad" if args.use_abs_diff else "osem"
         else:
             p_gmm, w_gmm, p_oab, w_oab, _ = run_unified_prox_oab_sr(
                 Z_u, val1_t, vox_np, sc_u, unlab_t, base_pools, sup_mixed,
