@@ -114,6 +114,7 @@ def build_clean_open_probs(
         mu = torch.full((C,), float(g_mu.item()), device=lg.device, dtype=lg.dtype)
         sig = torch.full((C,), float(g_sig.item()), device=lg.device, dtype=lg.dtype)
         for c in range(C):
+            # Exclude memorized support regions from class moments; Base regions naturally belong to Base classes.
             mc = (pred == c) & (~sup_mask_t) if (open_mode == "eb_tmm" and sup_mask_t is not None) else (pred == c)
             nc = int(mc.sum().item())
             if nc >= 4:
@@ -190,12 +191,13 @@ def run_clean_open_bridge(
     """Unified Symmetric Spherical Proximal Open-Set Bridge (A -> B -> C).
 
     Key mathematical properties:
-      - Starts E-step directly on verified W_ref (NO blind closed-set drift before bridging!).
+      - Starts E-step directly on verified W_ref (NO blind closed-set drift before bridging).
       - Support-clamped (C+1)-dim cross-scene mutual-kNN graph propagation finds diverse bridges (B)
         and self-consistent open-set clutter (U_unk) jointly.
-      - M-step optimizes ONE unified (C+1)-class objective:
-          L_CE(Base + Support + Bridges) + lam_unk * L_unk(U_unk -> Unknown channel) + lam_prox * ||W - W_ref||_sph^2.
-        Because dL_unk/dl_k = +P(k|x_o) > 0 strictly, clutter repulsion NEVER pulls novel classes toward clutter.
+      - M-step optimizes C-way balanced CE on (Base + Support + Bridges) jointly with (C+1)-way
+        unknown-channel clutter rejection on E-step U_unk (dL_unk/dl_k = +P(k|x_o) > 0 strictly,
+        so clutter repulsion never pulls novel classes toward clutter) and C-invariant symmetric
+        spherical proximal regularization lam_prox * mean_k(1 - W_k^T W_k^ref).
     """
     dev = Z.device
     W_nov_sup = torch.stack([F.normalize(p.mean(0), dim=-1) for p in sup_pools], dim=0)
@@ -274,7 +276,8 @@ def run_clean_open_bridge(
             if use_bias:
                 loss = loss + 0.20 * (b * b).mean()
             if lam_prox > 0.0:
-                loss = loss + float(lam_prox) * (1.0 - (Wn * W_ref).sum(dim=-1)).sum() / 30.0
+                # Exact C-invariant mean spherical proximal pull (matches 1/C scaling of class-balanced CE).
+                loss = loss + float(lam_prox) * (1.0 - (Wn * W_ref).sum(dim=-1)).mean()
             if unk_idx is not None:
                 k_u = min(256, unk_idx.numel())
                 sel_u = torch.multinomial(unk_prob, k_u, replacement=(unk_idx.numel() < 256))
@@ -345,7 +348,7 @@ def run_benchmark(st: dict, shots: list, regis_seed: int, device: torch.device) 
         res["L1_M1_proto"] = evaluate_candidate(st, sup, "rg", pa, wa, "L1_M1_proto", device)
 
         # Ladder 2: Cross-Scene Bridge ONLY (open_mode='none', lam_unk=0, E-step-first on W_ref)
-        for lp in (0.5, 0.8, 1.0):
+        for lp in (1.0, 1.2):
             tag = f"L2_br_lp{lp}_nd"
             p, w, _ = run_clean_open_bridge(
                 rg["Z"], rg["S10"], rg["u_idx"], rg["unlab"], base_mask, base_y, sup_mask_t, pos_r, y_r,
@@ -354,60 +357,13 @@ def run_benchmark(st: dict, shots: list, regis_seed: int, device: torch.device) 
             )
             res[tag] = evaluate_candidate(st, sup, "rg", p, w, tag, device)
 
-        # Group A: Symmetric (C+1) Open-Set Bridge (unk_mode='all', eb_tmm) sweep around V3 breakthrough
-        for lu, lp, fd in (
-            (0.20, 0.5, False),
-            (0.35, 0.5, False),
-            (0.35, 0.8, False),
-            (0.50, 0.8, False),
-            (0.50, 1.0, False),
-            (0.35, 0.8, True),
-            (0.50, 1.0, True),
-        ):
-            ftag = "df" if fd else "nd"
-            tag = f"A_eb_lu{lu}_lp{lp}_{ftag}"
+        # Final C-invariant Gate-1 Lock-In Check (unk_mode='all', eb_tmm, pos_c1=False, use_final_diff=False)
+        for lu, lp in ((0.35, 1.0), (0.35, 1.2), (0.50, 1.0), (0.50, 1.2), (0.50, 1.5)):
+            tag = f"A_eb_lu{lu}_lp{lp}_nd"
             p, w, _ = run_clean_open_bridge(
                 rg["Z"], rg["S10"], rg["u_idx"], rg["unlab"], base_mask, base_y, sup_mask_t, pos_r, y_r,
                 st["base_pools"], sp_rg, st["W_base"], nb, nn_,
-                open_mode="eb_tmm", lam_prox=lp, lam_unk=lu, unk_mode="all", pos_c1=False, use_final_diff=fd,
-            )
-            res[tag] = evaluate_candidate(st, sup, "rg", p, w, tag, device)
-
-        # Group U: Fully Unified Single (C+1)-Class CE on BOTH known positives AND unknown clutter (pos_c1=True)
-        for lu, lp, fd in ((0.35, 0.8, False), (0.50, 1.0, False), (0.35, 0.8, True)):
-            ftag = "df" if fd else "nd"
-            tag = f"U_eb_lu{lu}_lp{lp}_{ftag}"
-            p, w, _ = run_clean_open_bridge(
-                rg["Z"], rg["S10"], rg["u_idx"], rg["unlab"], base_mask, base_y, sup_mask_t, pos_r, y_r,
-                st["base_pools"], sp_rg, st["W_base"], nb, nn_,
-                open_mode="eb_tmm", lam_prox=lp, lam_unk=lu, unk_mode="all", pos_c1=True, use_final_diff=fd,
-            )
-            res[tag] = evaluate_candidate(st, sup, "rg", p, w, tag, device)
-
-        # Group H: Hybrid EB-tmm + mild energy floor (e05/e10) with symmetric unk_mode='all'
-        for om, lu, lp, pc1 in (
-            ("eb_tmm_e05", 0.35, 0.8, False),
-            ("eb_tmm_e05", 0.50, 1.0, False),
-            ("eb_tmm_e10", 0.35, 0.8, False),
-            ("eb_tmm_e05", 0.35, 0.8, True),
-        ):
-            ptag = "_pc1" if pc1 else ""
-            tag = f"H_{om.replace('eb_tmm_', '')}_lu{lu}_lp{lp}{ptag}"
-            p, w, _ = run_clean_open_bridge(
-                rg["Z"], rg["S10"], rg["u_idx"], rg["unlab"], base_mask, base_y, sup_mask_t, pos_r, y_r,
-                st["base_pools"], sp_rg, st["W_base"], nb, nn_,
-                open_mode=om, lam_prox=lp, lam_unk=lu, unk_mode="all", pos_c1=pc1, use_final_diff=False,
-            )
-            res[tag] = evaluate_candidate(st, sup, "rg", p, w, tag, device)
-
-        # Group E: ZERO-GMM pure energy (energy_q10/q15) with symmetric unk_mode='all'
-        for om, pc1 in (("energy_q10", False), ("energy_q15", False), ("energy_q10", True)):
-            ptag = "_pc1" if pc1 else ""
-            tag = f"E_{om.replace('energy_', '')}_lu0.5_lp1.0{ptag}"
-            p, w, _ = run_clean_open_bridge(
-                rg["Z"], rg["S10"], rg["u_idx"], rg["unlab"], base_mask, base_y, sup_mask_t, pos_r, y_r,
-                st["base_pools"], sp_rg, st["W_base"], nb, nn_,
-                open_mode=om, lam_prox=1.0, lam_unk=0.5, unk_mode="all", pos_c1=pc1, use_final_diff=False,
+                open_mode="eb_tmm", lam_prox=lp, lam_unk=lu, unk_mode="all", pos_c1=False, use_final_diff=False,
             )
             res[tag] = evaluate_candidate(st, sup, "rg", p, w, tag, device)
 
@@ -453,8 +409,15 @@ def export_pt(
             open_mode=open_mode, lam_prox=lam_prox, lam_unk=lam_unk, unk_mode=unk_mode,
             pos_c1=pos_c1, use_final_diff=use_final_diff,
         )
+    assert nb + nn_ <= 127, f"int8 pseudo-label storage requires C <= 127, got {nb + nn_}"
+    # Strictly mask pseudo-labels to unlabeled non-support regions (1-to-1 parity with evaluate_candidate).
+    valid_unlab_mask = (rg["base"] < 0) & (~sup["rg"]["mask"])
+    p_out = np.where(valid_unlab_mask, p_out, -1).astype(np.int32)
+    w_out = np.where(valid_unlab_mask & (p_out >= 0), w_out, 0.0).astype(np.float32)
     evaluate_candidate(st, sup, "rg", p_out, w_out, f"EXPORT_{open_mode}_lp{lam_prox}_lu{lam_unk}", device)
-    os.makedirs(os.path.dirname(out_pt), exist_ok=True)
+    parent = os.path.dirname(out_pt)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     pt_dict = {}
     pack = st["pack"]
     offs = rg["offs"]
@@ -500,7 +463,9 @@ def main():
 
     shots = [int(x.strip()) for x in args.shots.split(",")]
     res = {args.dataset: run_benchmark(st, shots, args.regis_seed, device)}
-    os.makedirs(os.path.dirname(args.out_json), exist_ok=True)
+    out_parent = os.path.dirname(args.out_json)
+    if out_parent:
+        os.makedirs(out_parent, exist_ok=True)
     with open(args.out_json, "w", encoding="utf-8") as f:
         json.dump(res, f, indent=2)
     print(f"\n[SAVED] {args.out_json}", flush=True)
