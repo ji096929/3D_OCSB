@@ -43,7 +43,7 @@ from ws_ss_fs3d.obj_gfs.edge_cutter import (  # noqa: E402
     train_boundary_cutter,
 )
 from ws_ss_fs3d.obj_gfs.manifold_prop import build_cross_scene_mutual_knn  # noqa: E402
-from ws_ss_fs3d.std_gfs.unified_prox_oab import run_unified_prox_oab_sr  # noqa: E402
+from ws_ss_fs3d.std_gfs.unified_prox_oab import run_unified_osem, run_unified_prox_oab_sr  # noqa: E402
 
 
 BASE_NAMES = list(CLASS_LABELS_BASE)
@@ -457,6 +457,7 @@ def main():
     ap.add_argument("--pack-path", default="/tmp/jh_ssd/sc200_packs/sc200_semgeom_t65.pt")
     ap.add_argument("--regis-seed", type=int, default=10)
     ap.add_argument("--shots", default="5,1")
+    ap.add_argument("--algo", default="osem", choices=["osem", "prox"])
     ap.add_argument("--lam-prox", type=float, default=1.0)
     ap.add_argument("--export-pl-root", default="")
     ap.add_argument("--out-json", required=True)
@@ -580,27 +581,38 @@ def main():
             p3, w3 = _proto_decode(Z_rg, W_b_wh, sup_m1)
             res_k["P3_m1_proto"] = eval_sc200_fast(p3, w3, rg_unk, rg_nov, "P3_m1_proto")
 
-        p_sg, w_sg, p_so, w_so, _ = run_unified_prox_oab_sr(
-            Z_sp_wh, sp_val_t, sp_vox_np, sp_sc_u, sp_unlab_t, base_pools_wh, sup_sp_wh,
-            S_unlab=S_sp_u10, u_idx=sp_u_idx, lam_prox=args.lam_prox, seed=42,
-        )
-        res_k["PX_sp_oab"] = eval_sc200_fast(p_so, w_so, sp_unk, sp_nov, "PX_sp_oab")
-        res_k["PX_sp_gmm"] = eval_sc200_fast(p_sg, w_sg, sp_unk, sp_nov, "PX_sp_gmm")
-
-        p_mg, w_mg, p_mo, w_mo, _ = run_unified_prox_oab_sr(
-            Z_rg, rg_val_t, rg_vox_np, rg_sc_u, rg_unlab_t, base_pools_wh, sup_m1,
-            S_unlab=S_rg_u10, u_idx=rg_u_idx, lam_prox=args.lam_prox, seed=42,
-        )
-        res_k["PX_m1_oab"] = eval_sc200_fast(p_mo, w_mo, rg_unk, rg_nov, "PX_m1_oab")
-        res_k["PX_m1_gmm"] = eval_sc200_fast(p_mg, w_mg, rg_unk, rg_nov, "PX_m1_gmm")
+        if args.algo == "osem":
+            p_sg, w_sg, p_so, w_so, _ = run_unified_osem(
+                Z_sp_wh, sp_val_t, sp_vox_np, sp_sc_u, sp_unlab_t, base_pools_wh, sup_sp_wh,
+                S_unlab=S_sp_u10, u_idx=sp_u_idx, seed=42,
+            )
+            p_mg, w_mg, p_mo, w_mo, _ = run_unified_osem(
+                Z_rg, rg_val_t, rg_vox_np, rg_sc_u, rg_unlab_t, base_pools_wh, sup_m1,
+                S_unlab=S_rg_u10, u_idx=rg_u_idx, seed=42,
+            )
+            tag_a = "osem"
+        else:
+            p_sg, w_sg, p_so, w_so, _ = run_unified_prox_oab_sr(
+                Z_sp_wh, sp_val_t, sp_vox_np, sp_sc_u, sp_unlab_t, base_pools_wh, sup_sp_wh,
+                S_unlab=S_sp_u10, u_idx=sp_u_idx, lam_prox=args.lam_prox, seed=42,
+            )
+            p_mg, w_mg, p_mo, w_mo, _ = run_unified_prox_oab_sr(
+                Z_rg, rg_val_t, rg_vox_np, rg_sc_u, rg_unlab_t, base_pools_wh, sup_m1,
+                S_unlab=S_rg_u10, u_idx=rg_u_idx, lam_prox=args.lam_prox, seed=42,
+            )
+            tag_a = f"px{args.lam_prox:g}"
+        res_k["sp_oab"] = eval_sc200_fast(p_so, w_so, sp_unk, sp_nov, f"{tag_a}_sp_oab")
+        res_k["sp_gmm"] = eval_sc200_fast(p_sg, w_sg, sp_unk, sp_nov, f"{tag_a}_sp_gmm")
+        res_k["m1_oab"] = eval_sc200_fast(p_mo, w_mo, rg_unk, rg_nov, f"{tag_a}_m1_oab")
+        res_k["m1_gmm"] = eval_sc200_fast(p_mg, w_mg, rg_unk, rg_nov, f"{tag_a}_m1_gmm")
         all_res[f"{k_shot}shot"] = res_k
 
         if args.export_pl_root:
             tag_base = f"pl_{k_shot}s_r{args.regis_seed}"
             export_sc200_pl_pt(p3, w3, pack, scenes, rg_offs, True, os.path.join(args.export_pl_root, f"{tag_base}_p3_m1_proto.pt"))
-            export_sc200_pl_pt(p_mo, w_mo, pack, scenes, rg_offs, True, os.path.join(args.export_pl_root, f"{tag_base}_px{args.lam_prox:g}_m1_oab.pt"))
-            export_sc200_pl_pt(p_mg, w_mg, pack, scenes, rg_offs, True, os.path.join(args.export_pl_root, f"{tag_base}_px{args.lam_prox:g}_m1_gmm.pt"))
-            export_sc200_pl_pt(p_sg, w_sg, pack, scenes, sp_offs, False, os.path.join(args.export_pl_root, f"{tag_base}_px{args.lam_prox:g}_sp_gmm.pt"))
+            export_sc200_pl_pt(p_mo, w_mo, pack, scenes, rg_offs, True, os.path.join(args.export_pl_root, f"{tag_base}_{tag_a}_m1_oab.pt"))
+            export_sc200_pl_pt(p_mg, w_mg, pack, scenes, rg_offs, True, os.path.join(args.export_pl_root, f"{tag_base}_{tag_a}_m1_gmm.pt"))
+            export_sc200_pl_pt(p_sg, w_sg, pack, scenes, sp_offs, False, os.path.join(args.export_pl_root, f"{tag_base}_{tag_a}_sp_gmm.pt"))
 
     os.makedirs(os.path.dirname(args.out_json), exist_ok=True)
     with open(args.out_json, "w", encoding="utf-8") as f:

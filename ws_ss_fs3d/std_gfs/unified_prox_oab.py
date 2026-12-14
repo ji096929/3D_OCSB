@@ -196,6 +196,161 @@ def run_unified_prox_oab_sr(
     return p_gmm, w_gmm, p_oab, w_oab, W_e
 
 
+def fit_osem_bridge_head(
+    base_pools: list,
+    sup_pools: list,
+    Z_u: torch.Tensor,
+    P_open: torch.Tensor,
+    val_t: torch.Tensor,
+    unlab_t: torch.Tensor,
+    W_init: torch.Tensor = None,
+    b_init: torch.Tensor = None,
+    scale: float = 12.0,
+    steps: int = 160,
+    lr: float = 0.05,
+    b_reg: float = 0.20,
+    max_br_w: float = 32.0,
+    min_sup_w: float = 32.0,
+    seed: int = 42,
+):
+    """Confidence-capped Open-Set EM M-step with exact 64/64 Base-Novel class balance and ZERO noise inflation.
+
+    Bridges are selected strictly by (C+1)-class open-set MAP (novel class beats all Base, other Novel, AND Unknown
+    clutter p_unk). Each bridge carries its true open-set weight P_open[c]*(1-p_unk) in (0, 1] without inflating
+    uncertain clutter up to 32.0; remaining class weight (64.0 - sum(bw)) stays on verified K-shot support regions.
+    """
+    dev = Z_u.device
+    torch.manual_seed(seed)
+    n_b, n_n = len(base_pools), len(sup_pools)
+    C = n_b + n_n
+    if W_init is None:
+        mus = [F.normalize(p.mean(0), dim=-1) for p in base_pools] + [F.normalize(p.mean(0), dim=-1) for p in sup_pools]
+        W = torch.stack(mus, dim=0).clone().detach().requires_grad_(True)
+        b = torch.zeros(C, device=dev, requires_grad=True)
+    else:
+        W = W_init.clone().detach().requires_grad_(True)
+        b = b_init.clone().detach().requires_grad_(True)
+
+    br_idx, br_w, br_prob = [None] * n_n, [None] * n_n, [None] * n_n
+    if P_open is not None:
+        cm = P_open.argmax(dim=1)
+        mass_known = (1.0 - P_open[:, -1]).clamp(0.0, 1.0)
+        cand = val_t & unlab_t
+        for ci in range(n_n):
+            ii = torch.nonzero(cand & (cm == (n_b + ci)), as_tuple=False).squeeze(-1)
+            if ii.numel() >= 4:
+                w = (P_open[ii, n_b + ci] * mass_known[ii]).clamp(min=1e-4, max=1.0)
+                br_idx[ci] = ii
+                br_w[ci] = w
+                br_prob[ci] = w / w.sum()
+
+    opt = torch.optim.AdamW([W, b], lr=lr, weight_decay=1e-2)
+    for _ in range(steps):
+        xs, ys, ws = [], [], []
+        for ci in range(n_b):
+            pl = base_pools[ci]
+            k1 = min(64, pl.shape[0])
+            xs.append(pl[torch.randint(0, pl.shape[0], (k1,), device=dev)])
+            ys.append(torch.full((k1,), ci, dtype=torch.long, device=dev))
+            ws.append(torch.full((k1,), 64.0 / float(k1), device=dev))
+        for ci in range(n_n):
+            pl = sup_pools[ci]
+            if br_idx[ci] is not None:
+                n_av = br_idx[ci].numel()
+                k_br = min(32, n_av)
+                sel = torch.multinomial(br_prob[ci], k_br, replacement=(n_av < 32))
+                bw = br_w[ci][sel]
+                bw_sum = float(bw.sum().item())
+                if bw_sum > max_br_w:
+                    bw = bw * (max_br_w / bw_sum)
+                    bw_sum = max_br_w
+                sup_tot = max(min_sup_w, 64.0 - bw_sum)
+                k_sup = min(32, pl.shape[0])
+                xs.append(pl[torch.randint(0, pl.shape[0], (k_sup,), device=dev)])
+                ys.append(torch.full((k_sup,), n_b + ci, dtype=torch.long, device=dev))
+                ws.append(torch.full((k_sup,), sup_tot / float(k_sup), device=dev))
+                xs.append(Z_u[br_idx[ci][sel]])
+                ys.append(torch.full((k_br,), n_b + ci, dtype=torch.long, device=dev))
+                ws.append(bw)
+            else:
+                k1 = min(64, pl.shape[0])
+                xs.append(pl[torch.randint(0, pl.shape[0], (k1,), device=dev)])
+                ys.append(torch.full((k1,), n_b + ci, dtype=torch.long, device=dev))
+                ws.append(torch.full((k1,), 64.0 / float(k1), device=dev))
+        xb = torch.cat(xs, 0)
+        yb = torch.cat(ys, 0)
+        wb = torch.cat(ws, 0)
+        Wn = F.normalize(W, dim=-1)
+        ce = F.cross_entropy(scale * (xb @ Wn.T) + b, yb, reduction="none")
+        loss = (ce * wb).sum() / wb.sum().clamp_min(1e-6) + b_reg * (b * b).mean()
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    return F.normalize(W.detach(), dim=-1), b.detach()
+
+
+def run_unified_osem(
+    Z_u: torch.Tensor,
+    val_t: torch.Tensor,
+    vox_np: np.ndarray,
+    sc_u: torch.Tensor,
+    unlab_t: torch.Tensor,
+    base_pools: list,
+    sup_pools: list,
+    S_unlab=None,
+    u_idx: torch.Tensor = None,
+    scale: float = 12.0,
+    k_knn: int = 10,
+    gamma: float = 3.0,
+    alpha: float = 0.80,
+    n_em_rounds: int = 2,
+    use_inv_sqrt_damp: bool = True,
+    seed: int = 42,
+):
+    """Unified Open-Set EM combining Cross-Scene Bridge Graph & Tail-GMM Open-Set Rejection into ONE algorithm.
+
+    Returns (p_gmm, w_gmm, p_oab_nodel, w_oab_nodel, (W_final, b_final)).
+    """
+    num_base, num_novel = len(base_pools), len(sup_pools)
+    if u_idx is None:
+        u_idx = torch.nonzero(unlab_t, as_tuple=False).squeeze(-1)
+    if S_unlab is None:
+        S_unlab, _ = build_cross_scene_mutual_knn(Z_u[u_idx], sc_u[u_idx], k=k_knn, gamma=gamma)
+
+    def _diff(P_all):
+        P_out = P_all.clone()
+        F_ul = diffuse_manifold(S_unlab, P_all[u_idx], alpha=alpha, iters=20)
+        P_out[u_idx] = F_ul / F_ul.sum(dim=1, keepdim=True).clamp_min(1e-6)
+        return P_out
+
+    W_e, b_e = fit_osem_bridge_head(
+        base_pools, sup_pools, Z_u, None, val_t, unlab_t, scale=scale, steps=160, seed=seed,
+    )
+    for r_i in range(n_em_rounds):
+        with torch.no_grad():
+            lg = scale * (Z_u @ W_e.T) + b_e
+            P_op = build_tail_gmm_open_set_probs(lg, val_t & unlab_t)
+            if r_i >= 1:
+                P_op = _diff(P_op)
+        W_e, b_e = fit_osem_bridge_head(
+            base_pools, sup_pools, Z_u, P_op, val_t, unlab_t,
+            W_init=W_e, b_init=b_e, scale=scale, steps=120, seed=seed + r_i + 1,
+        )
+
+    val_np = val_t.cpu().numpy()
+    with torch.no_grad():
+        lg_e = scale * (Z_u @ W_e.T) + b_e
+        P_diff = _diff(F.softmax(lg_e, dim=1)).cpu()
+        raw_o = P_diff.argmax(dim=1).numpy()
+        p_oab = np.where(val_np & (raw_o >= num_base), raw_o - num_base, -1).astype(np.int32)
+        w_oab = np.where(p_oab >= 0, P_diff[np.arange(len(p_oab)), np.clip(raw_o, 0, num_base + num_novel - 1)].numpy(), 0.0).astype(np.float32)
+
+        P_open = build_tail_gmm_open_set_probs(lg_e, val_t & unlab_t).cpu()
+        p_gmm, w_gmm = decode_open_map(P_open, val_np, vox_np, num_base, num_novel, use_inv_sqrt_damp=use_inv_sqrt_damp)
+
+    return p_gmm, w_gmm, p_oab, w_oab, (W_e, b_e)
+
+
 def main():
     """Exports ScanNet++ 5-shot and/or 1-shot PX_lam1_direct_gmm pseudo-labels directly onto SSD."""
     from ws_ss_fs3d.std_gfs.scannetpp_diag_probe import build_exact_region_gt_table, eval_fast_exact, export_pl_dir
@@ -208,6 +363,7 @@ def main():
     ap.add_argument("--pack-path", default="/tmp/jh_ssd/scpp_packs/scpp_semgeom_t65.pt")
     ap.add_argument("--regis-seed", type=int, default=10)
     ap.add_argument("--shots", default="5,1")
+    ap.add_argument("--algo", default="osem", choices=["osem", "prox"])
     ap.add_argument("--lam-prox", type=float, default=1.0)
     ap.add_argument("--export-root", default="")
     ap.add_argument("--export-pt-dir", default="")
@@ -277,18 +433,26 @@ def main():
         reg_unk_tot, reg_nov_pts = build_exact_region_gt_table(
             pack, chunks, args.data_root, args.split_dir, args.cache_dir, sup_chunk_cls, rg_offs
         )
-        p_gmm, w_gmm, p_oab, w_oab, _ = run_unified_prox_oab_sr(
-            Z_u, val1_t, vox_np, sc_u, unlab_t, base_pools, sup_mixed,
-            S_unlab=S_u10, u_idx=u_idx, lam_prox=args.lam_prox, seed=42,
-        )
-        eval_fast_exact(p_oab, w_oab, reg_unk_tot, reg_nov_pts, f"SCPP_{k_shot}s_px{args.lam_prox:g}_oab")
-        eval_fast_exact(p_gmm, w_gmm, reg_unk_tot, reg_nov_pts, f"SCPP_{k_shot}s_px{args.lam_prox:g}_gmm")
+        if args.algo == "osem":
+            p_gmm, w_gmm, p_oab, w_oab, _ = run_unified_osem(
+                Z_u, val1_t, vox_np, sc_u, unlab_t, base_pools, sup_mixed,
+                S_unlab=S_u10, u_idx=u_idx, seed=42,
+            )
+            tag_algo = "osem"
+        else:
+            p_gmm, w_gmm, p_oab, w_oab, _ = run_unified_prox_oab_sr(
+                Z_u, val1_t, vox_np, sc_u, unlab_t, base_pools, sup_mixed,
+                S_unlab=S_u10, u_idx=u_idx, lam_prox=args.lam_prox, seed=42,
+            )
+            tag_algo = f"px{args.lam_prox:g}_direct_gmm"
+        eval_fast_exact(p_oab, w_oab, reg_unk_tot, reg_nov_pts, f"SCPP_{k_shot}s_{tag_algo}_oab")
+        eval_fast_exact(p_gmm, w_gmm, reg_unk_tot, reg_nov_pts, f"SCPP_{k_shot}s_{tag_algo}_gmm")
         if args.export_root:
-            out_dir = os.path.join(args.export_root, f"pl_{k_shot}s_px{args.lam_prox:g}_direct_gmm")
+            out_dir = os.path.join(args.export_root, f"pl_{k_shot}s_{tag_algo}")
             export_pl_dir(p_gmm, w_gmm, pack, chunks, rg_offs, args.cache_dir, out_dir)
         if args.export_pt_dir:
             os.makedirs(args.export_pt_dir, exist_ok=True)
-            out_pt = os.path.join(args.export_pt_dir, f"pl_{k_shot}s_r{args.regis_seed}_px{args.lam_prox:g}_direct_gmm.pt")
+            out_pt = os.path.join(args.export_pt_dir, f"pl_{k_shot}s_r{args.regis_seed}_{tag_algo}.pt")
             pt_dict = {}
             for ci, ch in enumerate(chunks):
                 sc_p = pack["scenes"][ch]
