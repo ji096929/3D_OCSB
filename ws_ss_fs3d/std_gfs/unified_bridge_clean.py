@@ -31,6 +31,8 @@ from ws_ss_fs3d.std_gfs.unified_bridge_probe import (  # noqa: E402
     build_dataset_state,
     evaluate_candidate,
 )
+from ws_ss_fs3d.std_gfs.scannetpp_probe import build_cross_scene_mutual_knn, load_regis_support  # noqa: E402
+from ws_ss_fs3d.std_gfs.scannet200_probe import load_sc200_regis  # noqa: E402
 from ws_ss_fs3d.std_gfs.unified_bridge_sweep import (  # noqa: E402
     decode_single_clean,
     extract_pure_unweighted_pools,
@@ -371,6 +373,74 @@ def run_benchmark(st: dict, shots: list, regis_seed: int, device: torch.device) 
     return out
 
 
+def _build_unwhitened_level_inputs(st: dict, sup: dict, level: str, k_shot: int, regis_seed: int, device: torch.device):
+    """Builds exact unwhitened (NO-Whiten) Z, base_pools, W_base, S10, and support pools without modifying whitened state."""
+    pack = st["pack"]
+    nb, nn_ = st["num_base"], st["num_novel"]
+    z_db_raw = F.normalize(pack["z_db_raw"].float().to(device), dim=-1)
+    y_db = pack["y_db"].to(device)
+    base_pools = [z_db_raw[y_db == b] for b in range(nb)]
+    W_base = torch.stack([F.normalize(p.mean(0), dim=-1) for p in base_pools], dim=0)
+
+    z_list = []
+    for sc in st["scenes"]:
+        sc_p = pack["scenes"][sc]
+        if level == "sp":
+            z_list.append(F.normalize(torch.from_numpy(sc_p["zs_raw"].astype(np.float32)), dim=-1))
+        else:
+            if "h0_r" in sc_p:
+                h0_r = torch.from_numpy(sc_p["h0_r"].astype(np.float32))
+            else:
+                r_sp = sc_p["r_sp"]
+                n_r = int(sc_p["z_r"].shape[0])
+                zs_raw = sc_p["zs_raw"].astype(np.float32)
+                w_eff = np.maximum(sc_p["sp_sizes"].astype(np.float32), 1.0)[:, None]
+                h0_sum = np.zeros((n_r, zs_raw.shape[1]), dtype=np.float32)
+                np.add.at(h0_sum, r_sp, zs_raw * w_eff)
+                h0_r = torch.from_numpy(h0_sum)
+            z_list.append(F.normalize(h0_r, dim=-1))
+    Z_raw = torch.cat(z_list, dim=0).to(device)
+    lv = st[level]
+    S10_raw, _ = build_cross_scene_mutual_knn(Z_raw[lv["u_idx"]], lv["sc"][lv["u_idx"]], k=10, gamma=3.0)
+
+    # Extract pure unweighted support pools in the exact same unwhitened space
+    ds = st["dataset"]
+    cls2scans = load_regis_support(st["data_root"], k_shot, regis_seed) if ds == "scpp" else load_sc200_regis(st["data_root"], k_shot, regis_seed)
+    sup_pools = []
+    offs = lv["offs"]
+    sc2i = st["scene_to_idx"]
+    for ni in range(nn_):
+        vecs = []
+        for oid, scn in cls2scans[ni]:
+            sc_p = pack["scenes"][scn]
+            inv = np.load(os.path.join(st["cache_dir"], f"{scn}.npz"))["inverse_idx"].astype(np.int32)
+            raw_seg = (
+                np.load(os.path.join(st["split_root"], scn, "segment.npy"))[:, 0].astype(np.int32)
+                if ds == "scpp"
+                else np.load(os.path.join(st["split_root"], scn, "segment200.npy")).reshape(-1).astype(np.int32)
+            )
+            sp_full = sc_p["v_sp"][inv]
+            n_sp = int(sc_p["sp_sizes"].shape[0])
+            pos_sp = np.nonzero(np.bincount(sp_full[raw_seg == oid], minlength=n_sp) > 0)[0]
+            if pos_sp.size == 0:
+                continue
+            if level == "sp":
+                vecs.append(F.normalize(torch.from_numpy(sc_p["zs_raw"][pos_sp].astype(np.float32)).to(device), dim=-1))
+            else:
+                rg_full = sc_p["r_sp"][sp_full]
+                n_r = int(sc_p["z_r"].shape[0])
+                cnt_tot = np.bincount(rg_full, minlength=n_r)
+                cnt_hit = np.bincount(rg_full[raw_seg == oid], minlength=n_r)
+                pure_rg = np.nonzero((cnt_hit > 0) & (cnt_hit >= 0.4 * np.maximum(cnt_tot, 1)))[0]
+                if pure_rg.size > 0:
+                    s0 = offs[sc2i[scn]]
+                    vecs.append(Z_raw[s0 + torch.from_numpy(pure_rg).long().to(device)])
+                else:
+                    vecs.append(F.normalize(torch.from_numpy(sc_p["zs_raw"][pos_sp].astype(np.float32)).to(device), dim=-1))
+        sup_pools.append(torch.cat(vecs, dim=0))
+    return Z_raw, S10_raw, base_pools, W_base, sup_pools
+
+
 def export_pt(
     st: dict,
     k_shot: int,
@@ -383,50 +453,60 @@ def export_pt(
     use_final_diff: bool,
     out_pt: str,
     device: torch.device,
+    level: str = "rg",
+    no_whiten: bool = False,
 ):
     """Exports exact voxel-level compact .pt pseudo-labels {scene: (int8 vp, float16 vw)} for Stage-2 training."""
     nb, nn_ = st["num_base"], st["num_novel"]
-    rg = st["rg"]
-    base_mask = torch.from_numpy(rg["base"] >= 0).to(device)
-    base_y = torch.from_numpy(rg["base"][rg["base"] >= 0].astype(np.int64)).to(device)
+    lv = st[level]
+    base_mask = torch.from_numpy(lv["base"] >= 0).to(device)
+    base_y = torch.from_numpy(lv["base"][lv["base"] >= 0].astype(np.int64)).to(device)
     sup = extract_pure_unweighted_pools(st, k_shot, regis_seed, device)
-    sup_mask_t = torch.from_numpy(sup["rg"]["mask"]).to(device)
-    u_idx_np = rg["u_idx"].cpu().numpy()
-    s_mask = sup["rg"]["mask"][u_idx_np]
-    s_cls = sup["rg"]["cls"][u_idx_np]
+    sup_mask_t = torch.from_numpy(sup[level]["mask"]).to(device)
+    u_idx_np = lv["u_idx"].cpu().numpy()
+    s_mask = sup[level]["mask"][u_idx_np]
+    s_cls = sup[level]["cls"][u_idx_np]
     valid_s = s_mask & (s_cls >= 0)
     pos_r = torch.from_numpy(np.nonzero(valid_s)[0]).long().to(device)
     y_r = torch.from_numpy((nb + s_cls[valid_s]).astype(np.int64)).to(device)
-    sp_rg = sup["rg"]["pools_pure"]
+
+    if no_whiten:
+        Z_use, S10_use, base_pools_use, W_base_use, sup_pools_use = _build_unwhitened_level_inputs(
+            st, sup, level, k_shot, regis_seed, device
+        )
+    else:
+        Z_use, S10_use, base_pools_use, W_base_use = lv["Z"], lv["S10"], st["base_pools"], st["W_base"]
+        sup_pools_use = sup["rg"]["pools_pure"] if level == "rg" else sup["sp"]["pools"]
 
     if open_mode == "proto":
-        W_a = torch.cat([st["W_base"], torch.stack([F.normalize(p.mean(0), dim=-1) for p in sp_rg], 0)], 0)
-        p_out, w_out = _decode_probs(F.softmax(12.0 * (rg["Z"] @ W_a.T), dim=1), nb)
+        W_a = torch.cat([W_base_use, torch.stack([F.normalize(p.mean(0), dim=-1) for p in sup_pools_use], 0)], 0)
+        p_out, w_out = _decode_probs(F.softmax(12.0 * (Z_use @ W_a.T), dim=1), nb)
     else:
         p_out, w_out, _ = run_clean_open_bridge(
-            rg["Z"], rg["S10"], rg["u_idx"], rg["unlab"], base_mask, base_y, sup_mask_t, pos_r, y_r,
-            st["base_pools"], sp_rg, st["W_base"], nb, nn_,
+            Z_use, S10_use, lv["u_idx"], lv["unlab"], base_mask, base_y, sup_mask_t, pos_r, y_r,
+            base_pools_use, sup_pools_use, W_base_use, nb, nn_,
             open_mode=open_mode, lam_prox=lam_prox, lam_unk=lam_unk, unk_mode=unk_mode,
             pos_c1=pos_c1, use_final_diff=use_final_diff,
         )
     assert nb + nn_ <= 127, f"int8 pseudo-label storage requires C <= 127, got {nb + nn_}"
     # Strictly mask pseudo-labels to unlabeled non-support regions (1-to-1 parity with evaluate_candidate).
-    valid_unlab_mask = (rg["base"] < 0) & (~sup["rg"]["mask"])
+    valid_unlab_mask = (lv["base"] < 0) & (~sup[level]["mask"])
     p_out = np.where(valid_unlab_mask, p_out, -1).astype(np.int32)
     w_out = np.where(valid_unlab_mask & (p_out >= 0), w_out, 0.0).astype(np.float32)
-    evaluate_candidate(st, sup, "rg", p_out, w_out, f"EXPORT_{open_mode}_lp{lam_prox}_lu{lam_unk}", device)
+    tag = f"EXPORT_{level}_{'nowh_' if no_whiten else ''}{open_mode}_lp{lam_prox}_lu{lam_unk}"
+    evaluate_candidate(st, sup, level, p_out, w_out, tag, device)
     parent = os.path.dirname(out_pt)
     if parent:
         os.makedirs(parent, exist_ok=True)
     pt_dict = {}
     pack = st["pack"]
-    offs = rg["offs"]
+    offs = lv["offs"]
     for ci, sc in enumerate(st["scenes"]):
         sc_p = pack["scenes"][sc]
         s0, s1 = offs[ci], offs[ci + 1]
-        v_reg = sc_p["r_sp"][sc_p["v_sp"]]
-        pv = p_out[s0:s1][v_reg]
-        wv = w_out[s0:s1][v_reg]
+        v_unit = sc_p["v_sp"] if level == "sp" else sc_p["r_sp"][sc_p["v_sp"]]
+        pv = p_out[s0:s1][v_unit]
+        wv = w_out[s0:s1][v_unit]
         vp = np.where((pv >= 0) & (wv > 0.0), nb + pv, -1).astype(np.int8)
         vw = np.where(vp >= nb, wv, 0.0).astype(np.float16)
         pt_dict[sc] = (vp, vw)
@@ -441,11 +521,13 @@ def main():
     ap.add_argument("--regis-seed", type=int, default=10)
     ap.add_argument("--export-pt", default="")
     ap.add_argument("--open-mode", default="eb_tmm")
-    ap.add_argument("--lam-prox", type=float, default=0.8)
-    ap.add_argument("--lam-unk", type=float, default=0.35)
+    ap.add_argument("--lam-prox", type=float, default=1.0)
+    ap.add_argument("--lam-unk", type=float, default=0.5)
     ap.add_argument("--unk-mode", default="all", choices=["nov", "all"])
     ap.add_argument("--pos-c1", action="store_true")
     ap.add_argument("--use-final-diff", action="store_true")
+    ap.add_argument("--level", default="rg", choices=["rg", "sp"])
+    ap.add_argument("--no-whiten", action="store_true")
     ap.add_argument("--out-json", default="")
     ap.add_argument("--gpu", type=int, default=0)
     args = ap.parse_args()
@@ -458,7 +540,11 @@ def main():
 
     if args.export_pt:
         k = int(args.shots.split(",")[0].strip())
-        export_pt(st, k, args.regis_seed, args.open_mode, args.lam_prox, args.lam_unk, args.unk_mode, args.pos_c1, args.use_final_diff, args.export_pt, device)
+        export_pt(
+            st, k, args.regis_seed, args.open_mode, args.lam_prox, args.lam_unk,
+            args.unk_mode, args.pos_c1, args.use_final_diff, args.export_pt, device,
+            level=args.level, no_whiten=args.no_whiten,
+        )
         return
 
     shots = [int(x.strip()) for x in args.shots.split(",")]
