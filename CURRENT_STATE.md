@@ -1,8 +1,7 @@
-# WS-SS-FS3D 当前状态与唯一操作入口
+# 纯三维广义少样本点云语义分割（Pure-3D GFS-PCS）当前状态与唯一操作入口
 
-> **更新日期**：2026-12-07 | **唯一开发仓库**：`E:\files\matser_stage\experiment\3D_OCSB`（分支 **`feat/ws-ss-fs3d`**）
-> 本页只保留“离开对话框后 1 分钟内自主同步、跑实验、看全部结果”所需的全部核心信息。
-> **必读长期台账（有效机制 + 已证伪失败教训，防止压缩后重复踩坑）**：`ws_ss_fs3d/docs/EXPERIMENTS_AND_LESSONS.md`
+> **更新日期**：2026-12-19 | **唯一开发仓库**：`E:\files\matser_stage\experiment\3D_OCSB`（分支 **`main`**，代码基线 `1e2d10d`，方法冻结版本 `33e1bb9`）  
+> 本页仅保留跨端同步、启动实验、查看结果及定位核心文档所需的全部信息。
 
 ---
 
@@ -10,84 +9,89 @@
 
 | 位置 | 角色 | 代码路径 | 数据 / 权重 / 实验目录 |
 | :--- | :--- | :--- | :--- |
-| **本地 Windows** | 唯一编辑与 Git 源头 | `E:\files\matser_stage\experiment\3D_OCSB` (`feat/ws-ss-fs3d`) | 外部参考：`..\third_party\`；只读依赖：`..\GFS-VL\`；历史归档：`.\legacy\`、`..\_legacy_diag\` |
-| **主力训练机 `jh170`**<br>*(8×RTX 3090)* | 常规微调与评测 | `/6TB/jh/s3dis_local/code/3D_OCSB_v2` *(纯 Git `updateInstead` + 自动编译钩子)* | 权重与实验：`/6TB/jh/s3dis_local/exp/`<br>数据：`/6TB/jh/s3dis_local/data/` + `/6TB/jh/ws_local/data/`<br>Python：`/6TB/jh/conda_envs/gfs_vl/bin/python` (`env_jh170.txt`) |
-| **共享大显存训练机 `jh`**<br>*(6×A6000 + 2×6000 Ada，48GB)* | 空闲卡并行训练、评测与 VLM 特征提取 | `/data01/jh/code/3D_OCSB_v2` *(纯 Git `updateInstead` 同步)* | 数据与实验：`/data01/jh/data/`、`/data01/jh/exp/`<br>Python：`/data01/jh/conda_envs/gfs_vl/bin/python`<br>`RegionPLC` 权重与 VLM 缓存：`/data01/jh/code/GFS-VL/pretrain_weights/`、`/data01/jh/exp/vlm_probe/`<br>*(注：共享机启动训练前须先查 `nvidia-smi` 选空卡并设置 `export CUDA_DEVICE_ORDER=PCI_BUS_ID`)* |
+| **本地 Windows** | 唯一编辑与 Git 源头 | `E:\files\matser_stage\experiment\3D_OCSB`（`main`） | 外部参考：`..\third_party\`；冻结依赖：`..\GFS-VL\`；结果 JSON 归档：`..\_goal_reviews\`；历史归档：`.\legacy\`、`..\_legacy_diag\` |
+| **主力训练机 `jh170`**<br>*(8×RTX 3090)* | 常规微调、消融与评测 | `/6TB/jh/s3dis_local/code/3D_OCSB_v2`（`main`，纯 Git `updateInstead` + 自动编译钩子） | 权重与实验：`/6TB/jh/s3dis_local/exp/` *(注意 `/6TB` 已用 97%，剩余 275G)*<br>高速盘缓存：`/var/tmp/jh_ssd/` *(剩余 228G，重启不清空)*；共享归档：`/nas_data/jh_ws_ss/` *(剩余 57T)*<br>数据：`/6TB/jh/s3dis_local/data/` + `/6TB/jh/ws_local/data/`；Python：`/6TB/jh/conda_envs/gfs_vl/bin/python` |
+| **共享大显存训练机 `jh`**<br>*(6×A6000 + 2×6000 Ada，48GB)* | 空闲卡并行训练与 `RegionPLC` 对照 | `/data01/jh/code/3D_OCSB_v2`（`main`，纯 Git `updateInstead` + 自动编译钩子） | 数据与实验：`/data01/jh/data/`、`/data01/jh/exp/`；Python：`/data01/jh/conda_envs/gfs_vl/bin/python`<br>`GFS-VL` 冻结仓：`/data01/jh/code/GFS-VL`（`cut2-sym-readout @ d8bc7a6`，12 月未合入实验归档于 `archive/jh-exp-202612 @ 396db73`）<br>`RegionPLC` 权重：`/data01/jh/code/GFS-VL/pretrain_weights/sparseunet32_636.pth`<br>*(启动前先查 `nvidia-smi` 选空卡并设置 `export CUDA_DEVICE_ORDER=PCI_BUS_ID`)* |
+
+*(本地原 `3D_ObjGFS`、`3D_ObjGFS_exp`、`3D_ObjGFS_std` 三个 worktree 已在确认全部改动归档后移除，分支历史已完整快进合入 `main`。)*
 
 ---
 
-## 二、常用 3 条标准命令（离开对话框直接用）
+## 二、标准同步与监控命令
 
-### 1. 纯 Git 同步本地代码到服务器（彻底告别手动 `scp`）
+### 1. 纯 Git 同步本地代码至远端
 ```powershell
 cd E:\files\matser_stage\experiment\3D_OCSB
 git add -A && git commit -m "你的提交说明"
 .\ws_ss_fs3d\scripts\sync_to_server.ps1 -Remote jh170   # 同步到 jh170（自动检出 + py_compile）
-.\ws_ss_fs3d\scripts\sync_to_server.ps1 -Remote jh      # 需要时同步到 jh
+.\ws_ss_fs3d\scripts\sync_to_server.ps1 -Remote jh      # 同步到 jh
 ```
 
-### 2. 一键查看 `jh170` / `jh` 显卡占用 + 全部实验总表
-```powershell
-python ws_ss_fs3d/scripts/summarize_exp.py --remote jh170        # 查看 jh170 活跃主实验
-python ws_ss_fs3d/scripts/summarize_exp.py --remote jh           # 查看 jh 显卡与实验目录
-python ws_ss_fs3d/scripts/summarize_exp.py --remote jh170 --all  # 包含历史归档 _archive_probes
-# 或使用本地可视化网页监控台：cd ..\exp_dashboard && .\start.ps1
-```
-
-### 3. 在 `jh170` 或 `jh` 空闲卡上启动标准实验（脚本自动识别本机路径）
+### 2. 远端任务启动与四维早停监控
+所有远端后台训练必须使用单卡隔离（`CUDA_VISIBLE_DEVICES=<健康逻辑索引>`、进程内固定 `--gpu 0`、`OMP_NUM_THREADS=2`），启动前清理同名旧 `.json / .log / .exit`，并生成 `$OUT/batch_manifest.tsv`：
 ```bash
-# 纯 3D 主线（ScanNet-20，GPU 2，Fold 0，5-shot，split 0）
-bash ws_ss_fs3d/scripts/run_scannet_pure3d.sh 2 0 5 0 <out_dir>
+# 经包装脚本启动（自动记录真实退出码到 <name>.exit）
+bash ws_ss_fs3d/scripts/launch_job.sh <name> <log_path> <exit_path> <cmd...>
 
-# 多模态路线（ScanNet-20，mode = gfsvl / gfsvl_plus / mm_nobridge / mm_ocsb）
-bash ws_ss_fs3d/scripts/run_scannet_mm.sh 2 0 5 mm_ocsb <out_dir>
+# 先确认全部任务打印 [FIRST_STEP_OK]（首步前反向更新健康检查）
+bash ws_ss_fs3d/scripts/watch_batch.sh --gate <batch_manifest.tsv> 300
 
-# S3DIS（method = s_only / scope_adapted / oracle / ocsb_v3 等）
-bash ws_ss_fs3d/scripts/run_s3dis.sh 2 0 5 0 ocsb_v3 <out_dir>
+# 转入后台事件等待（退出码 0=全过 / 10=异常退出 / 11=运行报错 / 12=日志卡死）
+bash ws_ss_fs3d/scripts/watch_batch.sh <batch_manifest.tsv>
+```
+
+### 3. 本地实验总表查看
+```powershell
+python ws_ss_fs3d/scripts/summarize_exp.py --remote jh170
+# 或启动本地监控面板：cd ..\exp_dashboard && .\start.ps1
 ```
 
 ---
 
-## 三、重构后的清晰代码分层（`ws_ss_fs3d/` 内零废弃死代码，历史均在 `legacy/`）
+## 三、当前冻结基准结果摘要（提交 `33e1bb9` / `1e2d10d`）
+
+协议严格对齐 `GFS-VL`（CVPR 2025）公开设定：100% 纯三维输入（零二维图像、零文本/CLIP 先验、零外部视觉语言模型），阶段二沿用官方 `PTv3` 骨干、阶段一线性分类头、共用官方 `NB-Mix` 支持集贴块与标准加权交叉熵（`epochs=20`，有效批大小 `12`，`pl_weight_scale=1.0`，`pl_const_weight=-1.0`）。`1e2d10d` 仅在 `33e1bb9` 之上新增 `--level sp` 与 `--no-whiten` 消融导出开关，默认行为完全一致。
+
+| 数据集（基类/新类） | 方法 | 模态 / 外部先验 | 评测折次 | `mIoU-B` (%) | `mIoU-N` (%) | `HM` (%) |
+| :--- | :--- | :--- | :--- |---:|---:|---:|
+| **ScanNet++** (12/18，未见域) | `GW`（CVPR 2025 论文） | 100% 纯三维 | 官方 5 折 | — | — | 18.15 |
+| | `GFS-VL`（CVPR 2025 论文） | 3D + VLM (`RegionPLC`) | 官方 5 折 | — | — | 31.82 |
+| | 同底座 `support_only` | 100% 纯三维 | `r10` 3 种子 | 61.58 ± 0.89 | 21.30 ± 0.69 | 31.65 ± 0.87 |
+| | **当前冻结版 `Full (33e1bb9)`** | **100% 纯三维** | **官方 5 折** | **63.70 ± 0.84** | **25.83 ± 3.59** | **36.65 ± 3.72** |
+| **ScanNet200** (12/45，同域) | `GW`（CVPR 2025 论文） | 100% 纯三维 | 官方 5 折 | — | — | 14.55 |
+| | `GFS-VL`（CVPR 2025 论文） | 3D + 同域 VLM (`RegionPLC`) | 官方 5 折 | — | — | 43.12 |
+| | 同底座 `support_only` | 100% 纯三维 | `r10` 单折 | 65.86 | 14.68 | 24.01 |
+| | **当前冻结版 `Full (33e1bb9)`** | **100% 纯三维** | **官方 5 折** | **67.61 ± 1.02** | **21.18 ± 1.86** | **32.21 ± 2.11** |
+
+- `ScanNet++ 5-shot` 全部 5 折均超过含外部三维视觉语言模型的 `GFS-VL` 官方五折均值（`+4.83% HM`），领先纯三维 `GW` `+18.50% HM`。
+- `ScanNet200 5-shot` 领先纯三维 `GW` `+17.66% HM`，较同底座 `support_only` 提升 `+8.20% HM`。
+- 完整四项设定（`ScanNet++ / ScanNet200 × 5-shot / 1-shot`）四步消融、多种子统计与三轮独立审查记录见 [PURE3D_GFS_STD_SUMMARY.md](ws_ss_fs3d/docs/PURE3D_GFS_STD_SUMMARY.md)。
+
+---
+
+## 四、代码目录与核心文档索引
 
 ```text
 ws_ss_fs3d/
-├── core/        # 公共底层：paths.py(统一路径)、losses.py(全部损失)、ptv3_extractor.py、aug3d.py、eval.py、superpoints.py
-├── data/        # 统一数据层：datasets.py(ScanNet-20 读取、体素裁剪、支持集与全分辨率验证集加载)
-├── methods/     # 纯算法层：prototypes.py(原型与负对照)、bridging.py(纯 3D 桥接)、multimodal.py(MM-3D-OCSB / GFS-VL / GFS-VL+)
-├── engine/      # 训练引擎层：models.py(FullBackbonePTv3 与余弦头)、trainer.py(唯一精简单阶段训练器，~350 行)
-├── baselines/   # 方案 1 有效基线（train_full_ptv3_s1.py、baseline_utils.py、mine_u_pseudo_s1.py、mine_dec0_fast.py）
-├── s3dis/       # S3DIS 缓存提取与全 8 行统一训练脚本（train_s3dis_all.py，已复用公共层并接入 ELR+正交）
-├── stage1/      # 方案 1 四套 40% 基类预训练配置与脚本
-├── splits_s1/   # 冻结的 40:60 零泄露划分 JSON（ScanNet-20 与 S3DIS）
-├── scripts/     # 全部标准运行、纯 Git 同步、一键总表（summarize_exp.py）与 VLM 打包（scripts/vlm/）
-├── tests/       # 方案 1 零泄露单元测试
-├── docs/        # 5 份核心有效报告（历史阶段日志已收拢至 docs/archive/）
-├── ASSETS.md    # 服务器数据、缓存与模型权重精确路径清单
-└── env_jh170.txt
+├── std_gfs/     # 当前冻结基准主力代码：unified_bridge_clean.py、train_scannetpp_std.py、train_scannet200_std.py、gpu_augment.py
+├── obj_gfs/     # 前期物体级区域合并与图桥接模块（cache_semgeom_regions.py、edge_cutter.py 等，供模块 A 复用）
+├── core/        # 公共底层：paths.py、losses.py、ptv3_extractor.py、aug3d.py、eval.py、superpoints.py
+├── data/        # ScanNet-20 数据读取与验证加载
+├── methods/     # 早期方法原型与对照实现
+├── engine/      # 早期训练引擎
+├── baselines/   # 方案 1 早期基线脚本
+├── s3dis/       # S3DIS 缓存提取与训练脚本
+├── scripts/     # sync_to_server.ps1、launch_job.sh、watch_batch.sh、summarize_exp.py 等
+└── docs/        # 规范有效文档（历史阶段性报告统一收拢在 docs/archive/）
 ```
 
----
-
-## 四、当前已核验核心主表（`ScanNet-20`，官方 312 场景全分辨率新类 `mIoU %`，`split 0`）
-
-| 路线与方法 | F0 1s | F1 1s | **1s 均值** | F0 5s | F1 5s | **5s 均值** | 所在目录（`jh170:exp/`） |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| 纯 3D 最强基线 `SCOPE` (CVPR'26) | `17.97` | `7.93` | `12.95` | `26.10` | `20.00` | `23.05` | 见 `ws_ss_fs3d/docs/` 5-split 主表 |
-| **纯 3D `3D-OCSB`** (`Focal 0.50 + ELR + 正交`) | `23.99` | `10.58` | **`17.29`** (`+4.34`) | `31.82` | `22.95` | **`27.39`** (`+4.34`) | `cross_domain_s1_8gpu/`, `prune_s1_7gpu/` |
-| 多模态 `GFS-VL` (`u=0.25`, `Focal 0.50`) | `28.59` | `19.26` | `23.93` | `31.09` | `27.99` | `29.54` | `mm_showdown_8gpu/` |
-| 多模态 `MM-3D-OCSB` (`u=0.25`, `Focal 0.50`) | `31.43` | `25.87` | **`28.65`** (`+4.73`) | `32.58` | `28.82` | **`30.70`** (`+1.16`) | `mm_showdown_8gpu/` |
-| 多模态解锁引擎 `GFS-VL` (`u=1.0+均衡+Lov0.5`, 1k 步) | — | — | — | `36.34` | `25.20` | `30.77` | `mm_unlocked_8gpu/` |
-| 多模态解锁引擎 `MM-3D-OCSB` (`u=1.0+均衡+Lov0.5`, 1k/2k 步) | `35.55` | `24.87` | `30.21` | `39.40` (`2k: 41.33`) | `26.88` (`2k: 30.41`) | `33.14` (`2k: 35.87`) | `mm_unlocked_8gpu/` |
-| 多模态背景修正 `GFS-VL` (`u=1.0+均衡+Lov0.5`, `bg=1.0`, 1k 步) | — | — | — | `37.50` (`P64.6/R70.9`) | `26.47` (`P49.8/R62.8`) | `31.99` | `mm_bg_fix_6gpu/` |
-| 多模态背景修正 `MM-3D-OCSB` (`u=1.0+均衡+Lov0.5`, `bg=1.0`, 1k 步) | `34.24` (`P72.3/R67.7`) | **`26.18`** (`P51.1/R66.2`) | **`30.21`** | `38.97` (`bce05: 39.30`) | **`28.02`** (`bce05: 27.53`) | **`33.50`** | `mm_bg_fix_6gpu/`, `mm_fair_attr_8gpu/` |
-| 严格公平对照 `GFS-VL+` *(配 10 双空间基类原型+ELR+正交, `bg=1.0`)* | `34.76` (`P71.7/R67.0`) | `20.53` (`P51.4/R62.2`) | `27.65` | `39.26` (`P68.5/R70.7`) | `27.52` (`P53.4/R65.7`) | `33.39` | `mm_fair_attr_8gpu/` |
-| 去桥接消融 `MM-NoBridge` *(双空间 10 基类+350 刷新，无桥接)* | — | — | — | `39.25` (`P71.1/R70.1`) | `27.54` (`P53.1/R63.7`) | `33.40` | `mm_fair_attr_8gpu/` |
-
----
-
-## 五、下一步精简待办（做完即收口写论文）
-
-1. **基于 `mm_fair_attr_8gpu/` 公平归因结论定稿叙事方向**（纯 3D 1s/5s 稳定领先 `SCOPE` `+4.34`；多模态 1s 领先加强版 `GFS-VL+` `+2.57`，但 5s 两者打平 `33.50% vs 33.39%`，说明多模态 5s 增益主要来自 10 基类视觉原型过滤而非桥接）；
-2. **先画核心逻辑框架图做减法**，再补齐 `ScanNet-20` 多划分均值 ± 标准差与第二个数据集 **`S3DIS`**；
-3. **补 1 张核心消融表 + 3–4 组点云可视化对比图**，进入英文初稿写作。
+| 规范文档 | 用途说明 |
+| :--- | :--- |
+| [PURE3D_GFS_STD_SUMMARY.md](ws_ss_fs3d/docs/PURE3D_GFS_STD_SUMMARY.md) | 当前冻结基准（`33e1bb9`）完整方法说明、官方五折主表、四步消融与三轮独立审查结论 |
+| [FALSIFICATION_LEDGER.md](ws_ss_fs3d/docs/FALSIFICATION_LEDGER.md) | 全项目已证伪方案与失败记录总台账（提出新改法前必查，禁止重复尝试） |
+| [RESEARCH_BACKLOG.md](ws_ss_fs3d/docs/RESEARCH_BACKLOG.md) | 待补验证实验、流程精简项与结合证伪库/文献查重后更新的下一阶段研究方向 |
+| [EXPERIMENTS_AND_LESSONS.md](ws_ss_fs3d/docs/EXPERIMENTS_AND_LESSONS.md) | 早期 `ScanNet-20 / S3DIS` `F1–F18` 失败记录原表（保留供交叉核查） |
+| [LITERATURE_SURVEY_2024_2026.md](ws_ss_fs3d/docs/LITERATURE_SURVEY_2024_2026.md) | 2024–2026 相关顶会文献调研笔记 |
+| [ASSETS.md](ws_ss_fs3d/ASSETS.md) | 服务器数据、特征缓存与预训练权重路径清单 |
+| `ws_ss_fs3d/docs/archive/` | 过渡期与早期阶段报告归档（含 `PURE3D_OCSB_ATTRIBUTION_RECORD.md`、`OBJGFS_OASB_CSR_FINAL_REPORT.md`、`GENERALIZED_PURE3D_OCSB_REPORT.md`、`OCSB_V3_CROSS_DOMAIN_STAGE1_RESULTS.md`、`SCANNET20_DEC0_5SPLIT_BASELINES.md`、`SPLIT_BALANCE_AUDIT.md` 等） |
+| `legacy/` | 早期 `COSeg` / `GFS-VL` 结论与未合入历史脚本（含 `legacy/GFS_VL_CONCLUSION.md`、`legacy/docs/ocsb_legacy/FINAL_VERDICT.md`、`legacy/ms_eq614_sr.py`） |
