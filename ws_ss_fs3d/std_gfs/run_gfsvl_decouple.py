@@ -14,6 +14,7 @@ import os
 import re
 import sys
 import time
+import types
 
 import torch
 
@@ -78,6 +79,16 @@ def main():
     os.chdir(args.gfsvl_root)
     if args.gfsvl_root not in sys.path:
         sys.path.insert(0, args.gfsvl_root)
+
+    # Guard against GLIBC_2.32 mismatch in unused pointops/pointops2 imports inside InsSegEvaluator
+    for mod_name in ("pointops", "pointops2", "pointops2.pointops"):
+        try:
+            __import__(mod_name)
+        except Exception:
+            if mod_name not in sys.modules:
+                sys.modules[mod_name] = types.ModuleType(mod_name)
+            if mod_name == "pointops2.pointops":
+                sys.modules["pointops2"].pointops = sys.modules[mod_name]
 
     from pointcept.engines.defaults import default_config_parser, default_setup  # noqa: E402
     from pointcept.engines.train import TRAINERS  # noqa: E402
