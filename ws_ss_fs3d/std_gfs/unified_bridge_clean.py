@@ -455,6 +455,7 @@ def export_pt(
     device: torch.device,
     level: str = "rg",
     no_whiten: bool = False,
+    n_rounds: int = 2,
 ):
     """Exports exact voxel-level compact .pt pseudo-labels {scene: (int8 vp, float16 vw)} for Stage-2 training."""
     nb, nn_ = st["num_base"], st["num_novel"]
@@ -486,14 +487,14 @@ def export_pt(
             Z_use, S10_use, lv["u_idx"], lv["unlab"], base_mask, base_y, sup_mask_t, pos_r, y_r,
             base_pools_use, sup_pools_use, W_base_use, nb, nn_,
             open_mode=open_mode, lam_prox=lam_prox, lam_unk=lam_unk, unk_mode=unk_mode,
-            pos_c1=pos_c1, use_final_diff=use_final_diff,
+            pos_c1=pos_c1, use_final_diff=use_final_diff, n_rounds=n_rounds,
         )
     assert nb + nn_ <= 127, f"int8 pseudo-label storage requires C <= 127, got {nb + nn_}"
     # Strictly mask pseudo-labels to unlabeled non-support regions (1-to-1 parity with evaluate_candidate).
     valid_unlab_mask = (lv["base"] < 0) & (~sup[level]["mask"])
     p_out = np.where(valid_unlab_mask, p_out, -1).astype(np.int32)
     w_out = np.where(valid_unlab_mask & (p_out >= 0), w_out, 0.0).astype(np.float32)
-    tag = f"EXPORT_{level}_{'nowh_' if no_whiten else ''}{open_mode}_lp{lam_prox}_lu{lam_unk}"
+    tag = f"EXPORT_{level}_{'nowh_' if no_whiten else ''}{open_mode}_r{n_rounds}{'_fd' if use_final_diff else ''}_lp{lam_prox}_lu{lam_unk}"
     evaluate_candidate(st, sup, level, p_out, w_out, tag, device)
     parent = os.path.dirname(out_pt)
     if parent:
@@ -528,6 +529,7 @@ def main():
     ap.add_argument("--use-final-diff", action="store_true")
     ap.add_argument("--level", default="rg", choices=["rg", "sp"])
     ap.add_argument("--no-whiten", action="store_true")
+    ap.add_argument("--n-rounds", type=int, default=2)
     ap.add_argument("--out-json", default="")
     ap.add_argument("--gpu", type=int, default=0)
     args = ap.parse_args()
@@ -543,7 +545,7 @@ def main():
         export_pt(
             st, k, args.regis_seed, args.open_mode, args.lam_prox, args.lam_unk,
             args.unk_mode, args.pos_c1, args.use_final_diff, args.export_pt, device,
-            level=args.level, no_whiten=args.no_whiten,
+            level=args.level, no_whiten=args.no_whiten, n_rounds=args.n_rounds,
         )
         return
 

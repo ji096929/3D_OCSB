@@ -294,6 +294,44 @@ def evaluate_sc200_official(model: nn.Module, test_dataset, device: torch.device
     miou_a = float(iou.mean())
     hm = float(2.0 * miou_b * miou_n / max(miou_b + miou_n, 1e-12)) if (miou_b > 0 and miou_n > 0) else 0.0
     all_names = BASE_NAMES + NOVEL_NAMES
+    novel_diag = {}
+    for ni, cname in enumerate(NOVEL_NAMES):
+        ci = NUM_BASE + ni
+        row = conf_mat[ci]
+        col = conf_mat[:, ci]
+        gt_tot = int(row.sum())
+        pr_tot = int(col.sum())
+        tp_i = int(row[ci])
+        rec_i = 100.0 * tp_i / max(gt_tot, 1)
+        prec_i = 100.0 * tp_i / max(pr_tot, 1)
+        fn_tot = max(gt_tot - tp_i, 0)
+        fn_base = int(row[:NUM_BASE].sum())
+        fn_nov = max(fn_tot - fn_base, 0)
+        row_other = row.copy()
+        row_other[ci] = 0
+        top3 = np.argsort(-row_other)[:3]
+        top3_list = [
+            [all_names[int(j)], round(100.0 * float(row_other[j]) / max(gt_tot, 1), 1)]
+            for j in top3 if row_other[j] > 0
+        ]
+        fp_col = col.copy()
+        fp_col[ci] = 0
+        top3_fp = np.argsort(-fp_col)[:3]
+        top3_fp_list = [
+            [all_names[int(j)], round(100.0 * float(fp_col[j]) / max(pr_tot, 1), 1)]
+            for j in top3_fp if fp_col[j] > 0
+        ]
+        novel_diag[cname] = dict(
+            iou=round(float(iou[ci]), 2),
+            prec=round(prec_i, 1),
+            rec=round(rec_i, 1),
+            gt_pts=gt_tot,
+            pred_pts=pr_tot,
+            fn_to_base_pct=round(100.0 * fn_base / max(gt_tot, 1), 1),
+            fn_to_nov_pct=round(100.0 * fn_nov / max(gt_tot, 1), 1),
+            top3_gt_pred=top3_list,
+            top3_fp_from=top3_fp_list,
+        )
     if rank == 0:
         print(
             f"[OFFICIAL_SC200_VAL {len(test_dataset)} scenes ({time.time()-t0:.1f}s)] "
@@ -308,6 +346,7 @@ def evaluate_sc200_official(model: nn.Module, test_dataset, device: torch.device
         per_class_base={BASE_NAMES[i]: round(float(iou[i]), 2) for i in range(NUM_BASE)},
         per_class_novel={NOVEL_NAMES[i]: round(float(iou[NUM_BASE + i]), 2) for i in range(NUM_NOVEL)},
         per_class_all={all_names[i]: round(float(iou[i]), 2) for i in range(num_cls)},
+        novel_diag=novel_diag,
     )
 
 
