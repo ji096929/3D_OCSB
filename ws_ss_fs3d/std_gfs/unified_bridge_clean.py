@@ -456,6 +456,8 @@ def export_pt(
     level: str = "rg",
     no_whiten: bool = False,
     n_rounds: int = 2,
+    sup_mode: str = "legacy",
+    ckpt_path: str = "",
 ):
     """Exports exact voxel-level compact .pt pseudo-labels {scene: (int8 vp, float16 vw)} for Stage-2 training."""
     nb, nn_ = st["num_base"], st["num_novel"]
@@ -477,7 +479,14 @@ def export_pt(
         )
     else:
         Z_use, S10_use, base_pools_use, W_base_use = lv["Z"], lv["S10"], st["base_pools"], st["W_base"]
-        sup_pools_use = sup["rg"]["pools_pure"] if level == "rg" else sup["sp"]["pools"]
+        if sup_mode == "mpos_sp_crop":
+            assert ckpt_path and os.path.isfile(ckpt_path), f"mpos_sp_crop requires valid --ckpt, got {ckpt_path}"
+            from ws_ss_fs3d.std_gfs.mpos_support import extract_exact_mpos_support_pools
+
+            mpos = extract_exact_mpos_support_pools(st, ckpt_path, k_shot, regis_seed, device)
+            sup_pools_use = mpos["sp_crop_pools"]
+        else:
+            sup_pools_use = sup["rg"]["pools_pure"] if level == "rg" else sup["sp"]["pools"]
 
     if open_mode == "proto":
         W_a = torch.cat([W_base_use, torch.stack([F.normalize(p.mean(0), dim=-1) for p in sup_pools_use], 0)], 0)
@@ -530,6 +539,8 @@ def main():
     ap.add_argument("--level", default="rg", choices=["rg", "sp"])
     ap.add_argument("--no-whiten", action="store_true")
     ap.add_argument("--n-rounds", type=int, default=2)
+    ap.add_argument("--sup-mode", default="legacy", choices=["legacy", "mpos_sp_crop"])
+    ap.add_argument("--ckpt", default="")
     ap.add_argument("--data-root", default="")
     ap.add_argument("--cache-dir", default="")
     ap.add_argument("--pack-path", default="")
@@ -550,12 +561,16 @@ def main():
         st = build_dataset_state("sc200", dr, cd, pp, device)
 
     if args.export_pt:
-        k = int(args.shots.split(",")[0].strip())
-        export_pt(
-            st, k, args.regis_seed, args.open_mode, args.lam_prox, args.lam_unk,
-            args.unk_mode, args.pos_c1, args.use_final_diff, args.export_pt, device,
-            level=args.level, no_whiten=args.no_whiten, n_rounds=args.n_rounds,
-        )
+        ks = [int(x.strip()) for x in args.shots.split(",")]
+        pts = [x.strip() for x in args.export_pt.split(",")]
+        assert len(pts) == len(ks) or len(pts) == 1, f"Mismatch --shots ({ks}) vs --export-pt ({pts})"
+        for k, out_pt in zip(ks[: len(pts)], pts):
+            export_pt(
+                st, k, args.regis_seed, args.open_mode, args.lam_prox, args.lam_unk,
+                args.unk_mode, args.pos_c1, args.use_final_diff, out_pt, device,
+                level=args.level, no_whiten=args.no_whiten, n_rounds=args.n_rounds,
+                sup_mode=args.sup_mode, ckpt_path=args.ckpt,
+            )
         return
 
     shots = [int(x.strip()) for x in args.shots.split(",")]
