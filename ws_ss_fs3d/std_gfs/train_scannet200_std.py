@@ -46,6 +46,11 @@ from ws_ss_fs3d.std_gfs.stage2_decoupled import (  # noqa: E402
     compute_mass_conserving_scale,
     compute_stage2_loss,
 )
+from ws_ss_fs3d.std_gfs.ptv3_fast_attn import (  # noqa: E402
+    compute_grad_norm_gpu,
+    enable_tf32_and_spconv,
+    sdpa_fp16_context,
+)
 from ws_ss_fs3d.std_gfs.scannet200_probe import BASE_NAMES, NOVEL_NAMES, NUM_BASE, NUM_NOVEL  # noqa: E402
 
 
@@ -239,10 +244,20 @@ def build_sc200_model(ckpt_path: str, device: torch.device, enable_flash: bool =
 
 
 @torch.no_grad()
-def evaluate_sc200_official(model: nn.Module, test_dataset, device: torch.device, is_ddp: bool, rank: int, world_size: int) -> dict:
-    """Exact official GFSSemSegTester fragment inference on all 312 ScanNet200 val scenes (DDP-sharded, pure fp32).
+def evaluate_sc200_official(
+    model: nn.Module,
+    test_dataset,
+    device: torch.device,
+    is_ddp: bool,
+    rank: int,
+    world_size: int,
+    eval_max_pts: int = 400000,
+    eval_max_frags: int = 16,
+    eval_attn_fp16: bool = False,
+) -> dict:
+    """Exact official GFSSemSegTester fragment inference on all 312 ScanNet200 val scenes (DDP-sharded).
 
-    Uses background CPU prefetching + fragment micro-batching (index_add_) for ~5x faster eval with 0.00% parity diff.
+    Uses GPU-resident softmax + index_add_ + argmax (only 1D pred_cls returned to CPU) and tunable micro-batch packing.
     """
     from concurrent.futures import ThreadPoolExecutor
 
@@ -254,24 +269,24 @@ def evaluate_sc200_official(model: nn.Module, test_dataset, device: torch.device
     t0 = time.time()
 
     indices = list(range(rank, len(test_dataset), world_size))
-    with ThreadPoolExecutor(max_workers=4) as ex:
-        futs = [ex.submit(test_dataset.__getitem__, idx) for idx in indices[:4]]
-        next_sub = 4
-        for pos in range(len(indices)):
+    n_workers = min(2, max(1, os.cpu_count() or 2))
+    with sdpa_fp16_context(eval_attn_fp16), ThreadPoolExecutor(max_workers=n_workers) as ex:
+        futs = [ex.submit(test_dataset.__getitem__, idx) for idx in indices[:n_workers]]
+        next_sub = n_workers
+        for _ in range(len(indices)):
             data_dict = futs.pop(0).result()
             if next_sub < len(indices):
                 futs.append(ex.submit(test_dataset.__getitem__, indices[next_sub]))
                 next_sub += 1
             fragment_list = data_dict.pop("fragment_list")
             segment = data_dict.pop("segment")
-            pred = torch.zeros((segment.size, num_cls), dtype=torch.float32)
+            pred_gpu = torch.zeros((segment.size, num_cls), dtype=torch.float32, device=device)
 
-            # Pack small fragments into micro-batches up to 200k points (exact eval-mode PTv3 parity)
             cur_grp, cur_pts = [], 0
             groups = []
             for frag in fragment_list:
                 n_f = int(frag["coord"].shape[0])
-                if cur_grp and (cur_pts + n_f > 200000 or len(cur_grp) >= 4):
+                if cur_grp and (cur_pts + n_f > eval_max_pts or len(cur_grp) >= eval_max_frags):
                     groups.append(cur_grp)
                     cur_grp, cur_pts = [frag], n_f
                 else:
@@ -285,13 +300,13 @@ def evaluate_sc200_official(model: nn.Module, test_dataset, device: torch.device
                 for k, v in inp.items():
                     if isinstance(v, torch.Tensor):
                         inp[k] = v.to(device, non_blocking=True)
-                idx_part = inp["index"].cpu().long()
+                idx_part = inp["index"].long()
                 lg = raw_m(inp)["seg_logits"]
-                p_part = F.softmax(lg.float(), dim=-1).cpu()
-                pred.index_add_(0, idx_part, p_part)
-                del inp, lg, p_part
-            pred_cls = pred.argmax(dim=1).numpy().astype(np.int64)
-            del pred
+                p_part = F.softmax(lg.float(), dim=-1)
+                pred_gpu.index_add_(0, idx_part, p_part)
+                del inp, lg, p_part, idx_part
+            pred_cls = pred_gpu.argmax(dim=1).cpu().numpy().astype(np.int64)
+            del pred_gpu
             if "origin_segment" in data_dict:
                 pred_cls = pred_cls[data_dict["inverse"]]
                 segment = data_dict["origin_segment"]
@@ -395,24 +410,39 @@ def main():
     ap.add_argument("--alpha-coarse", type=float, default=0.25)
     ap.add_argument("--mass-tau", type=float, default=0.0)
     ap.add_argument("--no-flash", action="store_true")
+    ap.add_argument("--eval-z0", action="store_true", help="Run extra z0_only diagnostic eval pass (doubles eval time)")
+    ap.add_argument("--val-cache-dir", default="", help="Optional offline lossless val fragment cache directory")
+    ap.add_argument("--eval-max-pts", type=int, default=400000)
+    ap.add_argument("--eval-max-frags", type=int, default=16)
+    ap.add_argument("--eval-attn-fp16", action="store_true", help="Cast Q/K/V to FP16 inside SDPA during eval")
+    ap.add_argument("--no-tf32", action="store_true", help="Disable TF32 Tensor Core paths for matmul/cuDNN/spconv")
+    ap.add_argument("--amp-dtype", default="fp16", choices=["fp16", "bf16"])
     ap.add_argument("--save-ckpt", default="")
     ap.add_argument("--eval-only-ckpt", default="")
     ap.add_argument("--gpu", type=int, default=0)
     ap.add_argument("--out-json", required=True)
     args = ap.parse_args()
 
+    tf32_cfg = enable_tf32_and_spconv(allow_tf32=(not args.no_tf32))
     is_ddp, rank, world_size, device = init_dist_if_needed(args.gpu)
     set_seed(args.train_seed + rank)
     t0 = time.time()
+    if rank == 0:
+        print(f"[INFRA_SC200] tf32={tf32_cfg} amp={args.amp_dtype} eval_attn_fp16={args.eval_attn_fp16} eval_max_pts={args.eval_max_pts} eval_max_frags={args.eval_max_frags} val_cache={args.val_cache_dir or 'OFF'}", flush=True)
 
-    test_cfg_d = build_sc200_test_cfg()
-    test_ds = ScanNet200Dataset_TEST(
-        split="val",
-        data_root=args.data_root,
-        transform=test_cfg_d["transform"],
-        test_mode=True,
-        test_cfg=ConfigDict(test_cfg_d["test_cfg"]),
-    )
+    if args.val_cache_dir and os.path.isfile(os.path.join(args.val_cache_dir, "meta.json")):
+        from ws_ss_fs3d.std_gfs.build_val_cache import CachedValDataset
+
+        test_ds = CachedValDataset(args.val_cache_dir)
+    else:
+        test_cfg_d = build_sc200_test_cfg()
+        test_ds = ScanNet200Dataset_TEST(
+            split="val",
+            data_root=args.data_root,
+            transform=test_cfg_d["transform"],
+            test_mode=True,
+            test_cfg=ConfigDict(test_cfg_d["test_cfg"]),
+        )
 
     model = build_sc200_model(args.ckpt, device=device, enable_flash=(not args.no_flash))
     use_cross = args.cross_mode != "none"
@@ -426,7 +456,11 @@ def main():
         sd = ck.get("state_dict", ck)
         clean_sd = {(k[7:] if k.startswith("module.") else k): v for k, v in sd.items()}
         model.load_state_dict(clean_sd, strict=True)
-        res_final = evaluate_sc200_official(model, test_ds, device, is_ddp, rank, world_size)
+        res_final = evaluate_sc200_official(
+            model, test_ds, device, is_ddp, rank, world_size,
+            eval_max_pts=args.eval_max_pts, eval_max_frags=args.eval_max_frags,
+            eval_attn_fp16=args.eval_attn_fp16,
+        )
         if rank == 0:
             os.makedirs(os.path.dirname(args.out_json), exist_ok=True)
             with open(args.out_json, "w", encoding="utf-8") as f:
@@ -471,9 +505,14 @@ def main():
     ]
     if cross_params:
         pgs.append(dict(params=cross_params, lr=args.lr_cross))
-    opt = torch.optim.Adam(pgs)
+    try:
+        opt = torch.optim.Adam(pgs, fused=True)
+    except Exception:
+        opt = torch.optim.Adam(pgs)
     sched = torch.optim.lr_scheduler.MultiStepLR(opt, milestones=[50, 100], gamma=0.5)
-    scaler = torch.cuda.amp.GradScaler(enabled=True)
+    amp_dt = torch.bfloat16 if args.amp_dtype == "bf16" else torch.float16
+    use_scaler = (amp_dt == torch.float16)
+    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
 
     eff_bs = args.batch_size * args.grad_accum * world_size
     if rank == 0:
@@ -488,9 +527,9 @@ def main():
     for ep in range(1, args.epochs + 1):
         model.train()
         opt.zero_grad(set_to_none=True)
-        ep_loss = 0.0
-        ep_loss_c = 0.0
-        ep_gnorm = 0.0
+        ep_loss_t = torch.zeros((), device=device, dtype=torch.float32)
+        ep_loss_c_t = torch.zeros((), device=device, dtype=torch.float32)
+        ep_gnorm_t = torch.zeros((), device=device, dtype=torch.float32)
         n_opt_steps = 0
         last_diag = {}
         n_batches = 0
@@ -512,15 +551,18 @@ def main():
             target = batch["segment"].long()
             pw = batch["pl_weight"].float()
             valid = (target >= 0) & (pw > 0.0)
-            with torch.cuda.amp.autocast(enabled=True):
+            with torch.amp.autocast("cuda", dtype=amp_dt, enabled=True):
                 if use_cross:
                     out = model(batch, target=target, tw=pw, valid=valid)
                 else:
                     out = model(batch)
-                loss, l_main_v, l_c_v = compute_stage2_loss(out, target, pw, valid, alpha_coarse=eff_alpha_c)
-            scaler.scale(loss / float(args.grad_accum)).backward()
-            ep_loss += l_main_v
-            ep_loss_c += l_c_v
+                loss, l_main_t, l_c_t = compute_stage2_loss(out, target, pw, valid, alpha_coarse=eff_alpha_c)
+            if use_scaler:
+                scaler.scale(loss / float(args.grad_accum)).backward()
+            else:
+                (loss / float(args.grad_accum)).backward()
+            ep_loss_t += l_main_t
+            ep_loss_c_t += l_c_t
             n_batches += 1
             if use_cross:
                 for dk in ("mean_rho", "dz2_rms", "z0_rms"):
@@ -528,33 +570,39 @@ def main():
                         last_diag[dk] = out[dk]
 
             if it % args.grad_accum == 0 or it == n_tot_b:
-                scaler.unscale_(opt)
-                gn_sq = 0.0
-                for p in raw_m.parameters():
-                    if p.grad is not None:
-                        gn_sq += float(p.grad.detach().float().pow(2).sum().item())
-                ep_gnorm += gn_sq ** 0.5
+                if use_scaler:
+                    scaler.unscale_(opt)
+                gn_t = compute_grad_norm_gpu(raw_m)
+                ep_gnorm_t += gn_t
                 n_opt_steps += 1
-                scaler.step(opt)
-                scaler.update()
+                if use_scaler:
+                    scaler.step(opt)
+                    scaler.update()
+                else:
+                    opt.step()
                 opt.zero_grad(set_to_none=True)
                 if not first_step_logged and rank == 0:
                     mem_gb = torch.cuda.max_memory_allocated(device) / (1024.0 ** 3)
                     print(
                         f"[FIRST_STEP_OK] ep={ep} it={it} loss={float(loss.item()):.4f} "
-                        f"gnorm={gn_sq**0.5:.3f} mem_gb={mem_gb:.2f} step_sec={time.time()-t_ep:.1f}",
+                        f"gnorm={float(gn_t.item()):.3f} mem_gb={mem_gb:.2f} step_sec={time.time()-t_ep:.1f}",
                         flush=True,
                     )
                     first_step_logged = True
 
         sched.step()
         if rank == 0:
+            ep_loss = float(ep_loss_t.item())
+            ep_loss_c = float(ep_loss_c_t.item())
+            ep_gnorm = float(ep_gnorm_t.item())
             extra = ""
             if use_cross:
+                def _val(v, dflt):
+                    return float(v.item()) if torch.is_tensor(v) else float(v) if v is not None else dflt
                 extra = (
                     f" lc={ep_loss_c/max(n_batches,1):.4f}"
-                    f" rho={last_diag.get('mean_rho', 1.0):.3f}"
-                    f" dz2/z0={last_diag.get('dz2_rms', 0.0):.2f}/{last_diag.get('z0_rms', 0.0):.2f}"
+                    f" rho={_val(last_diag.get('mean_rho', None), 1.0):.3f}"
+                    f" dz2/z0={_val(last_diag.get('dz2_rms', None), 0.0):.2f}/{_val(last_diag.get('z0_rms', None), 0.0):.2f}"
                 )
             print(
                 f"  [ep {ep:2d}/{args.epochs}] loss={ep_loss/max(n_batches,1):.4f} "
@@ -572,11 +620,19 @@ def main():
     if is_ddp:
         dist.barrier()
 
-    res_final = evaluate_sc200_official(model, test_ds, device, is_ddp, rank, world_size)
+    res_final = evaluate_sc200_official(
+        model, test_ds, device, is_ddp, rank, world_size,
+        eval_max_pts=args.eval_max_pts, eval_max_frags=args.eval_max_frags,
+        eval_attn_fp16=args.eval_attn_fp16,
+    )
     z0_diag = None
-    if use_cross:
+    if use_cross and args.eval_z0:
         raw_m.eval_branch = "z0_only"
-        res_z0 = evaluate_sc200_official(model, test_ds, device, is_ddp, rank, world_size)
+        res_z0 = evaluate_sc200_official(
+            model, test_ds, device, is_ddp, rank, world_size,
+            eval_max_pts=args.eval_max_pts, eval_max_frags=args.eval_max_frags,
+            eval_attn_fp16=args.eval_attn_fp16,
+        )
         raw_m.eval_branch = "fused"
         z0_diag = dict(mIoU_B=res_z0["mIoU_B"], mIoU_N=res_z0["mIoU_N"], HM=res_z0["HM"])
         if rank == 0:

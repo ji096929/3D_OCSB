@@ -58,6 +58,10 @@ from ws_ss_fs3d.std_gfs.gpu_augment import (  # noqa: E402
     identity_collate,
     preextract_nbmix_patch,
 )
+from ws_ss_fs3d.std_gfs.ptv3_fast_attn import (  # noqa: E402
+    enable_tf32_and_spconv,
+    sdpa_fp16_context,
+)
 from ws_ss_fs3d.std_gfs.scannetpp_probe import (  # noqa: E402
     BASE_LUT_100,
     BASE_NAMES,
@@ -664,6 +668,7 @@ def evaluate_scpp_official(
     is_ddp: bool = False,
     rank: int = 0,
     world_size: int = 1,
+    eval_attn_fp16: bool = False,
 ) -> dict:
     """Exact official GFSSemSegTester fragment inference on all 50 full-res ScanNet++ val rooms (OOM-safe, prefetched)."""
     from concurrent.futures import ThreadPoolExecutor
@@ -675,7 +680,7 @@ def evaluate_scpp_official(
     conf_mat = np.zeros((num_cls, num_cls), dtype=np.int64)
     t0 = time.time()
     indices = list(range(rank, len(test_dataset), world_size))
-    with ThreadPoolExecutor(max_workers=2) as ex:
+    with sdpa_fp16_context(eval_attn_fp16), ThreadPoolExecutor(max_workers=2) as ex:
         futs = [ex.submit(test_dataset.__getitem__, idx) for idx in indices[:2]]
         next_sub = 2
         for _ in range(len(indices)):
@@ -812,15 +817,22 @@ def main():
     ap.add_argument("--eval-mid", type=int, default=0)
     ap.add_argument("--gpu-aug", action="store_true")
     ap.add_argument("--no-flash", action="store_true")
+    ap.add_argument("--eval-z0", action="store_true", help="Run extra z0_only diagnostic eval pass (doubles eval time)")
+    ap.add_argument("--val-cache-dir", default="", help="Optional offline lossless val fragment cache directory")
+    ap.add_argument("--eval-attn-fp16", action="store_true", help="Cast Q/K/V to FP16 inside SDPA during eval")
+    ap.add_argument("--no-tf32", action="store_true", help="Disable TF32 Tensor Core paths for matmul/cuDNN/spconv")
     ap.add_argument("--save-ckpt", default="")
     ap.add_argument("--eval-only-ckpt", default="")
     ap.add_argument("--gpu", type=int, default=0)
     ap.add_argument("--out-json", required=True)
     args = ap.parse_args()
 
+    tf32_cfg = enable_tf32_and_spconv(allow_tf32=(not args.no_tf32))
     is_ddp, rank, world_size, device = init_dist_if_needed(args.gpu)
     set_seed(args.train_seed + rank)
     t0 = time.time()
+    if rank == 0:
+        print(f"[INFRA_SCPP] tf32={tf32_cfg} eval_attn_fp16={args.eval_attn_fp16} val_cache={args.val_cache_dir or 'OFF'}", flush=True)
 
     use_cross = args.mode == "full_online_mem"
     use_gd_cross = (args.cross_mode != "none") and (not use_cross)
@@ -828,14 +840,19 @@ def main():
     eff_reg_consist = args.reg_consist if use_online else 0.0
 
     if args.eval_only_ckpt:
-        test_cfg_d = build_official_test_cfg()
-        test_ds = ScanNetPPDataset_TEST(
-            split="val",
-            data_root=args.data_root,
-            transform=test_cfg_d["transform"],
-            test_mode=True,
-            test_cfg=ConfigDict(test_cfg_d["test_cfg"]),
-        )
+        if args.val_cache_dir and os.path.isfile(os.path.join(args.val_cache_dir, "meta.json")):
+            from ws_ss_fs3d.std_gfs.build_val_cache import CachedValDataset
+
+            test_ds = CachedValDataset(args.val_cache_dir)
+        else:
+            test_cfg_d = build_official_test_cfg()
+            test_ds = ScanNetPPDataset_TEST(
+                split="val",
+                data_root=args.data_root,
+                transform=test_cfg_d["transform"],
+                test_mode=True,
+                test_cfg=ConfigDict(test_cfg_d["test_cfg"]),
+            )
         model = build_regis_model(args.ckpt, use_cross_dec2=use_cross, device=device, enable_flash=(not args.no_flash))
         ck = torch.load(args.eval_only_ckpt, map_location="cpu", weights_only=False)
         sd = ck.get("state_dict", ck)
@@ -843,7 +860,10 @@ def main():
         model.load_state_dict(clean_eval_sd, strict=True)
         if rank == 0:
             print(f"[EVAL_ONLY] Loaded trained weights from {args.eval_only_ckpt}", flush=True)
-        res_final = evaluate_scpp_official(model, test_ds, device, is_ddp, rank, world_size)
+        res_final = evaluate_scpp_official(
+            model, test_ds, device, is_ddp, rank, world_size,
+            eval_attn_fp16=args.eval_attn_fp16,
+        )
         if rank == 0:
             os.makedirs(os.path.dirname(args.out_json), exist_ok=True)
             with open(args.out_json, "w", encoding="utf-8") as f:
@@ -1109,12 +1129,18 @@ def main():
     if is_ddp:
         dist.barrier()
 
-    res_final = evaluate_scpp_official(model, test_ds, device, is_ddp, rank, world_size)
+    res_final = evaluate_scpp_official(
+        model, test_ds, device, is_ddp, rank, world_size,
+        eval_attn_fp16=args.eval_attn_fp16,
+    )
     eval_history.append(dict(epoch=args.epochs, **res_final))
     z0_diag = None
-    if use_gd_cross:
+    if use_gd_cross and args.eval_z0:
         raw_m.eval_branch = "z0_only"
-        res_z0 = evaluate_scpp_official(model, test_ds, device, is_ddp, rank, world_size)
+        res_z0 = evaluate_scpp_official(
+            model, test_ds, device, is_ddp, rank, world_size,
+            eval_attn_fp16=args.eval_attn_fp16,
+        )
         raw_m.eval_branch = "fused"
         z0_diag = dict(mIoU_B=res_z0["mIoU_B"], mIoU_N=res_z0["mIoU_N"], HM=res_z0["HM"])
         if rank == 0:

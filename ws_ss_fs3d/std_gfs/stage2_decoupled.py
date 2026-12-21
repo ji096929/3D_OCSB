@@ -163,8 +163,8 @@ class GranularityDecoupledWrapper(nn.Module):
                 res = dict(seg_logits=z0 + dz2_pt)
                 if self.training:
                     with torch.no_grad():
-                        res["dz2_rms"] = float(dz2_pt.float().pow(2).mean().sqrt().item())
-                        res["z0_rms"] = float(z0.float().pow(2).mean().sqrt().item())
+                        res["dz2_rms"] = dz2_pt.detach().float().pow(2).mean().sqrt()
+                        res["z0_rms"] = z0.detach().float().pow(2).mean().sqrt()
                 return res
 
             # gd_route or gd_rescoarse during training
@@ -178,14 +178,17 @@ class GranularityDecoupledWrapper(nn.Module):
             dz2_pt_routed = rho_pt * dz2_pt_raw + (1.0 - rho_pt) * dz2_pt_raw.detach()
             z_fuse = z0.float() + dz2_pt_routed
 
+            # Keep diagnostic scalars on GPU to avoid per-step host sync stalls
+            v_f = valid_u.float()
+            rho_mean_gpu = (rho_u * v_f).sum() / v_f.sum().clamp_min(1.0)
             res = dict(
                 seg_logits=z_fuse,
-                mean_rho=float(rho_u[valid_u].mean().item()) if valid_u.any() else 1.0,
-                dz2_rms=float(dz2_pt_raw.detach().pow(2).mean().sqrt().item()),
-                z0_rms=float(z0.detach().float().pow(2).mean().sqrt().item()),
+                mean_rho=rho_mean_gpu.detach(),
+                dz2_rms=dz2_pt_raw.detach().pow(2).mean().sqrt(),
+                z0_rms=z0.detach().float().pow(2).mean().sqrt(),
             )
 
-            if self.cross_mode == "gd_rescoarse" and valid_u.any():
+            if self.cross_mode == "gd_rescoarse":
                 # Coarse-pooled frozen z0 + learnable dz2 residual (eliminates double-counting / temperature halving)
                 with torch.no_grad():
                     pi_v = pi[valid]
@@ -196,8 +199,8 @@ class GranularityDecoupledWrapper(nn.Module):
                 z_coarse = z0_bar + dz2
                 log_p = F.log_softmax(z_coarse, dim=-1)
                 ce_u = -(q_u * log_p).sum(dim=-1)
-                cw = (w_bar_u * rho_u)[valid_u]
-                res["coarse_loss"] = (ce_u[valid_u] * cw).sum() / cw.sum().clamp_min(1e-6)
+                cw = w_bar_u * rho_u * v_f
+                res["coarse_loss"] = (ce_u * cw).sum() / cw.sum().clamp_min(1e-6)
             else:
                 res["coarse_loss"] = z_fuse.sum() * 0.0
             return res
@@ -212,15 +215,18 @@ def compute_stage2_loss(
     valid: torch.Tensor,
     alpha_coarse: float = 0.0,
 ) -> tuple:
-    """Computes unified normalized Stage-2 loss (exact 1.0x base scale when alpha_coarse=0)."""
+    """Computes unified normalized Stage-2 loss without per-step GPU->CPU .item() sync stalls.
+
+    Returns (total_loss, loss_main_detached_gpu_scalar, loss_coarse_detached_gpu_scalar).
+    """
     lg = out["seg_logits"].float()
-    if valid.any():
-        ce = F.cross_entropy(lg, target, reduction="none", ignore_index=-1)
-        loss_main = (ce[valid] * tw[valid]).sum() / tw[valid].sum().clamp_min(1e-6)
-    else:
-        loss_main = lg.sum() * 0.0
+    # Branchless masked reduction avoids GPU->CPU valid.any() synchronization
+    safe_t = target.clamp_min(0)
+    ce = F.cross_entropy(lg, safe_t, reduction="none")
+    w_v = torch.where(valid, tw, torch.zeros_like(tw))
+    loss_main = (ce * w_v).sum() / w_v.sum().clamp_min(1e-6)
     loss_coarse = out.get("coarse_loss", None)
     if alpha_coarse > 0.0 and loss_coarse is not None:
         loss = loss_main + float(alpha_coarse) * loss_coarse
-        return loss, float(loss_main.item()), float(loss_coarse.item())
-    return loss_main, float(loss_main.item()), 0.0
+        return loss, loss_main.detach(), loss_coarse.detach()
+    return loss_main, loss_main.detach(), loss_main.detach() * 0.0
