@@ -4,10 +4,11 @@ import contextlib
 import torch
 
 
-def enable_tf32_and_spconv(allow_tf32: bool = True) -> dict:
+def enable_tf32_and_spconv(allow_tf32: bool = True, cudnn_benchmark: bool = True) -> dict:
     """Enables TF32 Tensor Core paths for matmul, cuDNN, and spconv (Blackwell sm_120 / Ampere+)."""
     torch.backends.cuda.matmul.allow_tf32 = bool(allow_tf32)
     torch.backends.cudnn.allow_tf32 = bool(allow_tf32)
+    torch.backends.cudnn.benchmark = bool(cudnn_benchmark)
     spconv_tf32 = None
     try:
         import spconv.constants as sc
@@ -19,6 +20,7 @@ def enable_tf32_and_spconv(allow_tf32: bool = True) -> dict:
     return dict(
         matmul_tf32=bool(torch.backends.cuda.matmul.allow_tf32),
         cudnn_tf32=bool(torch.backends.cudnn.allow_tf32),
+        cudnn_benchmark=bool(torch.backends.cudnn.benchmark),
         spconv_tf32=spconv_tf32,
     )
 
