@@ -172,11 +172,13 @@ def assemble_fast_nbmix_parts(
     pl_w_f16: np.ndarray,
     scene_anchors: dict,
     chosen_patches: list,
+    sup_weight: float = 1.0,
 ) -> dict:
     """Zero-copy CPU assembly of Novel-Base Mix parts (concat + fp32 cast deferred to GPU aug_stream)."""
     edges = ["bottom", "right", "top", "left"]
     z_min = scene_anchors["z_min"]
     parts = [(coord, color_u8, normal_f16, seg_i16, pl_w_f16, 1, None)]
+    sw_val = None if abs(float(sup_weight) - 1.0) < 1e-8 else float(sup_weight)
 
     for patch in chosen_patches:
         sel_edge = random.choice(edges)
@@ -189,7 +191,7 @@ def assemble_fast_nbmix_parts(
                 float(base_pt[1] - inst_pt[1]),
                 float(z_min - patch["z_min"]),
             )
-            parts.append((patch["coord"], patch["color"], patch["normal"], patch["segment"], None, 0, t_vec))
+            parts.append((patch["coord"], patch["color"], patch["normal"], patch["segment"], sw_val, 0, t_vec))
         else:
             ridx = int(patch["pos_idx"][random.randrange(len(patch["pos_idx"]))])
             c_all = patch["coord"]
@@ -212,7 +214,7 @@ def assemble_fast_nbmix_parts(
                 float(base_pt[1] - inst_pt[1]),
                 float(z_min - float(pc[:, 2].min())),
             )
-            parts.append((pc, pcol, pnrm, pseg, None, 0, t_vec))
+            parts.append((pc, pcol, pnrm, pseg, sw_val, 0, t_vec))
 
     return dict(name=name, parts=parts)
 
@@ -237,10 +239,12 @@ def augment_scpp_sample_gpu(
             seg_l.append(torch.as_tensor(pseg, device=device).long())
             n_p = tc.shape[0]
             msk_l.append(torch.full((n_p,), int(is_orig), dtype=torch.long, device=device))
-            if ppw is not None:
-                pw_l.append(torch.as_tensor(ppw, device=device).float())
-            else:
+            if ppw is None:
                 pw_l.append(torch.ones((n_p,), dtype=torch.float32, device=device))
+            elif isinstance(ppw, (int, float)):
+                pw_l.append(torch.full((n_p,), float(ppw), dtype=torch.float32, device=device))
+            else:
+                pw_l.append(torch.as_tensor(ppw, device=device).float())
         coord = torch.cat(c_l, dim=0)
         color = torch.cat(col_l, dim=0)
         normal = torch.cat(nrm_l, dim=0)

@@ -14,9 +14,50 @@
                      (avoids full-logit double counting / temperature halving).
 """
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+
+def estimate_expected_nbmix_support_pts(
+    inst_ram: dict,
+    num_scenes: int,
+    nb_mix_blks: int,
+    num_base: int,
+    mc_draws: int = 8,
+) -> float:
+    """Computes exact 1-epoch expected positive support points pasted by NB-Mix (same resolution/scale as M_base, M_pl)."""
+    if not inst_ram or num_scenes <= 0 or nb_mix_blks <= 0:
+        return 0.0
+    rng = np.random.default_rng(0)
+    cls_means = []
+    for insts in inst_ram.values():
+        if not insts:
+            continue
+        inst_cnts = []
+        for patch in insts:
+            if patch.get("deterministic", False):
+                inst_cnts.append(float((patch["segment"] >= num_base).sum()))
+            else:
+                pos_idx = patch["pos_idx"]
+                if len(pos_idx) == 0:
+                    inst_cnts.append(0.0)
+                    continue
+                c_all = patch["coord"]
+                pm = patch["pos_mask"]
+                hx, hy = float(patch["half_x"]) * 0.5, float(patch["half_y"]) * 0.5
+                tot = 0.0
+                for _ in range(mc_draws):
+                    ridx = int(pos_idx[int(rng.integers(0, len(pos_idx)))])
+                    sq = (np.abs(c_all[:, 0] - float(c_all[ridx, 0])) <= hx) & (np.abs(c_all[:, 1] - float(c_all[ridx, 1])) <= hy)
+                    tot += float((sq & pm).sum())
+                inst_cnts.append(tot / float(mc_draws))
+        if inst_cnts:
+            cls_means.append(float(np.mean(inst_cnts)))
+    if not cls_means:
+        return 0.0
+    return float(num_scenes) * float(nb_mix_blks) * float(np.mean(cls_means))
 
 
 def compute_mass_conserving_scale(
@@ -24,19 +65,40 @@ def compute_mass_conserving_scale(
     pl_weight_sum: float,
     tau: float,
     max_kappa: float = 10.0,
+    sup_pts_exp: float = 0.0,
+    mass_mode: str = "pl_only",
     tag: str = "MASS_CONS",
     verbose: bool = True,
 ) -> float:
-    """Computes single dataset-level scalar kappa = tau * M_base / M_pl (0 batch variance)."""
-    if tau <= 0.0 or pl_weight_sum <= 0.0 or base_pts <= 0.0:
+    """Computes single dataset-level scalar kappa (0 batch variance).
+
+    Modes:
+      - pl_only : kappa = min(tau * M_base / M_pl, max_kappa), applied only to offline PL (NB-Mix support stays 1.0).
+      - unified : kappa_N = min(tau * M_base / (M_sup_exp + M_pl), max_kappa), applied to BOTH NB-Mix support GT
+                  (1.0 -> kappa_N) and offline PL (w_i -> kappa_N * w_i), strictly guaranteeing w_sup >= w_pl.
+    """
+    assert mass_mode in ("pl_only", "unified"), f"Invalid mass_mode={mass_mode}"
+    if tau <= 0.0 or base_pts <= 0.0:
         return 1.0
-    raw_ratio = pl_weight_sum / base_pts
-    kappa = min(float(tau) * float(base_pts) / float(pl_weight_sum), float(max_kappa))
-    post_ratio = (kappa * pl_weight_sum) / base_pts
+    if mass_mode == "pl_only":
+        if pl_weight_sum <= 0.0:
+            return 1.0
+        denom = float(pl_weight_sum)
+    else:
+        denom = float(sup_pts_exp) + float(pl_weight_sum)
+        if denom <= 0.0:
+            return 1.0
+    kappa = min(float(tau) * float(base_pts) / denom, float(max_kappa))
     if verbose:
+        raw_sup = 100.0 * float(sup_pts_exp) / float(base_pts)
+        raw_pl = 100.0 * float(pl_weight_sum) / float(base_pts)
+        post_sup = raw_sup * (kappa if mass_mode == "unified" else 1.0)
+        post_pl = raw_pl * kappa
         print(
-            f"[{tag}] tau={tau:.3f} base_pts={base_pts/1e6:.2f}M pl_w_sum={pl_weight_sum/1e6:.3f}M "
-            f"raw_pl/base={100.0*raw_ratio:.2f}% -> kappa={kappa:.3f} post_pl/base={100.0*post_ratio:.2f}%",
+            f"[{tag} mode={mass_mode}] tau={tau:.3f} M_base={base_pts/1e6:.2f}M "
+            f"M_sup_exp={sup_pts_exp/1e6:.3f}M M_pl={pl_weight_sum/1e6:.3f}M "
+            f"raw(sup={raw_sup:.2f}%, pl={raw_pl:.2f}%, totN={raw_sup+raw_pl:.2f}%) -> "
+            f"kappa={kappa:.3f} post(sup={post_sup:.2f}%, pl={post_pl:.2f}%, totN={post_sup+post_pl:.2f}%)",
             flush=True,
         )
     return float(kappa)

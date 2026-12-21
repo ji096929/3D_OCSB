@@ -59,6 +59,7 @@ from ws_ss_fs3d.std_gfs.gpu_augment import (  # noqa: E402
     preextract_nbmix_patch,
 )
 from ws_ss_fs3d.std_gfs.ptv3_fast_attn import (  # noqa: E402
+    compute_grad_norm_gpu,
     enable_tf32_and_spconv,
     half_eval_context,
 )
@@ -75,6 +76,7 @@ from ws_ss_fs3d.std_gfs.stage2_decoupled import (  # noqa: E402
     GranularityDecoupledWrapper,
     compute_mass_conserving_scale,
     compute_stage2_loss,
+    estimate_expected_nbmix_support_pts,
 )
 
 
@@ -178,6 +180,7 @@ class ScanNetPPPure3DTrainDataset(ScanNetPPDataset_REGISTrain):
         pl_weight_scale: float = 1.0,
         pl_const_weight: float = -1.0,
         mass_tau: float = 0.0,
+        mass_mode: str = "pl_only",
         live_pl_state: dict = None,
         cache_dir: str = "",
         chunk_reg_info: dict = None,
@@ -190,7 +193,9 @@ class ScanNetPPPure3DTrainDataset(ScanNetPPDataset_REGISTrain):
         self.pl_weight_scale = float(pl_weight_scale)
         self.pl_const_weight = float(pl_const_weight)
         self.mass_tau = float(mass_tau)
+        self.mass_mode = str(mass_mode)
         self.mass_kappa = 1.0
+        self.sup_weight_scale = 1.0
         self.live_pl_state = live_pl_state  # shared dict: ch_name -> (vox_pl int8, vox_w float16)
         self.cache_dir = cache_dir
         self.chunk_reg_info = chunk_reg_info  # ch_name -> (rg_off, r_sp, v_sp)
@@ -244,19 +249,6 @@ class ScanNetPPPure3DTrainDataset(ScanNetPPDataset_REGISTrain):
                 self._ram_chunks = list(ex.map(_load_1cm, self.data_list))
             self._name_to_ram = {e[0]: e for e in self._ram_chunks}
 
-            if self.mass_tau > 0.0 and (self._pl_dict is not None or self.pl_dir):
-                base_pts = sum(int(((e[4] >= 0) & (e[4] < NUM_BASE)).sum()) for e in self._ram_chunks)
-                pl_w_sum = sum(float(e[5][e[4] >= NUM_BASE].astype(np.float64).sum()) for e in self._ram_chunks)
-                kappa = compute_mass_conserving_scale(
-                    base_pts, pl_w_sum, self.mass_tau, tag="SCPP_MASS_CONS", verbose=(int(os.environ.get("RANK", "0")) == 0)
-                )
-                self.mass_kappa = kappa
-                if kappa != 1.0:
-                    for e in self._ram_chunks:
-                        m_pl = e[4] >= NUM_BASE
-                        if m_pl.any():
-                            e[5][m_pl] = (e[5][m_pl].astype(np.float32) * kappa).astype(np.float16)
-
             # Pre-extract K-shot support NB-Mix patches & 4 edge anchors once at startup (zero CPU copy per step!)
             self._fast_inst_ram = {}
             for cid_str in self.novel_classes:
@@ -270,12 +262,31 @@ class ScanNetPPPure3DTrainDataset(ScanNetPPDataset_REGISTrain):
                         insts.append(preextract_nbmix_patch(coord, color, normal, (seg_raw == cid_int).astype(np.int32), cls_mapped))
                 if len(insts) == len(self.regis_cls2scans[cid_str]):
                     self._fast_inst_ram[cid_str] = insts
+
+            self.sup_pts_exp = estimate_expected_nbmix_support_pts(self._fast_inst_ram, len(self._ram_chunks), self.nb_mix_blks, NUM_BASE)
+            if self.mass_tau > 0.0 and (self._pl_dict is not None or self.pl_dir or self.mass_mode == "unified"):
+                base_pts = sum(int(((e[4] >= 0) & (e[4] < NUM_BASE)).sum()) for e in self._ram_chunks)
+                pl_w_sum = sum(float(e[5][e[4] >= NUM_BASE].astype(np.float64).sum()) for e in self._ram_chunks)
+                kappa = compute_mass_conserving_scale(
+                    base_pts, pl_w_sum, self.mass_tau,
+                    sup_pts_exp=self.sup_pts_exp, mass_mode=self.mass_mode,
+                    tag="SCPP_MASS_CONS", verbose=(int(os.environ.get("RANK", "0")) == 0),
+                )
+                self.mass_kappa = kappa
+                if self.mass_mode == "unified":
+                    self.sup_weight_scale = kappa
+                if kappa != 1.0:
+                    for e in self._ram_chunks:
+                        m_pl = e[4] >= NUM_BASE
+                        if m_pl.any():
+                            e[5][m_pl] = (e[5][m_pl].astype(np.float32) * kappa).astype(np.float16)
+
             if int(os.environ.get("RANK", "0")) == 0:
                 pl_tag = "PT" if self._pl_dict else ("DIR" if self.pl_dir else "OFF")
                 print(
                     f"[SCPP_RAM_1CM] Preloaded {len(self._ram_chunks)} 1cm chunks + "
                     f"{len(self._fast_inst_ram)}/{len(self.novel_classes)} pre-cropped support classes in "
-                    f"{time.time()-t_ram:.1f}s (pl={pl_tag})",
+                    f"{time.time()-t_ram:.1f}s (pl={pl_tag} sup_w={self.sup_weight_scale:.3f})",
                     flush=True,
                 )
         elif self.mass_tau > 0.0 and self._pl_dict is not None:
@@ -323,7 +334,7 @@ class ScanNetPPPure3DTrainDataset(ScanNetPPDataset_REGISTrain):
             sample_name, coord, color, normal, seg_base, pl_w, _, anchors = self._ram_chunks[idx % len(self._ram_chunks)]
             selected_novels = random.sample(self.novel_classes, self.nb_mix_blks)
             chosen = [random.choice(self._fast_inst_ram[nc]) for nc in selected_novels]
-            return assemble_fast_nbmix_parts(sample_name, coord, color, normal, seg_base, pl_w, anchors, chosen)
+            return assemble_fast_nbmix_parts(sample_name, coord, color, normal, seg_base, pl_w, anchors, chosen, sup_weight=self.sup_weight_scale)
 
         data_path = self.data_list[idx % len(self.data_list)]
         sample_name = self.get_data_name(idx)
@@ -830,6 +841,7 @@ def main():
     ap.add_argument("--cross-mode", default="none", choices=["none", "m5", "gd_route", "gd_rescoarse"])
     ap.add_argument("--alpha-coarse", type=float, default=0.25)
     ap.add_argument("--mass-tau", type=float, default=0.0)
+    ap.add_argument("--mass-mode", default="pl_only", choices=["pl_only", "unified"])
     ap.add_argument("--reg-consist", type=float, default=0.25)
     ap.add_argument("--evolve-every", type=int, default=4)
     ap.add_argument("--eval-mid", type=int, default=0)
@@ -914,6 +926,7 @@ def main():
         pl_weight_scale=args.pl_weight_scale,
         pl_const_weight=args.pl_const_weight,
         mass_tau=args.mass_tau,
+        mass_mode=args.mass_mode,
         live_pl_state=live_pl_state,
         cache_dir=args.cache_dir,
         chunk_reg_info=chunk_reg_info,
@@ -950,14 +963,19 @@ def main():
             persistent_workers=(args.num_workers > 0 and not use_online),
         )
 
-    test_cfg_d = build_official_test_cfg()
-    test_ds = ScanNetPPDataset_TEST(
-        split="val",
-        data_root=args.data_root,
-        transform=test_cfg_d["transform"],
-        test_mode=True,
-        test_cfg=ConfigDict(test_cfg_d["test_cfg"]),
-    )
+    if args.val_cache_dir and os.path.isfile(os.path.join(args.val_cache_dir, "meta.json")):
+        from ws_ss_fs3d.std_gfs.build_val_cache import CachedValDataset
+
+        test_ds = CachedValDataset(args.val_cache_dir)
+    else:
+        test_cfg_d = build_official_test_cfg()
+        test_ds = ScanNetPPDataset_TEST(
+            split="val",
+            data_root=args.data_root,
+            transform=test_cfg_d["transform"],
+            test_mode=True,
+            test_cfg=ConfigDict(test_cfg_d["test_cfg"]),
+        )
 
     model = build_regis_model(args.ckpt, use_cross_dec2=use_cross, device=device, enable_flash=(not args.no_flash))
     if use_gd_cross:
@@ -985,9 +1003,12 @@ def main():
     ]
     if cross_params:
         pgs.append(dict(params=cross_params, lr=args.lr_cross))
-    opt = torch.optim.Adam(pgs)
+    try:
+        opt = torch.optim.Adam(pgs, fused=True)
+    except Exception:
+        opt = torch.optim.Adam(pgs)
     sched = torch.optim.lr_scheduler.MultiStepLR(opt, milestones=[50, 100], gamma=0.5)
-    scaler = torch.cuda.amp.GradScaler(enabled=True)
+    scaler = torch.amp.GradScaler("cuda", enabled=True)
 
     eff_bs = args.batch_size * args.grad_accum * world_size
     if rank == 0:
@@ -1005,9 +1026,12 @@ def main():
     for ep in range(1, args.epochs + 1):
         model.train()
         opt.zero_grad(set_to_none=True)
-        ep_loss = 0.0
-        ep_loss_c = 0.0
-        ep_gnorm = 0.0
+        ep_loss_t = torch.zeros((), device=device, dtype=torch.float32)
+        ep_loss_c_t = torch.zeros((), device=device, dtype=torch.float32)
+        ep_gnorm_t = torch.zeros((), device=device, dtype=torch.float32)
+        ep1_bw_t = torch.zeros((), device=device, dtype=torch.float32)
+        ep1_sw_t = torch.zeros((), device=device, dtype=torch.float32)
+        ep1_pw_t = torch.zeros((), device=device, dtype=torch.float32)
         n_opt_steps = 0
         last_diag = {}
         n_batches = 0
@@ -1043,23 +1067,22 @@ def main():
             target = batch["segment"].long()
             pw = batch["pl_weight"].float()
             valid = (target >= 0) & (pw > 0.0)
+            if ep == 1 and "mask" in batch:
+                orig_m = batch["mask"]
+                ep1_bw_t += torch.where(valid & (target < NUM_BASE), pw, torch.zeros_like(pw)).sum()
+                ep1_sw_t += torch.where(valid & (target >= NUM_BASE) & (orig_m == 0), pw, torch.zeros_like(pw)).sum()
+                ep1_pw_t += torch.where(valid & (target >= NUM_BASE) & (orig_m == 1), pw, torch.zeros_like(pw)).sum()
 
-            with torch.cuda.amp.autocast(enabled=True):
+            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=True):
                 if use_gd_cross:
                     out = model(batch, target=target, tw=pw, valid=valid)
-                    loss, l_main_v, l_c_v = compute_stage2_loss(out, target, pw, valid, alpha_coarse=eff_alpha_c)
+                    loss, l_main_t, l_c_t = compute_stage2_loss(out, target, pw, valid, alpha_coarse=eff_alpha_c)
                     for dk in ("mean_rho", "dz2_rms", "z0_rms"):
                         if dk in out:
                             last_diag[dk] = out[dk]
                 else:
                     out = model(batch)
-                    lg = out["seg_logits"]
-                    if valid.any():
-                        ce = F.cross_entropy(lg.float(), target, reduction="none", ignore_index=-1)
-                        loss = (ce[valid] * pw[valid]).sum() / pw[valid].sum().clamp_min(1e-6)
-                    else:
-                        loss = lg.sum() * 0.0
-                    l_main_v, l_c_v = float(loss.item()), 0.0
+                    loss, l_main_t, l_c_t = compute_stage2_loss(out, target, pw, valid, alpha_coarse=0.0)
 
                 if use_online and "con_dec0" in out and "con_dec2" in out and "instance" in batch:
                     con_d0 = out["con_dec0"]
@@ -1086,17 +1109,14 @@ def main():
                                 loss = loss + eff_reg_consist * loss_rc
 
             scaler.scale(loss / float(args.grad_accum)).backward()
-            ep_loss += l_main_v
-            ep_loss_c += l_c_v
+            ep_loss_t += l_main_t
+            ep_loss_c_t += l_c_t
             n_batches += 1
 
             if it % args.grad_accum == 0 or it == n_tot_b:
                 scaler.unscale_(opt)
-                gn_sq = 0.0
-                for p in raw_m.parameters():
-                    if p.grad is not None:
-                        gn_sq += float(p.grad.detach().float().pow(2).sum().item())
-                ep_gnorm += gn_sq ** 0.5
+                gn_t = compute_grad_norm_gpu(raw_m)
+                ep_gnorm_t += gn_t
                 n_opt_steps += 1
                 scaler.step(opt)
                 scaler.update()
@@ -1105,25 +1125,38 @@ def main():
                     mem_gb = torch.cuda.max_memory_allocated(device) / (1024.0 ** 3)
                     print(
                         f"[FIRST_STEP_OK] ep={ep} it={it} loss={float(loss.item()):.4f} "
-                        f"gnorm={gn_sq**0.5:.3f} mem_gb={mem_gb:.2f} step_sec={time.time()-t_ep:.1f}",
+                        f"gnorm={float(gn_t.item()):.3f} mem_gb={mem_gb:.2f} step_sec={time.time()-t_ep:.1f}",
                         flush=True,
                     )
                     first_step_logged = True
 
         sched.step()
         if rank == 0:
+            ep_loss = float(ep_loss_t.item())
+            ep_loss_c = float(ep_loss_c_t.item())
+            ep_gnorm = float(ep_gnorm_t.item())
             extra = ""
             if use_gd_cross:
+                def _val(v, dflt):
+                    return float(v.item()) if torch.is_tensor(v) else float(v) if v is not None else dflt
                 extra = (
                     f" lc={ep_loss_c/max(n_batches,1):.4f}"
-                    f" rho={last_diag.get('mean_rho', 1.0):.3f}"
-                    f" dz2/z0={last_diag.get('dz2_rms', 0.0):.2f}/{last_diag.get('z0_rms', 0.0):.2f}"
+                    f" rho={_val(last_diag.get('mean_rho', None), 1.0):.3f}"
+                    f" dz2/z0={_val(last_diag.get('dz2_rms', None), 0.0):.2f}/{_val(last_diag.get('z0_rms', None), 0.0):.2f}"
                 )
             print(
                 f"  [ep {ep:2d}/{args.epochs}] loss={ep_loss/max(n_batches,1):.4f} "
                 f"gnorm={ep_gnorm/max(n_opt_steps,1):.2f}{extra} ({time.time()-t_ep:.1f}s)",
                 flush=True,
             )
+            if ep == 1:
+                bw, sw, plw = float(ep1_bw_t.item()), float(ep1_sw_t.item()), float(ep1_pw_t.item())
+                b_safe = max(bw, 1.0)
+                print(
+                    f"  [EP1_REALIZED_MASS] base_w={bw/1e6:.2f}M sup_w={sw/1e6:.3f}M pl_w={plw/1e6:.3f}M | "
+                    f"sup/B={100.0*sw/b_safe:.2f}% pl/B={100.0*plw/b_safe:.2f}% totN/B={100.0*(sw+plw)/b_safe:.2f}%",
+                    flush=True,
+                )
 
         if use_online and ep < args.epochs and ep >= args.evolve_every and ep % args.evolve_every == 0:
             evolve_logs.append(online_mem.evolve(ep))

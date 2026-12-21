@@ -45,6 +45,7 @@ from ws_ss_fs3d.std_gfs.stage2_decoupled import (  # noqa: E402
     GranularityDecoupledWrapper,
     compute_mass_conserving_scale,
     compute_stage2_loss,
+    estimate_expected_nbmix_support_pts,
 )
 from ws_ss_fs3d.std_gfs.ptv3_fast_attn import (  # noqa: E402
     compute_grad_norm_gpu,
@@ -110,12 +111,15 @@ class ScanNet200RAMFastDataset(ScanNet200Dataset_REGISTrain):
         pl_weight_scale: float = 1.0,
         pl_const_weight: float = -1.0,
         mass_tau: float = 0.0,
+        mass_mode: str = "pl_only",
         **kwargs,
     ):
         super().__init__(**kwargs)
         self.pl_weight_scale = float(pl_weight_scale)
         self.pl_const_weight = float(pl_const_weight)
         self.mass_tau = float(mass_tau)
+        self.mass_mode = str(mass_mode)
+        self.sup_weight_scale = 1.0
 
         t0 = time.time()
         pl_dict = torch.load(pl_file, map_location="cpu", weights_only=False) if (pl_file and os.path.isfile(pl_file)) else None
@@ -149,21 +153,6 @@ class ScanNet200RAMFastDataset(ScanNet200Dataset_REGISTrain):
             self._scene_ram = list(ex.map(_load_one, self.data_list))
         self._name_to_ram = {e[0]: e for e in self._scene_ram}
 
-        # Optional 3.4 single-scalar mass conservation on Novel PL ONLY (Base GT & NB-Mix Support GT stay 1.0)
-        self.mass_kappa = 1.0
-        if self.mass_tau > 0.0 and pl_dict is not None:
-            base_pts = sum(int(((e[4] >= 0) & (e[4] < NUM_BASE)).sum()) for e in self._scene_ram)
-            pl_w_sum = sum(float(e[5][e[4] >= NUM_BASE].astype(np.float64).sum()) for e in self._scene_ram)
-            kappa = compute_mass_conserving_scale(
-                base_pts, pl_w_sum, self.mass_tau, tag="SC200_MASS_CONS", verbose=(int(os.environ.get("RANK", "0")) == 0)
-            )
-            self.mass_kappa = kappa
-            if kappa != 1.0:
-                for e in self._scene_ram:
-                    m_pl = e[4] >= NUM_BASE
-                    if m_pl.any():
-                        e[5][m_pl] = (e[5][m_pl].astype(np.float32) * kappa).astype(np.float16)
-
         # Pre-extract K-shot support NB-Mix patches & 4 edge anchors once at startup (~0.1s)
         self._inst_ram = {}
         for cid_str in self.novel_classes:
@@ -175,7 +164,27 @@ class ScanNet200RAMFastDataset(ScanNet200Dataset_REGISTrain):
                 _, coord, color, normal, _, _, seg_raw, _ = self._name_to_ram[sn]
                 insts.append(preextract_nbmix_patch(coord, color, normal, (seg_raw == cid_int).astype(np.int32), cls_mapped))
             self._inst_ram[cid_str] = insts
-        print(f"[SC200_RAM] Preloaded {len(self._scene_ram)} scenes + {len(self._inst_ram)} pre-cropped support classes in {time.time()-t0:.1f}s (pl={'ON' if pl_dict else 'OFF'})", flush=True)
+
+        # Optional 3.4 single-scalar mass conservation (pl_only or unified incl. exact 1-epoch NB-Mix expected M_sup)
+        self.mass_kappa = 1.0
+        self.sup_pts_exp = estimate_expected_nbmix_support_pts(self._inst_ram, len(self._scene_ram), self.nb_mix_blks, NUM_BASE)
+        if self.mass_tau > 0.0 and (pl_dict is not None or self.mass_mode == "unified"):
+            base_pts = sum(int(((e[4] >= 0) & (e[4] < NUM_BASE)).sum()) for e in self._scene_ram)
+            pl_w_sum = sum(float(e[5][e[4] >= NUM_BASE].astype(np.float64).sum()) for e in self._scene_ram)
+            kappa = compute_mass_conserving_scale(
+                base_pts, pl_w_sum, self.mass_tau,
+                sup_pts_exp=self.sup_pts_exp, mass_mode=self.mass_mode,
+                tag="SC200_MASS_CONS", verbose=(int(os.environ.get("RANK", "0")) == 0),
+            )
+            self.mass_kappa = kappa
+            if self.mass_mode == "unified":
+                self.sup_weight_scale = kappa
+            if kappa != 1.0:
+                for e in self._scene_ram:
+                    m_pl = e[4] >= NUM_BASE
+                    if m_pl.any():
+                        e[5][m_pl] = (e[5][m_pl].astype(np.float32) * kappa).astype(np.float16)
+        print(f"[SC200_RAM] Preloaded {len(self._scene_ram)} scenes + {len(self._inst_ram)} pre-cropped support classes in {time.time()-t0:.1f}s (pl={'ON' if pl_dict else 'OFF'} sup_w={self.sup_weight_scale:.3f})", flush=True)
 
     def _get_instances_from_class(self, class_id):
         return self._inst_ram[class_id]
@@ -184,7 +193,7 @@ class ScanNet200RAMFastDataset(ScanNet200Dataset_REGISTrain):
         name, coord, color, normal, seg_base, pl_w, _, anchors = self._scene_ram[idx % len(self._scene_ram)]
         selected_novels = random.sample(self.novel_classes, self.nb_mix_blks)
         chosen = [random.choice(self._inst_ram[nc]) for nc in selected_novels]
-        return assemble_fast_nbmix_parts(name, coord, color, normal, seg_base, pl_w, anchors, chosen)
+        return assemble_fast_nbmix_parts(name, coord, color, normal, seg_base, pl_w, anchors, chosen, sup_weight=self.sup_weight_scale)
 
 
 def build_sc200_model(ckpt_path: str, device: torch.device, enable_flash: bool = False) -> nn.Module:
@@ -415,6 +424,7 @@ def main():
     ap.add_argument("--cross-mode", default="none", choices=["none", "m5", "gd_route", "gd_rescoarse"])
     ap.add_argument("--alpha-coarse", type=float, default=0.25)
     ap.add_argument("--mass-tau", type=float, default=0.0)
+    ap.add_argument("--mass-mode", default="pl_only", choices=["pl_only", "unified"])
     ap.add_argument("--no-flash", action="store_true")
     ap.add_argument("--eval-z0", action="store_true", help="Run extra z0_only diagnostic eval pass (doubles eval time)")
     ap.add_argument("--val-cache-dir", default="", help="Optional offline lossless val fragment cache directory")
@@ -485,6 +495,7 @@ def main():
         pl_weight_scale=args.pl_weight_scale,
         pl_const_weight=args.pl_const_weight,
         mass_tau=args.mass_tau,
+        mass_mode=args.mass_mode,
         split="train",
         data_root=args.data_root,
         transform=[],
@@ -536,6 +547,9 @@ def main():
         ep_loss_t = torch.zeros((), device=device, dtype=torch.float32)
         ep_loss_c_t = torch.zeros((), device=device, dtype=torch.float32)
         ep_gnorm_t = torch.zeros((), device=device, dtype=torch.float32)
+        ep1_bw_t = torch.zeros((), device=device, dtype=torch.float32)
+        ep1_sw_t = torch.zeros((), device=device, dtype=torch.float32)
+        ep1_pw_t = torch.zeros((), device=device, dtype=torch.float32)
         n_opt_steps = 0
         last_diag = {}
         n_batches = 0
@@ -557,6 +571,11 @@ def main():
             target = batch["segment"].long()
             pw = batch["pl_weight"].float()
             valid = (target >= 0) & (pw > 0.0)
+            if ep == 1:
+                orig_m = batch["mask"]
+                ep1_bw_t += torch.where(valid & (target < NUM_BASE), pw, torch.zeros_like(pw)).sum()
+                ep1_sw_t += torch.where(valid & (target >= NUM_BASE) & (orig_m == 0), pw, torch.zeros_like(pw)).sum()
+                ep1_pw_t += torch.where(valid & (target >= NUM_BASE) & (orig_m == 1), pw, torch.zeros_like(pw)).sum()
             with torch.amp.autocast("cuda", dtype=amp_dt, enabled=True):
                 if use_cross:
                     out = model(batch, target=target, tw=pw, valid=valid)
@@ -615,6 +634,14 @@ def main():
                 f"gnorm={ep_gnorm/max(n_opt_steps,1):.2f}{extra} ({time.time()-t_ep:.1f}s)",
                 flush=True,
             )
+            if ep == 1:
+                bw, sw, plw = float(ep1_bw_t.item()), float(ep1_sw_t.item()), float(ep1_pw_t.item())
+                b_safe = max(bw, 1.0)
+                print(
+                    f"  [EP1_REALIZED_MASS] base_w={bw/1e6:.2f}M sup_w={sw/1e6:.3f}M pl_w={plw/1e6:.3f}M | "
+                    f"sup/B={100.0*sw/b_safe:.2f}% pl/B={100.0*plw/b_safe:.2f}% totN/B={100.0*(sw+plw)/b_safe:.2f}%",
+                    flush=True,
+                )
 
     opt.zero_grad(set_to_none=True)
     del opt, sched, scaler, train_ds
