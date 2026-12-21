@@ -60,7 +60,7 @@ from ws_ss_fs3d.std_gfs.gpu_augment import (  # noqa: E402
 )
 from ws_ss_fs3d.std_gfs.ptv3_fast_attn import (  # noqa: E402
     enable_tf32_and_spconv,
-    sdpa_fp16_context,
+    half_eval_context,
 )
 from ws_ss_fs3d.std_gfs.scannetpp_probe import (  # noqa: E402
     BASE_LUT_100,
@@ -668,9 +668,11 @@ def evaluate_scpp_official(
     is_ddp: bool = False,
     rank: int = 0,
     world_size: int = 1,
-    eval_attn_fp16: bool = False,
+    eval_max_pts: int = 1200000,
+    eval_max_frags: int = 24,
+    eval_fp16: bool = False,
 ) -> dict:
-    """Exact official GFSSemSegTester fragment inference on all 50 full-res ScanNet++ val rooms (OOM-safe, prefetched)."""
+    """Exact official GFSSemSegTester fragment inference on all 50 full-res ScanNet++ val rooms (OOM-safe, GPU accum)."""
     from concurrent.futures import ThreadPoolExecutor
 
     raw_m = model.module if isinstance(model, DDP) else model
@@ -680,7 +682,7 @@ def evaluate_scpp_official(
     conf_mat = np.zeros((num_cls, num_cls), dtype=np.int64)
     t0 = time.time()
     indices = list(range(rank, len(test_dataset), world_size))
-    with sdpa_fp16_context(eval_attn_fp16), ThreadPoolExecutor(max_workers=2) as ex:
+    with half_eval_context(raw_m, eval_fp16), ThreadPoolExecutor(max_workers=2) as ex:
         futs = [ex.submit(test_dataset.__getitem__, idx) for idx in indices[:2]]
         next_sub = 2
         for _ in range(len(indices)):
@@ -690,21 +692,37 @@ def evaluate_scpp_official(
                 next_sub += 1
             fragment_list = data_dict.pop("fragment_list")
             segment = data_dict.pop("segment")
-            # Keep large room prediction accumulator on CPU to prevent spconv OOM on huge ScanNet++ rooms
-            pred = torch.zeros((segment.size, num_cls), dtype=torch.float32)
+            pred_gpu = torch.zeros((segment.size, num_cls), dtype=torch.float32, device=device)
+
+            cur_grp, cur_pts, groups = [], 0, []
             for frag in fragment_list:
-                inp = collate_fn([frag])
+                n_f = int(frag["coord"].shape[0])
+                if cur_grp and (cur_pts + n_f > eval_max_pts or len(cur_grp) >= eval_max_frags):
+                    groups.append(cur_grp)
+                    cur_grp, cur_pts = [frag], n_f
+                else:
+                    cur_grp.append(frag)
+                    cur_pts += n_f
+            if cur_grp:
+                groups.append(cur_grp)
+
+            for grp in groups:
+                inp = collate_fn(grp)
                 for k, v in inp.items():
                     if isinstance(v, torch.Tensor):
                         inp[k] = v.to(device, non_blocking=True)
-                idx_part = inp["index"].cpu().long()
-                # Official GFSSemSegTester runs full-room inference in pure fp32 (fp16 autocast breaks spconv implicit_gemm on huge rooms)
+                if eval_fp16:
+                    if "feat" in inp and torch.is_tensor(inp["feat"]):
+                        inp["feat"] = inp["feat"].half()
+                    if "coord" in inp and torch.is_tensor(inp["coord"]):
+                        inp["coord"] = inp["coord"].half()
+                idx_part = inp["index"].long()
                 lg = raw_m(inp)["seg_logits"]
-                p_part = F.softmax(lg.float(), dim=-1).cpu()
-                pred.index_add_(0, idx_part, p_part)
-                del inp, lg, p_part
-            pred_cls = pred.argmax(dim=1).numpy().astype(np.int64)
-            del pred
+                p_part = F.softmax(lg.float(), dim=-1)
+                pred_gpu.index_add_(0, idx_part, p_part)
+                del inp, lg, p_part, idx_part
+            pred_cls = pred_gpu.argmax(dim=1).cpu().numpy().astype(np.int64)
+            del pred_gpu
             torch.cuda.empty_cache()
             if "origin_segment" in data_dict:
                 pred_cls = pred_cls[data_dict["inverse"]]
@@ -819,7 +837,9 @@ def main():
     ap.add_argument("--no-flash", action="store_true")
     ap.add_argument("--eval-z0", action="store_true", help="Run extra z0_only diagnostic eval pass (doubles eval time)")
     ap.add_argument("--val-cache-dir", default="", help="Optional offline lossless val fragment cache directory")
-    ap.add_argument("--eval-attn-fp16", action="store_true", help="Cast Q/K/V to FP16 inside SDPA during eval")
+    ap.add_argument("--eval-max-pts", type=int, default=1200000)
+    ap.add_argument("--eval-max-frags", type=int, default=24)
+    ap.add_argument("--eval-fp16", action="store_true", help="Run eval forward in pure FP16 + spconv ConvAlgo.Native (accum stays FP32)")
     ap.add_argument("--no-tf32", action="store_true", help="Disable TF32 Tensor Core paths for matmul/cuDNN/spconv")
     ap.add_argument("--save-ckpt", default="")
     ap.add_argument("--eval-only-ckpt", default="")
@@ -832,7 +852,7 @@ def main():
     set_seed(args.train_seed + rank)
     t0 = time.time()
     if rank == 0:
-        print(f"[INFRA_SCPP] tf32={tf32_cfg} eval_attn_fp16={args.eval_attn_fp16} val_cache={args.val_cache_dir or 'OFF'}", flush=True)
+        print(f"[INFRA_SCPP] tf32={tf32_cfg} eval_fp16={args.eval_fp16} eval_max_pts={args.eval_max_pts} eval_max_frags={args.eval_max_frags} val_cache={args.val_cache_dir or 'OFF'}", flush=True)
 
     use_cross = args.mode == "full_online_mem"
     use_gd_cross = (args.cross_mode != "none") and (not use_cross)
@@ -862,7 +882,8 @@ def main():
             print(f"[EVAL_ONLY] Loaded trained weights from {args.eval_only_ckpt}", flush=True)
         res_final = evaluate_scpp_official(
             model, test_ds, device, is_ddp, rank, world_size,
-            eval_attn_fp16=args.eval_attn_fp16,
+            eval_max_pts=args.eval_max_pts, eval_max_frags=args.eval_max_frags,
+            eval_fp16=args.eval_fp16,
         )
         if rank == 0:
             os.makedirs(os.path.dirname(args.out_json), exist_ok=True)
@@ -1131,7 +1152,8 @@ def main():
 
     res_final = evaluate_scpp_official(
         model, test_ds, device, is_ddp, rank, world_size,
-        eval_attn_fp16=args.eval_attn_fp16,
+        eval_max_pts=args.eval_max_pts, eval_max_frags=args.eval_max_frags,
+        eval_fp16=args.eval_fp16,
     )
     eval_history.append(dict(epoch=args.epochs, **res_final))
     z0_diag = None
@@ -1139,7 +1161,8 @@ def main():
         raw_m.eval_branch = "z0_only"
         res_z0 = evaluate_scpp_official(
             model, test_ds, device, is_ddp, rank, world_size,
-            eval_attn_fp16=args.eval_attn_fp16,
+            eval_max_pts=args.eval_max_pts, eval_max_frags=args.eval_max_frags,
+            eval_fp16=args.eval_fp16,
         )
         raw_m.eval_branch = "fused"
         z0_diag = dict(mIoU_B=res_z0["mIoU_B"], mIoU_N=res_z0["mIoU_N"], HM=res_z0["HM"])

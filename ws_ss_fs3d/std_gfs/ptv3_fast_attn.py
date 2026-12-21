@@ -2,7 +2,6 @@
 
 import contextlib
 import torch
-import torch.nn.functional as F
 
 
 def enable_tf32_and_spconv(allow_tf32: bool = True) -> dict:
@@ -25,34 +24,29 @@ def enable_tf32_and_spconv(allow_tf32: bool = True) -> dict:
 
 
 @contextlib.contextmanager
-def sdpa_fp16_context(enabled: bool = False):
-    """Casts FP32 CUDA Q/K/V inside F.scaled_dot_product_attention to FP16 to unlock Flash/CuDNN kernels.
+def half_eval_context(model: torch.nn.Module, enabled: bool = False):
+    """Switches model & spconv layers to pure FP16 + ConvAlgo.Native for fast eval without autocast overhead.
 
-    Leaves spconv / MLP / LayerNorm untouched in FP32 so spconv implicit_gemm remains fully supported.
+    Restores original FP32 parameters and spconv algorithms cleanly on exit.
     """
     if not enabled:
         yield
         return
-    orig_sdpa = F.scaled_dot_product_attention
+    import spconv.pytorch as spconv
+    from spconv.core import ConvAlgo
 
-    def _fast_sdpa(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None):
-        if attn_mask is None and q.is_cuda and q.dtype == torch.float32:
-            out = orig_sdpa(
-                q.to(torch.float16),
-                k.to(torch.float16),
-                v.to(torch.float16),
-                dropout_p=dropout_p,
-                is_causal=is_causal,
-                scale=scale,
-            )
-            return out.to(torch.float32)
-        return orig_sdpa(q, k, v, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal, scale=scale)
-
-    F.scaled_dot_product_attention = _fast_sdpa
+    saved_algos = []
+    for mod in model.modules():
+        if isinstance(mod, (spconv.SubMConv3d, spconv.SparseConv3d, spconv.SparseInverseConv3d)):
+            saved_algos.append((mod, mod.algo))
+            mod.algo = ConvAlgo.Native
+    model.half()
     try:
         yield
     finally:
-        F.scaled_dot_product_attention = orig_sdpa
+        model.float()
+        for mod, algo in saved_algos:
+            mod.algo = algo
 
 
 def compute_grad_norm_gpu(model: torch.nn.Module) -> torch.Tensor:

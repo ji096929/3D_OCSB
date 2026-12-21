@@ -49,7 +49,7 @@ from ws_ss_fs3d.std_gfs.stage2_decoupled import (  # noqa: E402
 from ws_ss_fs3d.std_gfs.ptv3_fast_attn import (  # noqa: E402
     compute_grad_norm_gpu,
     enable_tf32_and_spconv,
-    sdpa_fp16_context,
+    half_eval_context,
 )
 from ws_ss_fs3d.std_gfs.scannet200_probe import BASE_NAMES, NOVEL_NAMES, NUM_BASE, NUM_NOVEL  # noqa: E402
 
@@ -251,13 +251,14 @@ def evaluate_sc200_official(
     is_ddp: bool,
     rank: int,
     world_size: int,
-    eval_max_pts: int = 400000,
-    eval_max_frags: int = 16,
-    eval_attn_fp16: bool = False,
+    eval_max_pts: int = 1200000,
+    eval_max_frags: int = 24,
+    eval_fp16: bool = False,
 ) -> dict:
     """Exact official GFSSemSegTester fragment inference on all 312 ScanNet200 val scenes (DDP-sharded).
 
-    Uses GPU-resident softmax + index_add_ + argmax (only 1D pred_cls returned to CPU) and tunable micro-batch packing.
+    Uses GPU-resident FP32 softmax + index_add_ + argmax (only 1D pred_cls returned to CPU) and tunable micro-batch packing.
+    When eval_fp16=True, runs forward in pure FP16 + spconv ConvAlgo.Native (no autocast overhead) while keeping accum FP32.
     """
     from concurrent.futures import ThreadPoolExecutor
 
@@ -270,7 +271,7 @@ def evaluate_sc200_official(
 
     indices = list(range(rank, len(test_dataset), world_size))
     n_workers = min(2, max(1, os.cpu_count() or 2))
-    with sdpa_fp16_context(eval_attn_fp16), ThreadPoolExecutor(max_workers=n_workers) as ex:
+    with half_eval_context(raw_m, eval_fp16), ThreadPoolExecutor(max_workers=n_workers) as ex:
         futs = [ex.submit(test_dataset.__getitem__, idx) for idx in indices[:n_workers]]
         next_sub = n_workers
         for _ in range(len(indices)):
@@ -300,6 +301,11 @@ def evaluate_sc200_official(
                 for k, v in inp.items():
                     if isinstance(v, torch.Tensor):
                         inp[k] = v.to(device, non_blocking=True)
+                if eval_fp16:
+                    if "feat" in inp and torch.is_tensor(inp["feat"]):
+                        inp["feat"] = inp["feat"].half()
+                    if "coord" in inp and torch.is_tensor(inp["coord"]):
+                        inp["coord"] = inp["coord"].half()
                 idx_part = inp["index"].long()
                 lg = raw_m(inp)["seg_logits"]
                 p_part = F.softmax(lg.float(), dim=-1)
@@ -412,9 +418,9 @@ def main():
     ap.add_argument("--no-flash", action="store_true")
     ap.add_argument("--eval-z0", action="store_true", help="Run extra z0_only diagnostic eval pass (doubles eval time)")
     ap.add_argument("--val-cache-dir", default="", help="Optional offline lossless val fragment cache directory")
-    ap.add_argument("--eval-max-pts", type=int, default=400000)
-    ap.add_argument("--eval-max-frags", type=int, default=16)
-    ap.add_argument("--eval-attn-fp16", action="store_true", help="Cast Q/K/V to FP16 inside SDPA during eval")
+    ap.add_argument("--eval-max-pts", type=int, default=1200000)
+    ap.add_argument("--eval-max-frags", type=int, default=24)
+    ap.add_argument("--eval-fp16", action="store_true", help="Run eval forward in pure FP16 + spconv ConvAlgo.Native (accum stays FP32)")
     ap.add_argument("--no-tf32", action="store_true", help="Disable TF32 Tensor Core paths for matmul/cuDNN/spconv")
     ap.add_argument("--amp-dtype", default="fp16", choices=["fp16", "bf16"])
     ap.add_argument("--save-ckpt", default="")
@@ -428,7 +434,7 @@ def main():
     set_seed(args.train_seed + rank)
     t0 = time.time()
     if rank == 0:
-        print(f"[INFRA_SC200] tf32={tf32_cfg} amp={args.amp_dtype} eval_attn_fp16={args.eval_attn_fp16} eval_max_pts={args.eval_max_pts} eval_max_frags={args.eval_max_frags} val_cache={args.val_cache_dir or 'OFF'}", flush=True)
+        print(f"[INFRA_SC200] tf32={tf32_cfg} amp={args.amp_dtype} eval_fp16={args.eval_fp16} eval_max_pts={args.eval_max_pts} eval_max_frags={args.eval_max_frags} val_cache={args.val_cache_dir or 'OFF'}", flush=True)
 
     if args.val_cache_dir and os.path.isfile(os.path.join(args.val_cache_dir, "meta.json")):
         from ws_ss_fs3d.std_gfs.build_val_cache import CachedValDataset
@@ -459,7 +465,7 @@ def main():
         res_final = evaluate_sc200_official(
             model, test_ds, device, is_ddp, rank, world_size,
             eval_max_pts=args.eval_max_pts, eval_max_frags=args.eval_max_frags,
-            eval_attn_fp16=args.eval_attn_fp16,
+            eval_fp16=args.eval_fp16,
         )
         if rank == 0:
             os.makedirs(os.path.dirname(args.out_json), exist_ok=True)
@@ -623,7 +629,7 @@ def main():
     res_final = evaluate_sc200_official(
         model, test_ds, device, is_ddp, rank, world_size,
         eval_max_pts=args.eval_max_pts, eval_max_frags=args.eval_max_frags,
-        eval_attn_fp16=args.eval_attn_fp16,
+        eval_fp16=args.eval_fp16,
     )
     z0_diag = None
     if use_cross and args.eval_z0:
@@ -631,7 +637,7 @@ def main():
         res_z0 = evaluate_sc200_official(
             model, test_ds, device, is_ddp, rank, world_size,
             eval_max_pts=args.eval_max_pts, eval_max_frags=args.eval_max_frags,
-            eval_attn_fp16=args.eval_attn_fp16,
+            eval_fp16=args.eval_fp16,
         )
         raw_m.eval_branch = "fused"
         z0_diag = dict(mIoU_B=res_z0["mIoU_B"], mIoU_N=res_z0["mIoU_N"], HM=res_z0["HM"])
