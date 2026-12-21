@@ -63,8 +63,11 @@ def _eval_bridging_evidence(st: dict, sup: dict, nov_names: list, W_ref: torch.T
         pred1 = np.where(act1, arg1, -1)
         conf1 = p1_np.max(axis=1)
 
-    act2 = p2 >= nb
-    actf = (pf >= nb) & (wf > 0)
+    # decode_single_clean returns 0..nn_-1 (0-based novel index) or -1; shift to global nb..C-1
+    p2_g = np.where(p2 >= 0, nb + p2, -1)
+    pf_g = np.where(pf >= 0, nb + pf, -1)
+    act2 = p2_g >= nb
+    actf = (pf_g >= nb) & (wf > 0)
 
     e = eval_m
     gt_e = gt_cnt[e]          # (N_e, C+1)
@@ -73,9 +76,9 @@ def _eval_bridging_evidence(st: dict, sup: dict, nov_names: list, W_ref: torch.T
     pred1_e = pred1[e]
     conf1_e = conf1[e]
     act1_e = act1[e]
-    pred2_e = p2[e]
+    pred2_e = p2_g[e]
     act2_e = act2[e]
-    predf_e = pf[e]
+    predf_e = pf_g[e]
     actf_e = actf[e]
     cos_e = cos_all[e]
 
@@ -176,7 +179,9 @@ def _trace_1s_overflow(st: dict, sup: dict, nov_names: list, device: torch.devic
     idx_e = np.arange(gt_e.shape[0])
 
     def _sum_p(tag, pred_all, w_all=None):
-        pr_e = pred_all[eval_m]
+        # pred_all from decode_single_clean is 0..nn_-1 or -1; shift to global nb..C-1
+        pr_g = np.where(pred_all >= 0, nb + pred_all, -1)
+        pr_e = pr_g[eval_m]
         act_e = (pr_e >= nb) & (pr_e < C) if w_all is None else ((pr_e >= nb) & (pr_e < C) & (w_all[eval_m] > 0))
         tp_pts = float(gt_e[idx_e[act_e], pr_e[act_e]].sum()) if act_e.any() else 0.0
         clu_pts = float(gt_e[act_e, C].sum()) if act_e.any() else 0.0

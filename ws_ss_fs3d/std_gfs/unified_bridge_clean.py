@@ -530,15 +530,24 @@ def main():
     ap.add_argument("--level", default="rg", choices=["rg", "sp"])
     ap.add_argument("--no-whiten", action="store_true")
     ap.add_argument("--n-rounds", type=int, default=2)
+    ap.add_argument("--data-root", default="")
+    ap.add_argument("--cache-dir", default="")
+    ap.add_argument("--pack-path", default="")
     ap.add_argument("--out-json", default="")
     ap.add_argument("--gpu", type=int, default=0)
     args = ap.parse_args()
 
     device = torch.device(f"cuda:{args.gpu}")
     if args.dataset == "scpp":
-        st = build_dataset_state("scpp", "/tmp/jh_ssd/data/ScanNetpp", "/tmp/jh_ssd/scpp_cache", "/tmp/jh_ssd/scpp_packs/scpp_semgeom_t65.pt", device)
+        dr = args.data_root or "/tmp/jh_ssd/data/ScanNetpp"
+        cd = args.cache_dir or "/tmp/jh_ssd/scpp_cache"
+        pp = args.pack_path or "/tmp/jh_ssd/scpp_packs/scpp_semgeom_t65.pt"
+        st = build_dataset_state("scpp", dr, cd, pp, device)
     else:
-        st = build_dataset_state("sc200", "/tmp/jh_ssd/data/scannet200_gfs", "/tmp/jh_ssd/sc200_cache", "/tmp/jh_ssd/sc200_packs/sc200_semgeom_t65.pt", device)
+        dr = args.data_root or "/tmp/jh_ssd/data/scannet200_gfs"
+        cd = args.cache_dir or "/tmp/jh_ssd/sc200_cache"
+        pp = args.pack_path or "/tmp/jh_ssd/sc200_packs/sc200_semgeom_t65.pt"
+        st = build_dataset_state("sc200", dr, cd, pp, device)
 
     if args.export_pt:
         k = int(args.shots.split(",")[0].strip())
