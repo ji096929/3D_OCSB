@@ -41,6 +41,11 @@ from ws_ss_fs3d.std_gfs.gpu_augment import (  # noqa: E402
     compute_scene_edge_anchors,
     preextract_nbmix_patch,
 )
+from ws_ss_fs3d.std_gfs.stage2_decoupled import (  # noqa: E402
+    GranularityDecoupledWrapper,
+    compute_mass_conserving_scale,
+    compute_stage2_loss,
+)
 from ws_ss_fs3d.std_gfs.scannet200_probe import BASE_NAMES, NOVEL_NAMES, NUM_BASE, NUM_NOVEL  # noqa: E402
 
 
@@ -99,11 +104,13 @@ class ScanNet200RAMFastDataset(ScanNet200Dataset_REGISTrain):
         cache_dir: str = "",
         pl_weight_scale: float = 1.0,
         pl_const_weight: float = -1.0,
+        mass_tau: float = 0.0,
         **kwargs,
     ):
         super().__init__(**kwargs)
         self.pl_weight_scale = float(pl_weight_scale)
         self.pl_const_weight = float(pl_const_weight)
+        self.mass_tau = float(mass_tau)
 
         t0 = time.time()
         pl_dict = torch.load(pl_file, map_location="cpu", weights_only=False) if (pl_file and os.path.isfile(pl_file)) else None
@@ -136,6 +143,21 @@ class ScanNet200RAMFastDataset(ScanNet200Dataset_REGISTrain):
         with ThreadPoolExecutor(max_workers=8) as ex:
             self._scene_ram = list(ex.map(_load_one, self.data_list))
         self._name_to_ram = {e[0]: e for e in self._scene_ram}
+
+        # Optional 3.4 single-scalar mass conservation on Novel PL ONLY (Base GT & NB-Mix Support GT stay 1.0)
+        self.mass_kappa = 1.0
+        if self.mass_tau > 0.0 and pl_dict is not None:
+            base_pts = sum(int(((e[4] >= 0) & (e[4] < NUM_BASE)).sum()) for e in self._scene_ram)
+            pl_w_sum = sum(float(e[5][e[4] >= NUM_BASE].astype(np.float64).sum()) for e in self._scene_ram)
+            kappa = compute_mass_conserving_scale(
+                base_pts, pl_w_sum, self.mass_tau, tag="SC200_MASS_CONS", verbose=(int(os.environ.get("RANK", "0")) == 0)
+            )
+            self.mass_kappa = kappa
+            if kappa != 1.0:
+                for e in self._scene_ram:
+                    m_pl = e[4] >= NUM_BASE
+                    if m_pl.any():
+                        e[5][m_pl] = (e[5][m_pl].astype(np.float32) * kappa).astype(np.float16)
 
         # Pre-extract K-shot support NB-Mix patches & 4 edge anchors once at startup (~0.1s)
         self._inst_ram = {}
@@ -368,6 +390,10 @@ def main():
     ap.add_argument("--point-max", type=int, default=65536)
     ap.add_argument("--lr-head", type=float, default=0.001)
     ap.add_argument("--lr-backbone", type=float, default=0.0001)
+    ap.add_argument("--lr-cross", type=float, default=0.001)
+    ap.add_argument("--cross-mode", default="none", choices=["none", "m5", "gd_route", "gd_rescoarse"])
+    ap.add_argument("--alpha-coarse", type=float, default=0.25)
+    ap.add_argument("--mass-tau", type=float, default=0.0)
     ap.add_argument("--no-flash", action="store_true")
     ap.add_argument("--save-ckpt", default="")
     ap.add_argument("--eval-only-ckpt", default="")
@@ -389,6 +415,11 @@ def main():
     )
 
     model = build_sc200_model(args.ckpt, device=device, enable_flash=(not args.no_flash))
+    use_cross = args.cross_mode != "none"
+    if use_cross:
+        model = GranularityDecoupledWrapper(model, NUM_BASE, NUM_NOVEL, cross_mode=args.cross_mode).to(device)
+        if rank == 0:
+            print(f"[CROSS_SC200] Enabled GranularityDecoupledWrapper mode={args.cross_mode} alpha_coarse={args.alpha_coarse}", flush=True)
 
     if args.eval_only_ckpt:
         ck = torch.load(args.eval_only_ckpt, map_location="cpu", weights_only=False)
@@ -413,6 +444,7 @@ def main():
         cache_dir=args.cache_dir,
         pl_weight_scale=args.pl_weight_scale,
         pl_const_weight=args.pl_const_weight,
+        mass_tau=args.mass_tau,
         split="train",
         data_root=args.data_root,
         transform=[],
@@ -423,18 +455,23 @@ def main():
     )
 
     raw_m = model.module if is_ddp else model
-    bk_params, head_params = [], []
+    bk_params, cross_params, head_params = [], [], []
     for name, p in raw_m.named_parameters():
         if not p.requires_grad:
             continue
         if "backbone" in name:
             bk_params.append(p)
+        elif any(k in name for k in ("cross_", "base_cross_head", "novel_cross_head")):
+            cross_params.append(p)
         else:
             head_params.append(p)
-    opt = torch.optim.Adam([
+    pgs = [
         dict(params=head_params, lr=args.lr_head),
         dict(params=bk_params, lr=args.lr_backbone),
-    ])
+    ]
+    if cross_params:
+        pgs.append(dict(params=cross_params, lr=args.lr_cross))
+    opt = torch.optim.Adam(pgs)
     sched = torch.optim.lr_scheduler.MultiStepLR(opt, milestones=[50, 100], gamma=0.5)
     scaler = torch.cuda.amp.GradScaler(enabled=True)
 
@@ -452,6 +489,10 @@ def main():
         model.train()
         opt.zero_grad(set_to_none=True)
         ep_loss = 0.0
+        ep_loss_c = 0.0
+        ep_gnorm = 0.0
+        n_opt_steps = 0
+        last_diag = {}
         n_batches = 0
         t_ep = time.time()
 
@@ -466,22 +507,34 @@ def main():
             grid_size=0.02, point_max=args.point_max, with_instance=False, drop_last=True,
         )
         n_tot_b = len(loader)
+        eff_alpha_c = args.alpha_coarse if args.cross_mode == "gd_rescoarse" else 0.0
         for it, batch in enumerate(loader, 1):
             target = batch["segment"].long()
             pw = batch["pl_weight"].float()
             valid = (target >= 0) & (pw > 0.0)
             with torch.cuda.amp.autocast(enabled=True):
-                lg = model(batch)["seg_logits"]
-                if valid.any():
-                    ce = F.cross_entropy(lg.float(), target, reduction="none", ignore_index=-1)
-                    loss = (ce[valid] * pw[valid]).sum() / pw[valid].sum().clamp_min(1e-6)
+                if use_cross:
+                    out = model(batch, target=target, tw=pw, valid=valid)
                 else:
-                    loss = lg.sum() * 0.0
+                    out = model(batch)
+                loss, l_main_v, l_c_v = compute_stage2_loss(out, target, pw, valid, alpha_coarse=eff_alpha_c)
             scaler.scale(loss / float(args.grad_accum)).backward()
-            ep_loss += float(loss.item())
+            ep_loss += l_main_v
+            ep_loss_c += l_c_v
             n_batches += 1
+            if use_cross:
+                for dk in ("mean_rho", "dz2_rms", "z0_rms"):
+                    if dk in out:
+                        last_diag[dk] = out[dk]
 
             if it % args.grad_accum == 0 or it == n_tot_b:
+                scaler.unscale_(opt)
+                gn_sq = 0.0
+                for p in raw_m.parameters():
+                    if p.grad is not None:
+                        gn_sq += float(p.grad.detach().float().pow(2).sum().item())
+                ep_gnorm += gn_sq ** 0.5
+                n_opt_steps += 1
                 scaler.step(opt)
                 scaler.update()
                 opt.zero_grad(set_to_none=True)
@@ -489,14 +542,25 @@ def main():
                     mem_gb = torch.cuda.max_memory_allocated(device) / (1024.0 ** 3)
                     print(
                         f"[FIRST_STEP_OK] ep={ep} it={it} loss={float(loss.item()):.4f} "
-                        f"mem_gb={mem_gb:.2f} step_sec={time.time()-t_ep:.1f}",
+                        f"gnorm={gn_sq**0.5:.3f} mem_gb={mem_gb:.2f} step_sec={time.time()-t_ep:.1f}",
                         flush=True,
                     )
                     first_step_logged = True
 
         sched.step()
         if rank == 0:
-            print(f"  [ep {ep:2d}/{args.epochs}] loss={ep_loss/max(n_batches,1):.4f} ({time.time()-t_ep:.1f}s)", flush=True)
+            extra = ""
+            if use_cross:
+                extra = (
+                    f" lc={ep_loss_c/max(n_batches,1):.4f}"
+                    f" rho={last_diag.get('mean_rho', 1.0):.3f}"
+                    f" dz2/z0={last_diag.get('dz2_rms', 0.0):.2f}/{last_diag.get('z0_rms', 0.0):.2f}"
+                )
+            print(
+                f"  [ep {ep:2d}/{args.epochs}] loss={ep_loss/max(n_batches,1):.4f} "
+                f"gnorm={ep_gnorm/max(n_opt_steps,1):.2f}{extra} ({time.time()-t_ep:.1f}s)",
+                flush=True,
+            )
 
     opt.zero_grad(set_to_none=True)
     del opt, sched, scaler, train_ds
@@ -509,10 +573,21 @@ def main():
         dist.barrier()
 
     res_final = evaluate_sc200_official(model, test_ds, device, is_ddp, rank, world_size)
+    z0_diag = None
+    if use_cross:
+        raw_m.eval_branch = "z0_only"
+        res_z0 = evaluate_sc200_official(model, test_ds, device, is_ddp, rank, world_size)
+        raw_m.eval_branch = "fused"
+        z0_diag = dict(mIoU_B=res_z0["mIoU_B"], mIoU_N=res_z0["mIoU_N"], HM=res_z0["HM"])
+        if rank == 0:
+            print(f"[Z0_ONLY_DIAG] B={z0_diag['mIoU_B']:.2f}% N={z0_diag['mIoU_N']:.2f}% HM={z0_diag['HM']:.2f}%", flush=True)
     if rank == 0:
         os.makedirs(os.path.dirname(args.out_json), exist_ok=True)
+        payload = dict(args=vars(args), final=res_final, total_sec=round(time.time() - t0, 1))
+        if z0_diag is not None:
+            payload["z0_only_diag"] = z0_diag
         with open(args.out_json, "w", encoding="utf-8") as f:
-            json.dump(dict(args=vars(args), final=res_final, total_sec=round(time.time() - t0, 1)), f, indent=2)
+            json.dump(payload, f, indent=2)
         print(f"[SAVED] {args.out_json} (total={time.time()-t0:.1f}s)", flush=True)
     if is_ddp:
         dist.destroy_process_group()

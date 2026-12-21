@@ -67,6 +67,11 @@ from ws_ss_fs3d.std_gfs.scannetpp_probe import (  # noqa: E402
     chunk_to_room,
     load_regis_support,
 )
+from ws_ss_fs3d.std_gfs.stage2_decoupled import (  # noqa: E402
+    GranularityDecoupledWrapper,
+    compute_mass_conserving_scale,
+    compute_stage2_loss,
+)
 
 
 def init_dist_if_needed(gpu_arg: int):
@@ -168,6 +173,7 @@ class ScanNetPPPure3DTrainDataset(ScanNetPPDataset_REGISTrain):
         ram_1cm_dir: str = "",
         pl_weight_scale: float = 1.0,
         pl_const_weight: float = -1.0,
+        mass_tau: float = 0.0,
         live_pl_state: dict = None,
         cache_dir: str = "",
         chunk_reg_info: dict = None,
@@ -179,6 +185,8 @@ class ScanNetPPPure3DTrainDataset(ScanNetPPDataset_REGISTrain):
         self.ram_1cm_dir = ram_1cm_dir
         self.pl_weight_scale = float(pl_weight_scale)
         self.pl_const_weight = float(pl_const_weight)
+        self.mass_tau = float(mass_tau)
+        self.mass_kappa = 1.0
         self.live_pl_state = live_pl_state  # shared dict: ch_name -> (vox_pl int8, vox_w float16)
         self.cache_dir = cache_dir
         self.chunk_reg_info = chunk_reg_info  # ch_name -> (rg_off, r_sp, v_sp)
@@ -232,6 +240,19 @@ class ScanNetPPPure3DTrainDataset(ScanNetPPDataset_REGISTrain):
                 self._ram_chunks = list(ex.map(_load_1cm, self.data_list))
             self._name_to_ram = {e[0]: e for e in self._ram_chunks}
 
+            if self.mass_tau > 0.0 and (self._pl_dict is not None or self.pl_dir):
+                base_pts = sum(int(((e[4] >= 0) & (e[4] < NUM_BASE)).sum()) for e in self._ram_chunks)
+                pl_w_sum = sum(float(e[5][e[4] >= NUM_BASE].astype(np.float64).sum()) for e in self._ram_chunks)
+                kappa = compute_mass_conserving_scale(
+                    base_pts, pl_w_sum, self.mass_tau, tag="SCPP_MASS_CONS", verbose=(int(os.environ.get("RANK", "0")) == 0)
+                )
+                self.mass_kappa = kappa
+                if kappa != 1.0:
+                    for e in self._ram_chunks:
+                        m_pl = e[4] >= NUM_BASE
+                        if m_pl.any():
+                            e[5][m_pl] = (e[5][m_pl].astype(np.float32) * kappa).astype(np.float16)
+
             # Pre-extract K-shot support NB-Mix patches & 4 edge anchors once at startup (zero CPU copy per step!)
             self._fast_inst_ram = {}
             for cid_str in self.novel_classes:
@@ -253,6 +274,35 @@ class ScanNetPPPure3DTrainDataset(ScanNetPPDataset_REGISTrain):
                     f"{time.time()-t_ram:.1f}s (pl={pl_tag})",
                     flush=True,
                 )
+        elif self.mass_tau > 0.0 and self._pl_dict is not None:
+            # Disk-mode exact dataset-level 3.4 single-scalar kappa (computed once at startup)
+            from concurrent.futures import ThreadPoolExecutor
+
+            def _stat_one(data_path: str):
+                name = os.path.basename(data_path)
+                seg_raw = np.load(os.path.join(data_path, "segment.npy"))[:, 0]
+                seg_base = self.convert_index(seg_raw).reshape(-1)
+                b_cnt = int(((seg_base >= 0) & (seg_base < NUM_BASE)).sum())
+                p_w = 0.0
+                if name in self._pl_dict:
+                    vp, vw = self._pl_dict[name]
+                    inv = np.load(os.path.join(self.cache_dir, f"{name}.npz"))["inverse_idx"].astype(np.int32)
+                    pl_f = vp[inv]
+                    wt_f = vw[inv].astype(np.float32) * self.pl_weight_scale
+                    fill = (seg_base == self.bg_label) & (pl_f >= NUM_BASE) & (wt_f > 0.0)
+                    if fill.any():
+                        p_w = float(fill.sum() * self.pl_const_weight) if self.pl_const_weight >= 0.0 else float(wt_f[fill].sum())
+                return b_cnt, p_w
+
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                stats = list(ex.map(_stat_one, self.data_list))
+            base_pts = sum(s[0] for s in stats)
+            pl_w_sum = sum(s[1] for s in stats)
+            kappa = compute_mass_conserving_scale(
+                base_pts, pl_w_sum, self.mass_tau, tag="SCPP_MASS_CONS", verbose=(int(os.environ.get("RANK", "0")) == 0)
+            )
+            self.mass_kappa = kappa
+            self.pl_weight_scale *= kappa
 
     def _get_instances_from_class(self, class_id):
         if class_id not in self._inst_mem_cache:
@@ -754,6 +804,9 @@ def main():
     ap.add_argument("--lr-cross", type=float, default=0.001)
     ap.add_argument("--pl-weight-scale", type=float, default=1.0)
     ap.add_argument("--pl-const-weight", type=float, default=-1.0)
+    ap.add_argument("--cross-mode", default="none", choices=["none", "m5", "gd_route", "gd_rescoarse"])
+    ap.add_argument("--alpha-coarse", type=float, default=0.25)
+    ap.add_argument("--mass-tau", type=float, default=0.0)
     ap.add_argument("--reg-consist", type=float, default=0.25)
     ap.add_argument("--evolve-every", type=int, default=4)
     ap.add_argument("--eval-mid", type=int, default=0)
@@ -770,6 +823,7 @@ def main():
     t0 = time.time()
 
     use_cross = args.mode == "full_online_mem"
+    use_gd_cross = (args.cross_mode != "none") and (not use_cross)
     use_online = args.mode == "full_online_mem"
     eff_reg_consist = args.reg_consist if use_online else 0.0
 
@@ -818,6 +872,7 @@ def main():
         ram_1cm_dir=args.ram_1cm_dir if use_fast_ram else "",
         pl_weight_scale=args.pl_weight_scale,
         pl_const_weight=args.pl_const_weight,
+        mass_tau=args.mass_tau,
         live_pl_state=live_pl_state,
         cache_dir=args.cache_dir,
         chunk_reg_info=chunk_reg_info,
@@ -864,6 +919,10 @@ def main():
     )
 
     model = build_regis_model(args.ckpt, use_cross_dec2=use_cross, device=device, enable_flash=(not args.no_flash))
+    if use_gd_cross:
+        model = GranularityDecoupledWrapper(model, NUM_BASE, NUM_NOVEL, cross_mode=args.cross_mode).to(device)
+        if rank == 0:
+            print(f"[CROSS_SCPP] Enabled GranularityDecoupledWrapper mode={args.cross_mode} alpha_coarse={args.alpha_coarse}", flush=True)
     if is_ddp:
         model = DDP(model, device_ids=[device.index], find_unused_parameters=False)
     raw_m = model.module if is_ddp else model
@@ -906,8 +965,13 @@ def main():
         model.train()
         opt.zero_grad(set_to_none=True)
         ep_loss = 0.0
+        ep_loss_c = 0.0
+        ep_gnorm = 0.0
+        n_opt_steps = 0
+        last_diag = {}
         n_batches = 0
         t_ep = time.time()
+        eff_alpha_c = args.alpha_coarse if (use_gd_cross and args.cross_mode == "gd_rescoarse") else 0.0
 
         if use_fast_ram:
             rng = np.random.default_rng(args.train_seed + ep * 1009)
@@ -940,13 +1004,21 @@ def main():
             valid = (target >= 0) & (pw > 0.0)
 
             with torch.cuda.amp.autocast(enabled=True):
-                out = model(batch)
-                lg = out["seg_logits"]
-                if valid.any():
-                    ce = F.cross_entropy(lg.float(), target, reduction="none", ignore_index=-1)
-                    loss = (ce[valid] * pw[valid]).sum() / pw[valid].sum().clamp_min(1e-6)
+                if use_gd_cross:
+                    out = model(batch, target=target, tw=pw, valid=valid)
+                    loss, l_main_v, l_c_v = compute_stage2_loss(out, target, pw, valid, alpha_coarse=eff_alpha_c)
+                    for dk in ("mean_rho", "dz2_rms", "z0_rms"):
+                        if dk in out:
+                            last_diag[dk] = out[dk]
                 else:
-                    loss = lg.sum() * 0.0
+                    out = model(batch)
+                    lg = out["seg_logits"]
+                    if valid.any():
+                        ce = F.cross_entropy(lg.float(), target, reduction="none", ignore_index=-1)
+                        loss = (ce[valid] * pw[valid]).sum() / pw[valid].sum().clamp_min(1e-6)
+                    else:
+                        loss = lg.sum() * 0.0
+                    l_main_v, l_c_v = float(loss.item()), 0.0
 
                 if use_online and "con_dec0" in out and "con_dec2" in out and "instance" in batch:
                     con_d0 = out["con_dec0"]
@@ -973,10 +1045,18 @@ def main():
                                 loss = loss + eff_reg_consist * loss_rc
 
             scaler.scale(loss / float(args.grad_accum)).backward()
-            ep_loss += float(loss.item())
+            ep_loss += l_main_v
+            ep_loss_c += l_c_v
             n_batches += 1
 
             if it % args.grad_accum == 0 or it == n_tot_b:
+                scaler.unscale_(opt)
+                gn_sq = 0.0
+                for p in raw_m.parameters():
+                    if p.grad is not None:
+                        gn_sq += float(p.grad.detach().float().pow(2).sum().item())
+                ep_gnorm += gn_sq ** 0.5
+                n_opt_steps += 1
                 scaler.step(opt)
                 scaler.update()
                 opt.zero_grad(set_to_none=True)
@@ -984,14 +1064,25 @@ def main():
                     mem_gb = torch.cuda.max_memory_allocated(device) / (1024.0 ** 3)
                     print(
                         f"[FIRST_STEP_OK] ep={ep} it={it} loss={float(loss.item()):.4f} "
-                        f"mem_gb={mem_gb:.2f} step_sec={time.time()-t_ep:.1f}",
+                        f"gnorm={gn_sq**0.5:.3f} mem_gb={mem_gb:.2f} step_sec={time.time()-t_ep:.1f}",
                         flush=True,
                     )
                     first_step_logged = True
 
         sched.step()
         if rank == 0:
-            print(f"  [ep {ep:2d}/{args.epochs}] loss={ep_loss/max(n_batches,1):.4f} ({time.time()-t_ep:.1f}s)", flush=True)
+            extra = ""
+            if use_gd_cross:
+                extra = (
+                    f" lc={ep_loss_c/max(n_batches,1):.4f}"
+                    f" rho={last_diag.get('mean_rho', 1.0):.3f}"
+                    f" dz2/z0={last_diag.get('dz2_rms', 0.0):.2f}/{last_diag.get('z0_rms', 0.0):.2f}"
+                )
+            print(
+                f"  [ep {ep:2d}/{args.epochs}] loss={ep_loss/max(n_batches,1):.4f} "
+                f"gnorm={ep_gnorm/max(n_opt_steps,1):.2f}{extra} ({time.time()-t_ep:.1f}s)",
+                flush=True,
+            )
 
         if use_online and ep < args.epochs and ep >= args.evolve_every and ep % args.evolve_every == 0:
             evolve_logs.append(online_mem.evolve(ep))
@@ -1020,14 +1111,21 @@ def main():
 
     res_final = evaluate_scpp_official(model, test_ds, device, is_ddp, rank, world_size)
     eval_history.append(dict(epoch=args.epochs, **res_final))
+    z0_diag = None
+    if use_gd_cross:
+        raw_m.eval_branch = "z0_only"
+        res_z0 = evaluate_scpp_official(model, test_ds, device, is_ddp, rank, world_size)
+        raw_m.eval_branch = "fused"
+        z0_diag = dict(mIoU_B=res_z0["mIoU_B"], mIoU_N=res_z0["mIoU_N"], HM=res_z0["HM"])
+        if rank == 0:
+            print(f"[Z0_ONLY_DIAG] B={z0_diag['mIoU_B']:.2f}% N={z0_diag['mIoU_N']:.2f}% HM={z0_diag['HM']:.2f}%", flush=True)
     if rank == 0:
         os.makedirs(os.path.dirname(args.out_json), exist_ok=True)
+        payload = dict(args=vars(args), final=res_final, eval_history=eval_history, evolve_logs=evolve_logs, total_sec=round(time.time() - t0, 1))
+        if z0_diag is not None:
+            payload["z0_only_diag"] = z0_diag
         with open(args.out_json, "w", encoding="utf-8") as f:
-            json.dump(
-                dict(args=vars(args), final=res_final, eval_history=eval_history, evolve_logs=evolve_logs, total_sec=round(time.time() - t0, 1)),
-                f,
-                indent=2,
-            )
+            json.dump(payload, f, indent=2)
         print(f"[SAVED] {args.out_json} (total={time.time()-t0:.1f}s)", flush=True)
     if is_ddp:
         dist.destroy_process_group()

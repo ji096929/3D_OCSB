@@ -1,0 +1,226 @@
+"""Stage-2 adaptation modules for sparse bridged novel supervision (3.3 + 3.4).
+
+3.4 Mass-Conserving Weight Scaling:
+    Dataset-level single-hyperparameter scalar kappa = tau * M_base / M_pl applied ONLY to
+    purified novel pseudo-labels (Base GT and NB-Mix Support GT remain strictly 1.0), keeping
+    unified point weights across all loss terms with exact 1.0x normalized gradient scale.
+
+3.3 Granularity-Decoupled Dual-Scale Readout (wrapping RegisTrainSegmentor via hooks):
+    - m5           : Symmetric zero-initialized dec2 residual logits (0 aux loss).
+    - gd_route     : m5 + forward-identity / backward-routed coarse-cell purity gradient routing
+                     (rho_u routes interior semantics to high-rank dec2 and boundary errors to dec0).
+    - gd_rescoarse : gd_route + residual-corrected coarse-cell supervision
+                     CE(sg(z0_bar_u) + dz2_u, q_u) weighted by unified calibrated weights and rho_u
+                     (avoids full-logit double counting / temperature halving).
+"""
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+def compute_mass_conserving_scale(
+    base_pts: float,
+    pl_weight_sum: float,
+    tau: float,
+    max_kappa: float = 10.0,
+    tag: str = "MASS_CONS",
+    verbose: bool = True,
+) -> float:
+    """Computes single dataset-level scalar kappa = tau * M_base / M_pl (0 batch variance)."""
+    if tau <= 0.0 or pl_weight_sum <= 0.0 or base_pts <= 0.0:
+        return 1.0
+    raw_ratio = pl_weight_sum / base_pts
+    kappa = min(float(tau) * float(base_pts) / float(pl_weight_sum), float(max_kappa))
+    post_ratio = (kappa * pl_weight_sum) / base_pts
+    if verbose:
+        print(
+            f"[{tag}] tau={tau:.3f} base_pts={base_pts/1e6:.2f}M pl_w_sum={pl_weight_sum/1e6:.3f}M "
+            f"raw_pl/base={100.0*raw_ratio:.2f}% -> kappa={kappa:.3f} post_pl/base={100.0*post_ratio:.2f}%",
+            flush=True,
+        )
+    return float(kappa)
+
+
+class GranularityDecoupledWrapper(nn.Module):
+    """Wraps a standard dec0 RegisTrainSegmentor with coarse-scale dec2 residual readout.
+
+    Zero edits to external GFS-VL/pointcept/models/default.py are needed: hooks directly into
+    backbone.dec.dec{0..n-1}.up (pooling_inverse) and backbone.dec.dec2 (128-d coarse features).
+    """
+
+    def __init__(
+        self,
+        base_model: nn.Module,
+        num_base: int,
+        num_novel: int,
+        cross_mode: str = "gd_route",
+        dec2_dim: int = 128,
+        cross_dim: int = 64,
+    ):
+        super().__init__()
+        assert cross_mode in ("m5", "gd_route", "gd_rescoarse"), f"Invalid cross_mode={cross_mode}"
+        self.base_model = base_model
+        self.num_base = int(num_base)
+        self.num_novel = int(num_novel)
+        self.num_classes = self.num_base + self.num_novel
+        self.cross_mode = str(cross_mode)
+        self.eval_branch = "fused"  # "fused" or "z0_only" for diagnostic readout
+
+        # Coarse-scale dec2 projection (runs on M_2 coarse tokens, ~8x cheaper than point-level)
+        self.cross_norm = nn.LayerNorm(int(dec2_dim))
+        self.cross_proj = nn.Linear(int(dec2_dim), int(cross_dim))
+        self.cross_out = nn.LayerNorm(int(cross_dim))
+
+        # Symmetric zero-initialized residual heads (preserves exact Stage-1 calibration at step 0)
+        self.base_cross_head = nn.Linear(int(cross_dim), self.num_base, bias=False)
+        self.novel_cross_head = nn.Linear(int(cross_dim), self.num_novel, bias=False)
+        nn.init.zeros_(self.base_cross_head.weight)
+        nn.init.zeros_(self.novel_cross_head.weight)
+
+        self._cr = {}
+        dec_mods = self.base_model.backbone.dec._modules
+        n_dec = len(dec_mods)
+        assert "dec2" in dec_mods, f"Expected dec2 in PTv3 decoder, got {list(dec_mods.keys())}"
+        for s in range(n_dec):
+            up = dec_mods[f"dec{s}"]._modules["up"]
+            up.register_forward_pre_hook(self._make_inv_hook(s))
+        dec_mods["dec2"].register_forward_hook(self._make_feat_hook(2))
+
+    def _make_inv_hook(self, s: int):
+        key = f"inv{s}"
+
+        def _hook(_mod, inputs):
+            self._cr[key] = inputs[0]["pooling_inverse"]
+
+        return _hook
+
+    def _make_feat_hook(self, s: int):
+        key = f"f{s}"
+
+        def _hook(_mod, _inputs, output):
+            self._cr[key] = output.feat
+
+        return _hook
+
+    def _get_coarse_map(self) -> torch.Tensor:
+        """Returns exact fine-to-coarse index pi: [0..N-1] -> [0..M_2-1]."""
+        return self._cr["inv1"][self._cr["inv0"]].long()
+
+    def _compute_coarse_stats(
+        self,
+        pi: torch.Tensor,
+        m2: int,
+        target: torch.Tensor,
+        tw: torch.Tensor,
+        valid: torch.Tensor,
+    ):
+        """Computes unified-weight coarse-cell soft label distribution q_u, purity rho_u, and mean weight w_bar_u."""
+        dev = pi.device
+        K = self.num_classes
+        pi_v = pi[valid]
+        y_v = target[valid]
+        w_v = tw[valid].float()
+
+        w_sum_u = torch.zeros(m2, device=dev, dtype=torch.float32)
+        cnt_u = torch.zeros(m2, device=dev, dtype=torch.float32)
+        w_sum_u.index_add_(0, pi_v, w_v)
+        cnt_u.index_add_(0, pi_v, torch.ones_like(w_v))
+
+        # Vectorized (m2, K) weighted class histogram via flattened scatter
+        cls_w = torch.zeros(m2 * K, device=dev, dtype=torch.float32)
+        cls_w.index_add_(0, pi_v * K + y_v, w_v)
+        cls_w = cls_w.view(m2, K)
+
+        valid_u = (cnt_u > 0.0) & (w_sum_u > 1e-8)
+        q_u = cls_w / w_sum_u.clamp_min(1e-8).unsqueeze(1)
+        rho_u = torch.where(valid_u, q_u.max(dim=1).values, torch.zeros_like(w_sum_u)).clamp(0.0, 1.0)
+        w_bar_u = torch.where(valid_u, w_sum_u / cnt_u.clamp_min(1.0), torch.zeros_like(w_sum_u))
+        return q_u, rho_u, w_bar_u, w_sum_u, valid_u
+
+    def forward(
+        self,
+        input_dict: dict,
+        target: torch.Tensor = None,
+        tw: torch.Tensor = None,
+        valid: torch.Tensor = None,
+    ) -> dict:
+        try:
+            out = self.base_model(input_dict)
+            z0 = out["seg_logits"]
+            if (not self.training) and self.eval_branch == "z0_only":
+                return dict(seg_logits=z0)
+
+            f2 = self._cr["f2"].float()
+            pi = self._get_coarse_map()
+            h2 = self.cross_out(F.gelu(self.cross_proj(self.cross_norm(f2))))
+            dz2_b = self.base_cross_head(h2)
+            dz2_n = self.novel_cross_head(h2)
+            dz2 = torch.cat([dz2_b, dz2_n], dim=1)  # (M_2, K) fp32
+
+            if (not self.training) or self.cross_mode == "m5" or target is None or tw is None or valid is None:
+                dz2_pt = dz2[pi].to(z0.dtype)
+                res = dict(seg_logits=z0 + dz2_pt)
+                if self.training:
+                    with torch.no_grad():
+                        res["dz2_rms"] = float(dz2_pt.float().pow(2).mean().sqrt().item())
+                        res["z0_rms"] = float(z0.float().pow(2).mean().sqrt().item())
+                return res
+
+            # gd_route or gd_rescoarse during training
+            m2 = int(f2.shape[0])
+            with torch.no_grad():
+                q_u, rho_u, w_bar_u, w_sum_u, valid_u = self._compute_coarse_stats(pi, m2, target, tw, valid)
+                rho_pt = rho_u[pi].unsqueeze(1)
+
+            dz2_pt_raw = dz2[pi]
+            # Forward-identity, backward-routed residual: interior (rho=1) -> dec2; boundary (rho<1) -> dec0
+            dz2_pt_routed = rho_pt * dz2_pt_raw + (1.0 - rho_pt) * dz2_pt_raw.detach()
+            z_fuse = z0.float() + dz2_pt_routed
+
+            res = dict(
+                seg_logits=z_fuse,
+                mean_rho=float(rho_u[valid_u].mean().item()) if valid_u.any() else 1.0,
+                dz2_rms=float(dz2_pt_raw.detach().pow(2).mean().sqrt().item()),
+                z0_rms=float(z0.detach().float().pow(2).mean().sqrt().item()),
+            )
+
+            if self.cross_mode == "gd_rescoarse" and valid_u.any():
+                # Coarse-pooled frozen z0 + learnable dz2 residual (eliminates double-counting / temperature halving)
+                with torch.no_grad():
+                    pi_v = pi[valid]
+                    w_v = tw[valid].float().unsqueeze(1)
+                    z0_sum = torch.zeros((m2, self.num_classes), device=z0.device, dtype=torch.float32)
+                    z0_sum.index_add_(0, pi_v, z0[valid].detach().float() * w_v)
+                    z0_bar = z0_sum / w_sum_u.clamp_min(1e-8).unsqueeze(1)
+                z_coarse = z0_bar + dz2
+                log_p = F.log_softmax(z_coarse, dim=-1)
+                ce_u = -(q_u * log_p).sum(dim=-1)
+                cw = (w_bar_u * rho_u)[valid_u]
+                res["coarse_loss"] = (ce_u[valid_u] * cw).sum() / cw.sum().clamp_min(1e-6)
+            else:
+                res["coarse_loss"] = z_fuse.sum() * 0.0
+            return res
+        finally:
+            self._cr.clear()
+
+
+def compute_stage2_loss(
+    out: dict,
+    target: torch.Tensor,
+    tw: torch.Tensor,
+    valid: torch.Tensor,
+    alpha_coarse: float = 0.0,
+) -> tuple:
+    """Computes unified normalized Stage-2 loss (exact 1.0x base scale when alpha_coarse=0)."""
+    lg = out["seg_logits"].float()
+    if valid.any():
+        ce = F.cross_entropy(lg, target, reduction="none", ignore_index=-1)
+        loss_main = (ce[valid] * tw[valid]).sum() / tw[valid].sum().clamp_min(1e-6)
+    else:
+        loss_main = lg.sum() * 0.0
+    loss_coarse = out.get("coarse_loss", None)
+    if alpha_coarse > 0.0 and loss_coarse is not None:
+        loss = loss_main + float(alpha_coarse) * loss_coarse
+        return loss, float(loss_main.item()), float(loss_coarse.item())
+    return loss_main, float(loss_main.item()), 0.0
