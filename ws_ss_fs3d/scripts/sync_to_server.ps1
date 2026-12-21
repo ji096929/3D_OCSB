@@ -1,4 +1,5 @@
 param(
+    [ValidateSet("jh170", "jh", "jh190", "jh120")]
     [string]$Remote = "jh170",
     [string]$Branch = ""
 )
