@@ -109,7 +109,7 @@ def build_unbiased_open_probs(
 
 @torch.no_grad()
 def decode_single_clean(P_open: torch.Tensor, nb: int, nn_: int):
-    """Single-calibrated (C+1)-class MAP decode: ZERO double (1-p_unk)^2, ZERO inv_sqrt volume truncation."""
+    """Single-calibrated (C+1)-class argmax soft-weight decode (no double (1-p_unk)^2, no inv_sqrt truncation)."""
     P_cpu = P_open.cpu()
     C_tot = nb + nn_
     raw = P_cpu.argmax(dim=1).numpy()

@@ -8,8 +8,8 @@
 
 Supports 3 controlled pure-3D arms:
   1. support_only    : Official RegisTrainSegmentor + Novel-Base Mix, ZERO pseudo-labels on -1 (exact pure-3D lower bound)
-  2. static_oab_sr   : + Pure-3D M1+OAB+SR soft-weighted pseudo-labels injected strictly on segment == -1
-  3. full_online_mem : + Zero-init dec2 cross-layer readout (M5) + L_reg intra-region consistency + Online Region Memory Co-Evolution
+  2. static_oab_sr   : + Offline soft-weighted novel pseudo-labels injected strictly on segment == -1
+  3. full_online_mem : [LEGACY / FALSIFIED] Early online region-memory co-evolution branch (kept for archival parity)
 """
 
 import argparse
@@ -73,8 +73,8 @@ from ws_ss_fs3d.std_gfs.scannetpp_probe import (  # noqa: E402
     load_regis_support,
 )
 from ws_ss_fs3d.std_gfs.stage2_decoupled import (  # noqa: E402
-    GranularityDecoupledWrapper,
-    compute_mass_conserving_scale,
+    DualScaleResidualWrapper,
+    compute_novel_weight_scale,
     compute_stage2_loss,
     estimate_expected_nbmix_support_pts,
 )
@@ -267,10 +267,10 @@ class ScanNetPPPure3DTrainDataset(ScanNetPPDataset_REGISTrain):
             if self.mass_tau > 0.0 and (self._pl_dict is not None or self.pl_dir or self.mass_mode == "unified"):
                 base_pts = sum(int(((e[4] >= 0) & (e[4] < NUM_BASE)).sum()) for e in self._ram_chunks)
                 pl_w_sum = sum(float(e[5][e[4] >= NUM_BASE].astype(np.float64).sum()) for e in self._ram_chunks)
-                kappa = compute_mass_conserving_scale(
+                kappa = compute_novel_weight_scale(
                     base_pts, pl_w_sum, self.mass_tau,
                     sup_pts_exp=self.sup_pts_exp, mass_mode=self.mass_mode,
-                    tag="SCPP_MASS_CONS", verbose=(int(os.environ.get("RANK", "0")) == 0),
+                    tag="SCPP_NOVEL_SCALE", verbose=(int(os.environ.get("RANK", "0")) == 0),
                 )
                 self.mass_kappa = kappa
                 if self.mass_mode == "unified":
@@ -313,8 +313,8 @@ class ScanNetPPPure3DTrainDataset(ScanNetPPDataset_REGISTrain):
                 stats = list(ex.map(_stat_one, self.data_list))
             base_pts = sum(s[0] for s in stats)
             pl_w_sum = sum(s[1] for s in stats)
-            kappa = compute_mass_conserving_scale(
-                base_pts, pl_w_sum, self.mass_tau, tag="SCPP_MASS_CONS", verbose=(int(os.environ.get("RANK", "0")) == 0)
+            kappa = compute_novel_weight_scale(
+                base_pts, pl_w_sum, self.mass_tau, tag="SCPP_NOVEL_SCALE", verbose=(int(os.environ.get("RANK", "0")) == 0)
             )
             self.mass_kappa = kappa
             self.pl_weight_scale *= kappa
@@ -979,9 +979,9 @@ def main():
 
     model = build_regis_model(args.ckpt, use_cross_dec2=use_cross, device=device, enable_flash=(not args.no_flash))
     if use_gd_cross:
-        model = GranularityDecoupledWrapper(model, NUM_BASE, NUM_NOVEL, cross_mode=args.cross_mode).to(device)
+        model = DualScaleResidualWrapper(model, NUM_BASE, NUM_NOVEL, cross_mode=args.cross_mode).to(device)
         if rank == 0:
-            print(f"[CROSS_SCPP] Enabled GranularityDecoupledWrapper mode={args.cross_mode} alpha_coarse={args.alpha_coarse}", flush=True)
+            print(f"[CROSS_SCPP] Enabled DualScaleResidualWrapper mode={args.cross_mode} alpha_coarse={args.alpha_coarse}", flush=True)
     if is_ddp:
         model = DDP(model, device_ids=[device.index], find_unused_parameters=False)
     raw_m = model.module if is_ddp else model

@@ -6,12 +6,12 @@ Incorporates all 4 first-principles fixes from Gate 1 Zero-Context Independent R
   2. Strict A/B separation: verified support regions (A) excluded from unlabeled bridge pool (B) and clamped as exact
      one-hot boundaries (p_unk = 0) during (C+1)-dimensional open-set cross-scene mutual-kNN graph diffusion.
   3. Two (C+1)-dim low-confidence unknown-channel rejection mechanisms compared cleanly:
-       - 'energy_q*': Same-space Base-calibrated (C+1)-class energy logit
-                      tau_q = quantile((Z[base] * W_e[base_y]).sum(-1), q), s_unk = scale * tau_q in softmax!
-                      (100% same Z granularity & bridged W_e, zero GMM assumptions, zero harm on low-clutter ScanNet-20!)
+       - 'energy_q*': Same-space Base-calibrated (C+1)-class cosine quantile logit
+                      tau_q = quantile((Z[base] * W_e[base_y]).sum(-1), q), s_unk = scale * tau_q in softmax
+                      (same Z granularity & prototypes W_e, no GMM assumptions).
        - 'eb_tmm'   : Strictly prediction-conditioned (pred == c) linear-weighted Tail-GMM with Empirical-Bayes
                       shrinkage (acts as a conservative low-confidence rejection gate to block clutter drift).
-  4. Single-calibrated (C+1)-class MAP soft-weight decode (ZERO double (1-p_unk)^2, ZERO inv_sqrt volume truncation).
+  4. Single-calibrated (C+1)-class argmax soft-weight decode (no double (1-p_unk)^2, no inv_sqrt volume truncation).
 """
 
 import argparse

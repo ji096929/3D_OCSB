@@ -10,7 +10,7 @@ High-speed pure-engineering accelerations (0% mathematical deviation):
   - All 1,201 train scenes (~3.5 GB) loaded directly into RAM at startup (~4s from SSD)
   - Compact single-file voxel-level .pt pseudo-label loading (~50 MB, <1s)
   - Zero-IPC background thread prefetcher + CUDA-stream overlapped GPU augmentation
-  - Native multi-GPU DDP (torchrun --nproc_per_node=2, bs=6/GPU=12 exact GFS-VL BN parity) + DDP-sharded 312-scene eval
+  - Native multi-GPU DDP + DDP-sharded 312-scene eval (note: official GFS-VL uses 4 GPUs x 3 = 12)
 """
 
 import argparse
@@ -42,8 +42,8 @@ from ws_ss_fs3d.std_gfs.gpu_augment import (  # noqa: E402
     preextract_nbmix_patch,
 )
 from ws_ss_fs3d.std_gfs.stage2_decoupled import (  # noqa: E402
-    GranularityDecoupledWrapper,
-    compute_mass_conserving_scale,
+    DualScaleResidualWrapper,
+    compute_novel_weight_scale,
     compute_stage2_loss,
     estimate_expected_nbmix_support_pts,
 )
@@ -165,16 +165,16 @@ class ScanNet200RAMFastDataset(ScanNet200Dataset_REGISTrain):
                 insts.append(preextract_nbmix_patch(coord, color, normal, (seg_raw == cid_int).astype(np.int32), cls_mapped))
             self._inst_ram[cid_str] = insts
 
-        # Optional 3.4 single-scalar mass conservation (pl_only or unified incl. exact 1-epoch NB-Mix expected M_sup)
+        # Optional 3.4 dataset-level novel weight scaling (pl_only or unified incl. 1-epoch NB-Mix expected M_sup)
         self.mass_kappa = 1.0
         self.sup_pts_exp = estimate_expected_nbmix_support_pts(self._inst_ram, len(self._scene_ram), self.nb_mix_blks, NUM_BASE)
         if self.mass_tau > 0.0 and (pl_dict is not None or self.mass_mode == "unified"):
             base_pts = sum(int(((e[4] >= 0) & (e[4] < NUM_BASE)).sum()) for e in self._scene_ram)
             pl_w_sum = sum(float(e[5][e[4] >= NUM_BASE].astype(np.float64).sum()) for e in self._scene_ram)
-            kappa = compute_mass_conserving_scale(
+            kappa = compute_novel_weight_scale(
                 base_pts, pl_w_sum, self.mass_tau,
                 sup_pts_exp=self.sup_pts_exp, mass_mode=self.mass_mode,
-                tag="SC200_MASS_CONS", verbose=(int(os.environ.get("RANK", "0")) == 0),
+                tag="SC200_NOVEL_SCALE", verbose=(int(os.environ.get("RANK", "0")) == 0),
             )
             self.mass_kappa = kappa
             if self.mass_mode == "unified":
@@ -463,9 +463,9 @@ def main():
     model = build_sc200_model(args.ckpt, device=device, enable_flash=(not args.no_flash))
     use_cross = args.cross_mode != "none"
     if use_cross:
-        model = GranularityDecoupledWrapper(model, NUM_BASE, NUM_NOVEL, cross_mode=args.cross_mode).to(device)
+        model = DualScaleResidualWrapper(model, NUM_BASE, NUM_NOVEL, cross_mode=args.cross_mode).to(device)
         if rank == 0:
-            print(f"[CROSS_SC200] Enabled GranularityDecoupledWrapper mode={args.cross_mode} alpha_coarse={args.alpha_coarse}", flush=True)
+            print(f"[CROSS_SC200] Enabled DualScaleResidualWrapper mode={args.cross_mode} alpha_coarse={args.alpha_coarse}", flush=True)
 
     if args.eval_only_ckpt:
         ck = torch.load(args.eval_only_ckpt, map_location="cpu", weights_only=False)

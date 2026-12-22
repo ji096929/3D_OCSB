@@ -1,17 +1,16 @@
 """Stage-2 adaptation modules for sparse bridged novel supervision (3.3 + 3.4).
 
-3.4 Mass-Conserving Weight Scaling:
-    Dataset-level single-hyperparameter scalar kappa = tau * M_base / M_pl applied ONLY to
-    purified novel pseudo-labels (Base GT and NB-Mix Support GT remain strictly 1.0), keeping
-    unified point weights across all loss terms with exact 1.0x normalized gradient scale.
+3.4 Dataset-Level Novel Weight Scaling (single hyperparameter tau, zero batch variance):
+    - pl_only : kappa = min(tau * M_base / M_pl, max_kappa), applied only to offline novel PL
+                (Base GT and NB-Mix Support GT stay 1.0).
+    - unified : kappa_N = min(tau * M_base / (M_sup_exp + M_pl), max_kappa), applied jointly to
+                NB-Mix Support GT (1.0 -> kappa_N) and offline novel PL (w_i -> kappa_N * w_i).
 
-3.3 Granularity-Decoupled Dual-Scale Readout (wrapping RegisTrainSegmentor via hooks):
-    - m5           : Symmetric zero-initialized dec2 residual logits (0 aux loss).
-    - gd_route     : m5 + forward-identity / backward-routed coarse-cell purity gradient routing
-                     (rho_u routes interior semantics to high-rank dec2 and boundary errors to dec0).
-    - gd_rescoarse : gd_route + residual-corrected coarse-cell supervision
-                     CE(sg(z0_bar_u) + dz2_u, q_u) weighted by unified calibrated weights and rho_u
-                     (avoids full-logit double counting / temperature halving).
+3.3 Dual-Scale Zero-Initialized Residual Readout (wrapping RegisTrainSegmentor via hooks):
+    - m5 (active)               : Symmetric zero-initialized dec2 (128-d) residual logits added to
+                                  dec0 logits z_fuse = z0 + dz2[pi] (0 aux loss, 0 gating).
+    - gd_route [DEPRECATED]     : Falsified coarse-cell purity gradient routing (rho_u ~ 0.987).
+    - gd_rescoarse [DEPRECATED] : Falsified coarse-cell residual auxiliary loss.
 """
 
 import numpy as np
@@ -60,14 +59,14 @@ def estimate_expected_nbmix_support_pts(
     return float(num_scenes) * float(nb_mix_blks) * float(np.mean(cls_means))
 
 
-def compute_mass_conserving_scale(
+def compute_novel_weight_scale(
     base_pts: float,
     pl_weight_sum: float,
     tau: float,
     max_kappa: float = 10.0,
     sup_pts_exp: float = 0.0,
     mass_mode: str = "pl_only",
-    tag: str = "MASS_CONS",
+    tag: str = "NOVEL_SCALE",
     verbose: bool = True,
 ) -> float:
     """Computes single dataset-level scalar kappa (0 batch variance).
@@ -104,8 +103,12 @@ def compute_mass_conserving_scale(
     return float(kappa)
 
 
-class GranularityDecoupledWrapper(nn.Module):
-    """Wraps a standard dec0 RegisTrainSegmentor with coarse-scale dec2 residual readout.
+# Backward-compatible alias for older scripts
+compute_mass_conserving_scale = compute_novel_weight_scale
+
+
+class DualScaleResidualWrapper(nn.Module):
+    """Wraps a standard dec0 RegisTrainSegmentor with a zero-initialized dec2 residual readout.
 
     Zero edits to external GFS-VL/pointcept/models/default.py are needed: hooks directly into
     backbone.dec.dec{0..n-1}.up (pooling_inverse) and backbone.dec.dec2 (128-d coarse features).
@@ -116,7 +119,7 @@ class GranularityDecoupledWrapper(nn.Module):
         base_model: nn.Module,
         num_base: int,
         num_novel: int,
-        cross_mode: str = "gd_route",
+        cross_mode: str = "m5",
         dec2_dim: int = 128,
         cross_dim: int = 64,
     ):
@@ -268,6 +271,10 @@ class GranularityDecoupledWrapper(nn.Module):
             return res
         finally:
             self._cr.clear()
+
+
+# Backward-compatible alias for older scripts
+GranularityDecoupledWrapper = DualScaleResidualWrapper
 
 
 def compute_stage2_loss(
