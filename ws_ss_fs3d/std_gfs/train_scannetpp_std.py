@@ -917,6 +917,10 @@ def main():
                 test_cfg=ConfigDict(test_cfg_d["test_cfg"]),
             )
         model = build_regis_model(args.ckpt, use_cross_dec2=use_cross, device=device, enable_flash=(not args.no_flash))
+        if use_gd_cross:
+            model = DualScaleResidualWrapper(model, NUM_BASE, NUM_NOVEL, cross_mode=args.cross_mode).to(device)
+            if rank == 0:
+                print(f"[CROSS_SCPP] Enabled DualScaleResidualWrapper mode={args.cross_mode} alpha_coarse={args.alpha_coarse}", flush=True)
         ck = torch.load(args.eval_only_ckpt, map_location="cpu", weights_only=False)
         sd = ck.get("state_dict", ck)
         clean_eval_sd = {(k[7:] if k.startswith("module.") else k): v for k, v in sd.items()}
