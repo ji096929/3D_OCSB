@@ -140,6 +140,7 @@ def preextract_nbmix_patch(
         pseg = np.ascontiguousarray(np.where(pos_mask[sq], class_id_int, -1), dtype=np.int16)
         return dict(
             deterministic=True,
+            class_id=int(class_id_int),
             coord=pc,
             color=pcol,
             normal=pnrm,
@@ -172,15 +173,21 @@ def assemble_fast_nbmix_parts(
     pl_w_f16: np.ndarray,
     scene_anchors: dict,
     chosen_patches: list,
-    sup_weight: float = 1.0,
+    sup_weight=1.0,
 ) -> dict:
     """Zero-copy CPU assembly of Novel-Base Mix parts (concat + fp32 cast deferred to GPU aug_stream)."""
     edges = ["bottom", "right", "top", "left"]
     z_min = scene_anchors["z_min"]
     parts = [(coord, color_u8, normal_f16, seg_i16, pl_w_f16, 1, None)]
-    sw_val = None if abs(float(sup_weight) - 1.0) < 1e-8 else float(sup_weight)
 
-    for patch in chosen_patches:
+    for idx_p, patch in enumerate(chosen_patches):
+        if isinstance(sup_weight, dict):
+            sw_i = float(sup_weight.get(int(patch["class_id"]), 1.0))
+        elif isinstance(sup_weight, (list, tuple)):
+            sw_i = float(sup_weight[idx_p])
+        else:
+            sw_i = float(sup_weight)
+        sw_val = None if abs(sw_i - 1.0) < 1e-8 else sw_i
         sel_edge = random.choice(edges)
         edges.remove(sel_edge)
         base_pt = scene_anchors[sel_edge]

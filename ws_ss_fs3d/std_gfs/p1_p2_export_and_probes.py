@@ -608,7 +608,7 @@ def run_peeled_with_virtual_graph(
             unk_thresh_mode=unk_thresh_mode, br_m0=br_m0, lam_prox=lam_prox, lam_unk=lam_unk, scale=scale,
         )
     P_fin = build_peeled_open_probs(Z, W_cur, unlab_t, sup_mask_t, reject_mode="phi", shift_c=shift_c, eb_m0=0.0, scale=scale)
-    return P_r0, P_fin
+    return P_r0, P_fin, W_cur
 
 
 # ---------------------------------------------------------------------------
@@ -648,7 +648,7 @@ def save_compact_pt(st, sup, p_raw, w_raw, out_pt):
     return p_out, w_out, per_cls_pl_vox, per_cls_pl_w
 
 
-def run_export_p1(st, ckpt_path, k_shot, regis_seed, out_dir, device):
+def run_export_p1(st, ckpt_path, k_shot, regis_seed, out_dir, device, virtual_graph: bool = False):
     ds = st["dataset"]
     nb, nn_ = st["num_base"], st["num_novel"]
     lv = st["rg"]
@@ -662,48 +662,56 @@ def run_export_p1(st, ckpt_path, k_shot, regis_seed, out_dir, device):
     sup_u_pos = torch.from_numpy(np.nonzero(valid_s)[0]).long().to(device)
     sup_u_y = torch.from_numpy((nb + s_cls[valid_s]).astype(np.int64)).to(device)
 
-    raw_d0, raw_d2, _, cls_sup_vox, cls_sup_inst_vox = extract_raw_mpos_d0_d2_with_rooms(
+    raw_d0, raw_d2, sup_rooms, cls_sup_vox, cls_sup_inst_vox = extract_raw_mpos_d0_d2_with_rooms(
         st, ckpt_path, k_shot, regis_seed, device,
     )
 
     summary = {}
-    for feat_mode, configs in (
-        ("192d", [("w2_std10_192d", "std_1.0"), ("w2_std128_192d", "std_1.28")]),
-        ("dec2", [("w2_std10_dec2_128d", "std_1.0")]),
-    ):
+    cfgs_192 = [("w2_vsup_std10_192d", "std_1.0")] if virtual_graph else [("w2_std10_192d", "std_1.0"), ("w2_std128_192d", "std_1.28")]
+    cfgs_128 = [("w2_vsup_std10_dec2_128d", "std_1.0")] if virtual_graph else [("w2_std10_dec2_128d", "std_1.0")]
+    for feat_mode, configs in (("192d", cfgs_192), ("dec2", cfgs_128)):
         Z, S10, base_pools, W_base, sup_pools, A = build_feature_space(st, raw_d0, raw_d2, feat_mode, device)
         W_nov_sup = torch.stack([F.normalize(p.mean(0), dim=-1) for p in sup_pools], dim=0)
         W_ref = torch.cat([W_base, W_nov_sup], dim=0).detach()
         Z_lab, y_lab, cls_counts = _pack_labeled_tensors(base_pools, sup_pools, device)
+        S_aug = pos_vs = y_vs = n_u_orig = None
+        if virtual_graph:
+            S_aug, _, pos_vs, y_vs, n_u_orig = build_virtual_support_graph(Z, lv, sup_pools, sup_rooms, nb, k=10, gamma=3.0)
 
         for tag, ut_mode in configs:
-            P_r0, P_fin, diag = run_peeled_bridge(
-                Z, S10, lv["u_idx"], lv["unlab"], base_mask, base_y, sup_mask_t, sup_u_pos, sup_u_y,
-                Z_lab, y_lab, cls_counts, W_ref, nb, nn_,
-                reject_mode="phi", shift_c=0.5, eb_m0=0.0, unk_thresh_mode=ut_mode,
-                pool_mode="hard", br_m0=8.0, weight_pow=2.0, lam_prox=1.2, lam_unk=0.35,
-            )
+            if virtual_graph:
+                P_r0, P_fin, W_cur = run_peeled_with_virtual_graph(
+                    Z, S_aug, lv["u_idx"], lv["unlab"], base_mask, base_y, sup_mask_t, pos_vs, y_vs, n_u_orig,
+                    Z_lab, y_lab, cls_counts, W_ref, nb, nn_,
+                    old_pos=None, old_y=None, shift_c=0.5, unk_thresh_mode=ut_mode, br_m0=8.0, lam_prox=1.2, lam_unk=0.35,
+                )
+            else:
+                P_r0, P_fin, diag = run_peeled_bridge(
+                    Z, S10, lv["u_idx"], lv["unlab"], base_mask, base_y, sup_mask_t, sup_u_pos, sup_u_y,
+                    Z_lab, y_lab, cls_counts, W_ref, nb, nn_,
+                    reject_mode="phi", shift_c=0.5, eb_m0=0.0, unk_thresh_mode=ut_mode,
+                    pool_mode="hard", br_m0=8.0, weight_pow=2.0, lam_prox=1.2, lam_unk=0.35,
+                )
+                u_cand = lv["unlab"] & (~sup_mask_t)
+                Z_u = Z[u_cand]
+                W_cur = W_ref.clone()
+                for _ in range(2):
+                    Po = build_peeled_open_probs(Z, W_cur, lv["unlab"], sup_mask_t, reject_mode="phi", shift_c=0.5, eb_m0=0.0)
+                    Qo = support_clamped_open_diffuse(S10, Po, lv["u_idx"], sup_u_pos, sup_u_y, alpha=0.80, iters=20)
+                    W_cur = _peeled_single_round_update(
+                        Z, Z_u, u_cand, Qo, base_mask, base_y, Z_lab, y_lab, cls_counts, W_ref, W_cur, nb, nn_,
+                        unk_thresh_mode=ut_mode, br_m0=8.0, lam_prox=1.2, lam_unk=0.35,
+                    )
             p_raw, w_raw = decode_single_clean(P_fin, nb, nn_)
             out_pt = os.path.join(out_dir, f"{ds}_{k_shot}s_{tag}.pt")
             p_out, w_out, pl_vox, pl_w = save_compact_pt(st, sup, p_raw, w_raw, out_pt)
             ev = evaluate_candidate(st, sup, "rg", p_out, w_out, f"EXPORT_{tag}", device)
-            # Also save A and final W prototypes (re-run 1 line to capture W_fin for Priority-2 Item 4)
-            u_cand = lv["unlab"] & (~sup_mask_t)
-            Z_u = Z[u_cand]
-            W_cur = W_ref.clone()
-            for _ in range(2):
-                Po = build_peeled_open_probs(Z, W_cur, lv["unlab"], sup_mask_t, reject_mode="phi", shift_c=0.5, eb_m0=0.0)
-                Qo = support_clamped_open_diffuse(S10, Po, lv["u_idx"], sup_u_pos, sup_u_y, alpha=0.80, iters=20)
-                W_cur = _peeled_single_round_update(
-                    Z, Z_u, u_cand, Qo, base_mask, base_y, Z_lab, y_lab, cls_counts, W_ref, W_cur, nb, nn_,
-                    unk_thresh_mode=ut_mode, br_m0=8.0, lam_prox=1.2, lam_unk=0.35,
-                )
             meta_pt = os.path.join(out_dir, f"{ds}_{k_shot}s_{tag}.meta.pt")
             torch.save(dict(feat_mode=feat_mode, A=A.cpu(), W_ref=W_ref.cpu(), W_fin=W_cur.cpu(), nb=nb, nn=nn_), meta_pt)
             summary[tag] = dict(ev=ev, pt=out_pt, meta=meta_pt)
 
             # Print Priority-3 2cm voxel support-vs-PL distribution on primary config
-            if tag == "w2_std10_192d":
+            if tag in ("w2_std10_192d", "w2_vsup_std10_192d"):
                 n_scenes = len(st["scenes"])
                 # Official NB-Mix pastes 3 random novel classes per training chunk (1 random instance each)
                 exp_pastes_per_cls = 3.0 * n_scenes / float(nn_)
@@ -806,13 +814,13 @@ def run_p2_offline_shot(st, ckpt_path, k_shot, regis_seed, device):
     # Probe 3: Pure point-level virtual support boundary nodes grafted into S10
     S_aug, _, pos_vs, y_vs, n_u_orig = build_virtual_support_graph(Z192, lv, sp192, sup_rooms, nb, k=10, gamma=3.0)
     # 3a) Virtual pure support nodes ONLY (replace old 40% heuristic boundary completely)
-    P0, Pf = run_peeled_with_virtual_graph(
+    P0, Pf, _ = run_peeled_with_virtual_graph(
         Z192, S_aug, lv["u_idx"], lv["unlab"], base_mask, base_y, sup_mask_t, pos_vs, y_vs, n_u_orig,
         Zl192, yl192, cnt192, W_ref_192, nb, nn_, old_pos=None, old_y=None,
     )
     results["P3_virt_sup_only"] = _compute_full_diagnostics(st, sup, P0, Pf, "P3_virt_sup_only", device, extra=dict(n_vs=int(pos_vs.numel())))
     # 3b) Virtual pure support nodes + existing >=40%-pure region boundaries combined
-    P0, Pf = run_peeled_with_virtual_graph(
+    P0, Pf, _ = run_peeled_with_virtual_graph(
         Z192, S_aug, lv["u_idx"], lv["unlab"], base_mask, base_y, sup_mask_t, pos_vs, y_vs, n_u_orig,
         Zl192, yl192, cnt192, W_ref_192, nb, nn_, old_pos=sup_u_pos, old_y=sup_u_y,
     )
@@ -830,6 +838,7 @@ def main():
     ap.add_argument("--regis-seed", type=int, default=10)
     ap.add_argument("--gpu", type=int, default=0)
     ap.add_argument("--out-dir", default="/data/jinhan/pl_w2_clean")
+    ap.add_argument("--virtual-graph", action="store_true", help="Use Probe-3 pure virtual support nodes in S10 graph during export_p1")
     ap.add_argument("--out-json", required=True)
     args = ap.parse_args()
 
@@ -854,7 +863,7 @@ def main():
     all_out = dict(mode=args.mode, dataset=args.dataset, regis_seed=args.regis_seed, shots={})
     for k_shot in [int(x.strip()) for x in args.shots.split(",")]:
         if args.mode == "export_p1":
-            all_out["shots"][f"{k_shot}s"] = run_export_p1(st, ck, k_shot, args.regis_seed, args.out_dir, device)
+            all_out["shots"][f"{k_shot}s"] = run_export_p1(st, ck, k_shot, args.regis_seed, args.out_dir, device, virtual_graph=args.virtual_graph)
         else:
             all_out["shots"][f"{k_shot}s"] = run_p2_offline_shot(st, ck, k_shot, args.regis_seed, device)
         with open(args.out_json, "w", encoding="utf-8") as f:
