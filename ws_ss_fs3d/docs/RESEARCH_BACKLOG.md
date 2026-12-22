@@ -43,7 +43,7 @@
 ### 阶段 0：零算力准备期（已完成/进行中）
 - 切出隔离实验分支 `exp/unified-ocsb-v2`（保持 `main` 干净）；
 - 编写三组轻量工具代码：
-  1. `phase1_diag_probe.py`：`ScanNet++ 5s` 极小类（`mouse / keyboard / smoke detector` 等）逐阶精召与误报去向拆解、`ScanNet200 5s` 最差 12 类离线混淆拆解，以及 `T=0 (单轮无M步) / T=1 / T=2 / λ_prox=0 / λ_unk=0 / NO-M1 / NO-Whiten` 全量离线门禁；
+  1. `phase1_diag_probe.py`：`ScanNet++ 5s` 极小类（`mouse / keyboard / smoke detector` 等）逐阶精召与误报去向拆解、`ScanNet200 5s` 最差 12 类离线混淆拆解，以及 `T=0 (单轮无原型更新) / T=1 / T=2 / λ_prox=0 / λ_unk=0 / NO-M1 / NO-Whiten` 全量离线门禁；
   2. `unified_bridge_clean.py` 增加 `--n-rounds`（支持 `--n-rounds 0 --use-final-diff` 纯单轮开放图桥接）；
   3. `train_scannetpp_std.py` / `train_scannet200_std.py` 内置验证集混淆矩阵统计输出（`top_confusions`），零额外训练开销锁定验证集真实混淆去向。
 

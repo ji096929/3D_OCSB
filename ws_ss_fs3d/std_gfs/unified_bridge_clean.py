@@ -5,11 +5,12 @@ Incorporates all 4 first-principles fixes from Gate 1 Zero-Context Independent R
      zero weight_decay on W with strict unit-sphere projection every step, zero harmful static out_idx entropy push).
   2. Strict A/B separation: verified support regions (A) excluded from unlabeled bridge pool (B) and clamped as exact
      one-hot boundaries (p_unk = 0) during (C+1)-dimensional open-set cross-scene mutual-kNN graph diffusion.
-  3. Two mathematically sound, zero-mismatch (C+1) open-set selectivity mechanisms compared cleanly:
-       - 'energy_q*': Same-space Base-calibrated (C+1)-class energy threshold
+  3. Two (C+1)-dim low-confidence unknown-channel rejection mechanisms compared cleanly:
+       - 'energy_q*': Same-space Base-calibrated (C+1)-class energy logit
                       tau_q = quantile((Z[base] * W_e[base_y]).sum(-1), q), s_unk = scale * tau_q in softmax!
                       (100% same Z granularity & bridged W_e, zero GMM assumptions, zero harm on low-clutter ScanNet-20!)
-       - 'cond_tmm' : Strictly prediction-conditioned (pred == c) linear-weighted Tail-GMM (fixes the 99% background tail bug!).
+       - 'eb_tmm'   : Strictly prediction-conditioned (pred == c) linear-weighted Tail-GMM with Empirical-Bayes
+                      shrinkage (acts as a conservative low-confidence rejection gate to block clutter drift).
   4. Single-calibrated (C+1)-class MAP soft-weight decode (ZERO double (1-p_unk)^2, ZERO inv_sqrt volume truncation).
 """
 
@@ -183,7 +184,7 @@ def run_clean_open_bridge(
     unk_mode: str = "all",
     unk_q: float = 0.10,
     pos_c1: bool = False,
-    init_estep_first: bool = True,
+    init_diffuse_first: bool = True,
     use_bias: bool = False,
     scale: float = 12.0,
     n_rounds: int = 2,
@@ -192,14 +193,14 @@ def run_clean_open_bridge(
 ):
     """Unified Symmetric Spherical Proximal Open-Set Bridge (A -> B -> C).
 
-    Key mathematical properties:
-      - Starts E-step directly on verified W_ref (NO blind closed-set drift before bridging).
-      - Support-clamped (C+1)-dim cross-scene mutual-kNN graph propagation finds diverse bridges (B)
-        and self-consistent open-set clutter (U_unk) jointly.
-      - M-step optimizes C-way balanced CE on (Base + Support + Bridges) jointly with (C+1)-way
-        unknown-channel clutter rejection on E-step U_unk (dL_unk/dl_k = +P(k|x_o) > 0 strictly,
-        so clutter repulsion never pulls novel classes toward clutter) and C-invariant symmetric
-        spherical proximal regularization lam_prox * mean_k(1 - W_k^T W_k^ref).
+    Two-round alternating refinement (graph label propagation <-> spherical prototype update):
+      - Starts propagation directly from verified W_ref (NO blind closed-set drift before bridging).
+      - Support-clamped (C+1)-dim cross-scene mutual-kNN graph propagation recovers diverse bridged
+        regions while routing low-confidence regions into the unknown-channel rejection pool (U_unk).
+      - Prototype update optimizes C-way balanced CE on (Base + Support + Bridges) jointly with
+        (C+1)-way unknown-channel suppression on U_unk (dL_unk/dl_k = +P(k|x_o) > 0 strictly,
+        pushing prototypes away from rejected regions) and C-invariant symmetric spherical proximal
+        regularization lam_prox * mean_k(1 - W_k^T W_k^ref).
     """
     dev = Z.device
     W_nov_sup = torch.stack([F.normalize(p.mean(0), dim=-1) for p in sup_pools], dim=0)
@@ -207,7 +208,7 @@ def run_clean_open_bridge(
     C = nb + nn_
     br_cand_mask = unlab_t & (~sup_mask_t)
 
-    def _fit_mstep(P_open, W_init, b_init, steps, sd):
+    def _update_prototypes(P_open, W_init, b_init, steps, sd):
         torch.manual_seed(sd)
         W = W_init.clone().detach().requires_grad_(True)
         b = (b_init.clone().detach() if b_init is not None else torch.zeros(C, device=dev)).requires_grad_(use_bias)
@@ -301,20 +302,20 @@ def run_clean_open_bridge(
                 W.copy_(F.normalize(W, dim=-1))
         return F.normalize(W.detach(), dim=-1), b.detach()
 
-    if init_estep_first:
+    if init_diffuse_first:
         W_e = W_ref.clone()
         b_e = torch.zeros(C, device=dev)
         for r_i in range(n_rounds):
             P_op = build_clean_open_probs(Z, W_e, b_e, base_mask, base_y, unlab_t, sup_mask_t, open_mode=open_mode, scale=scale, use_bias=use_bias)
             P_op = support_clamped_open_diffuse(S_u10, P_op, u_idx, sup_u_pos, sup_u_y, alpha=0.80, iters=20)
-            W_e, b_e = _fit_mstep(P_op, W_e, b_e, 100, seed + r_i + 1)
+            W_e, b_e = _update_prototypes(P_op, W_e, b_e, 100, seed + r_i + 1)
     else:
-        W_e, b_e = _fit_mstep(None, W_ref, None, 120, seed)
+        W_e, b_e = _update_prototypes(None, W_ref, None, 120, seed)
         for r_i in range(n_rounds):
             P_op = build_clean_open_probs(Z, W_e, b_e, base_mask, base_y, unlab_t, sup_mask_t, open_mode=open_mode, scale=scale, use_bias=use_bias)
             if r_i >= 1:
                 P_op = support_clamped_open_diffuse(S_u10, P_op, u_idx, sup_u_pos, sup_u_y, alpha=0.80, iters=20)
-            W_e, b_e = _fit_mstep(P_op, W_e, b_e, 100, seed + r_i + 1)
+            W_e, b_e = _update_prototypes(P_op, W_e, b_e, 100, seed + r_i + 1)
 
     P_fin = build_clean_open_probs(Z, W_e, b_e, base_mask, base_y, unlab_t, sup_mask_t, open_mode=open_mode, scale=scale, use_bias=use_bias)
     if use_final_diff:
@@ -349,7 +350,7 @@ def run_benchmark(st: dict, shots: list, regis_seed: int, device: torch.device) 
         pa, wa = _decode_probs(F.softmax(12.0 * (rg["Z"] @ W_a.T), dim=1), nb)
         res["L1_M1_proto"] = evaluate_candidate(st, sup, "rg", pa, wa, "L1_M1_proto", device)
 
-        # Ladder 2: Cross-Scene Bridge ONLY (open_mode='none', lam_unk=0, E-step-first on W_ref)
+        # Ladder 2: Cross-Scene Bridge ONLY (open_mode='none', lam_unk=0, propagation-first from W_ref)
         for lp in (1.0, 1.2):
             tag = f"L2_br_lp{lp}_nd"
             p, w, _ = run_clean_open_bridge(

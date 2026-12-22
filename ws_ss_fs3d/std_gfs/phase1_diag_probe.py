@@ -7,10 +7,10 @@ Runs on 1 GPU in ~2 minutes per dataset and delivers:
   2. Complete 3.2 Reduction Ladder on 5-shot & 1-shot using the exact Stage-2-isomorphic proxy:
        - L1_proto_rg (+A), L1_proto_sp (NO-M1 proto), L1_proto_nowh (NO-Whiten proto)
        - L2_closed_br (+A+B, no open-set C)
-       - R0_1pass_eb (T=0 M-step: pure single-pass open-set diffusion, ZERO offline optimization/losses!)
-       - R0_1pass_eq10 (T=0 M-step + single base-quantile ruler energy_q10, ZERO GMM & ZERO M-step!)
-       - R0_1pass_nowh (T=0 M-step + NO-Whiten)
-       - R1_eb (1-round M-step)
+       - R0_1pass_eb (T=0 proto-update: pure single-pass open-set diffusion, ZERO offline optimization/losses!)
+       - R0_1pass_eq10 (T=0 proto-update + single base-quantile energy_q10, ZERO GMM & ZERO proto-update!)
+       - R0_1pass_nowh (T=0 proto-update + NO-Whiten)
+       - R1_eb (1-round prototype update)
        - R2_lp0 (lam_prox=0), R2_lu0 (lam_unk=0 with K+1 diffusion), R2_nom1, R2_nowh, R2_full_33e1bb9
   3. Exact per-class TP / FP(base, novel, clutter) / FN(unk, base, novel) trace for target classes.
   4. Optional compact .pt export for Stage-2 validation of winning reduction candidates.

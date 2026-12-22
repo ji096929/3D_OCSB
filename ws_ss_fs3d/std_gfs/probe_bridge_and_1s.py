@@ -6,7 +6,7 @@
      heterogeneous) than direct-hit TP regions?
    - How much clutter & base-FP did Module C intercept vs closed-set bridging L2?
 2. Root-cause diagnosis of 1-shot pseudo-label overflow (ScanNet++ 1s act=52.9% & ScanNet200 1s act=43.7%):
-   - Round-by-round trace (R0 before diff -> R0 after diff -> R1 after M-step -> R2 full)
+   - Round-by-round trace (R0 before diff -> R0 after diff -> R1 after prototype update -> R2 full)
    - Top overflowing classes, their EB moments (mu_k vs global g_mu), and why GMM accepts their clutter.
 """
 

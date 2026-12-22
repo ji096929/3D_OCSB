@@ -3,7 +3,7 @@
 Fixes all identified bugs from Round 1:
   1. Keeps clean unweighted support pooling (fixes whiteboard 161M wall-clutter blowup) while strictly
      excluding contaminated 1-pt fallback merged clutter regions on tiny objects.
-  2. Restores true Open-Set (C+1) rejection inside BOTH the E-step bridge selector AND final decode
+  2. Restores (C+1) low-confidence rejection inside BOTH the propagation bridge selector AND final decode
      (preventing 60-80% clutter from flooding the bridge pool B).
   3. Eliminates double (1 - p_unk)^2 squaring, inv_sqrt volume truncation, and weight_decay angular amplification.
   4. Tests unbiased linear-weighted Tail-GMM (w=P instead of P^2) AND zero-GMM Base-calibrated cosine open-set gating
@@ -186,7 +186,7 @@ def run_unified_prox_open_bridge(
       - Zero weight_decay on W (strict unit-sphere projection every step -> eliminates angular step blowup!)
       - Novel-aware spherical proximal pull toward verified support prototype (prevents tiny-class clutter drift
         while allowing Base & multi-shot classes to build clean inter-class discriminative boundaries!)
-      - True (C+1)-class Open-Set E-step bridge selection (clutter excluded from bridge pool B!)
+      - (C+1)-class low-confidence rejection in propagation bridge selection (low-confidence regions excluded from bridge pool B!)
       - Support-clamped cross-scene mutual-10NN diffusion (support A clamped as exact boundary!)
       - Single-calibrated clean soft-weight decode (ZERO double squaring, ZERO inv_sqrt truncation!)
     """
@@ -207,7 +207,7 @@ def run_unified_prox_open_bridge(
         out_mask = s0_u < float(base_q[out_q_key])
         out_idx = u_idx[out_mask] if out_mask.any() else None
 
-    def _fit_mstep(P_open, W_init, b_init, steps, sd):
+    def _update_prototypes(P_open, W_init, b_init, steps, sd):
         torch.manual_seed(sd)
         W = W_init.clone().detach().requires_grad_(True)
         b = (b_init.clone().detach() if b_init is not None else torch.zeros(C, device=dev)).requires_grad_(use_bias)
@@ -277,11 +277,11 @@ def run_unified_prox_open_bridge(
                 W.copy_(F.normalize(W, dim=-1))
         return F.normalize(W.detach(), dim=-1), b.detach()
 
-    W_e, b_e = _fit_mstep(None, W_ref, None, 120, seed)
+    W_e, b_e = _update_prototypes(None, W_ref, None, 120, seed)
     for r_i in range(n_rounds):
         with torch.no_grad():
             lg = scale * (Z @ W_e.T) + (b_e if use_bias else 0.0)
-            # Always use support-clamped cross-scene graph in E-step!
+            # Always use support-clamped cross-scene graph in the propagation step!
             P_cl = F.softmax(lg, dim=1)
             if r_i >= 1:
                 P_cl = _support_clamped_diffuse(S_u10, P_cl, u_idx, sup_u_pos, sup_u_y, alpha=0.80, iters=20)
@@ -298,7 +298,7 @@ def run_unified_prox_open_bridge(
                 if r_i >= 1 and open_mode.startswith("base_"):
                     p_unk = P_op[:, -1:]
                     P_op = torch.cat([P_cl * (1.0 - p_unk), p_unk], dim=1)
-        W_e, b_e = _fit_mstep(P_op, W_e, b_e, 100, seed + r_i + 1)
+        W_e, b_e = _update_prototypes(P_op, W_e, b_e, 100, seed + r_i + 1)
 
     with torch.no_grad():
         lg_f = scale * (Z @ W_e.T) + (b_e if use_bias else 0.0)
@@ -319,7 +319,7 @@ def run_span_lda_open_bridge(
     Z, S_u10, u_idx, unlab_t, sup_u_pos, sup_u_y, W_base, sup_pools, base_q, nb, nn_,
     gamma=0.5, open_mode="tmm_p1", scale=12.0, n_rounds=2, use_final_diff=True
 ):
-    """Closed-Form Span-Constrained Discriminative Bridge W = (M M^T + gamma I)^{-1} M + Open-Set E-step & Decode."""
+    """Closed-Form Span-Constrained Discriminative Bridge W = (M M^T + gamma I)^{-1} M + Propagation & Decode."""
     W_nov_sup = torch.stack([F.normalize(p.mean(0), dim=-1) for p in sup_pools], dim=0)
     M_cur = torch.cat([W_base, W_nov_sup], dim=0)
 
