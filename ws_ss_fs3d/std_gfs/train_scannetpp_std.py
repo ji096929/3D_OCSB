@@ -691,6 +691,7 @@ def evaluate_scpp_official(
     torch.cuda.empty_cache()
     num_cls = NUM_BASE + NUM_NOVEL
     conf_mat = np.zeros((num_cls, num_cls), dtype=np.int64)
+    ood_pred_cnt = np.zeros(num_cls, dtype=np.int64)
     t0 = time.time()
     indices = list(range(rank, len(test_dataset), world_size))
     with half_eval_context(raw_m, eval_fp16), ThreadPoolExecutor(max_workers=2) as ex:
@@ -743,11 +744,17 @@ def evaluate_scpp_official(
                 g = segment[valid].astype(np.int64)
                 p = pred_cls[valid]
                 conf_mat += np.bincount(g * num_cls + p, minlength=num_cls * num_cls).reshape(num_cls, num_cls)
+            ood_m = ~valid
+            if ood_m.any():
+                ood_pred_cnt += np.bincount(pred_cls[ood_m], minlength=num_cls)
 
     if is_ddp:
         cm_t = torch.from_numpy(conf_mat).to(device)
         dist.all_reduce(cm_t, op=dist.ReduceOp.SUM)
         conf_mat = cm_t.cpu().numpy()
+        ood_t = torch.from_numpy(ood_pred_cnt).to(device)
+        dist.all_reduce(ood_t, op=dist.ReduceOp.SUM)
+        ood_pred_cnt = ood_t.cpu().numpy()
 
     tp = np.diag(conf_mat)
     fp = conf_mat.sum(axis=0) - tp
@@ -797,10 +804,33 @@ def evaluate_scpp_official(
             top3_gt_pred=top3_list,
             top3_fp_from=top3_fp_list,
         )
+    ood_pts = int(ood_pred_cnt.sum())
+    ood_to_base = int(ood_pred_cnt[:NUM_BASE].sum())
+    ood_to_nov = int(ood_pred_cnt[NUM_BASE:].sum())
+    tot_all_pts = int(conf_mat.sum()) + ood_pts
+    pred_nov_in = int(conf_mat[:, NUM_BASE:].sum())
+    val_ood_diag = dict(
+        ood_pts=ood_pts,
+        ood_share_of_val_pct=round(100.0 * ood_pts / max(tot_all_pts, 1), 2),
+        ood_to_base_pct=round(100.0 * ood_to_base / max(ood_pts, 1), 2),
+        ood_to_novel_pct=round(100.0 * ood_to_nov / max(ood_pts, 1), 2),
+        pred_novel_share_all_pct=round(100.0 * (pred_nov_in + ood_to_nov) / max(tot_all_pts, 1), 2),
+        per_novel_ood_fp={
+            NOVEL_NAMES[ni]: dict(
+                ood_fp_pts=int(ood_pred_cnt[NUM_BASE + ni]),
+                ood_fp_share_of_pred_pct=round(
+                    100.0 * float(ood_pred_cnt[NUM_BASE + ni]) / max(float(conf_mat[:, NUM_BASE + ni].sum() + ood_pred_cnt[NUM_BASE + ni]), 1.0),
+                    1,
+                ),
+            )
+            for ni in range(NUM_NOVEL)
+        },
+    )
     if rank == 0:
         print(
             f"[OFFICIAL_VAL {len(test_dataset)} rooms ({time.time()-t0:.1f}s)] "
-            f"mIoU-B={miou_b:.2f}% | mIoU-N={miou_n:.2f}% | mIoU-A={miou_a:.2f}% | HM={hm:.2f}%",
+            f"mIoU-B={miou_b:.2f}% | mIoU-N={miou_n:.2f}% | mIoU-A={miou_a:.2f}% | HM={hm:.2f}% | "
+            f"OOD->Nov={val_ood_diag['ood_to_novel_pct']:.2f}% (OOD={val_ood_diag['ood_share_of_val_pct']:.1f}%, PredNovAll={val_ood_diag['pred_novel_share_all_pct']:.2f}%)",
             flush=True,
         )
     return dict(
@@ -808,6 +838,7 @@ def evaluate_scpp_official(
         mIoU_N=miou_n,
         mIoU_A=miou_a,
         HM=hm,
+        val_ood_diag=val_ood_diag,
         per_class_base={BASE_NAMES[i]: round(float(iou[i]), 2) for i in range(NUM_BASE)},
         per_class_novel={NOVEL_NAMES[i]: round(float(iou[NUM_BASE + i]), 2) for i in range(NUM_NOVEL)},
         novel_diag=novel_diag,
