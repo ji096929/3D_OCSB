@@ -352,7 +352,9 @@ def run_peeled_bridge(
     return P_r0, P_fin, diag
 
 
-def run_for_shot(st: dict, ckpt_path: str, k_shot: int, regis_seed: int, device: torch.device) -> dict:
+def run_for_shot(
+    st: dict, ckpt_path: str, k_shot: int, regis_seed: int, device: torch.device, w2_final: bool = False
+) -> dict:
     t0 = time.time()
     nb, nn_ = st["num_base"], st["num_novel"]
     lv = st["rg"]
@@ -396,6 +398,20 @@ def run_for_shot(st: dict, ckpt_path: str, k_shot: int, regis_seed: int, device:
     _ = _compute_s_unk_val(Z, W_ref, base_mask, base_y, 12.0, "q10", diag_out=ref_diag)
     print(f"  [REF_DIAG] {ref_diag}", flush=True)
     results["BASE_eb_tmm"] = _compute_full_diagnostics(st, sup, P_r0_base, P_fin_base, "BASE_eb_tmm", device, extra=ref_diag)
+
+    if w2_final:
+        for tag_c, kw_c in (
+            ("W2_Phi_c0.5_std1.0_br0", dict(br_m0=0.0, reject_mode="phi", shift_c=0.5, unk_thresh_mode="std_1.0", eb_m0=0.0)),
+            ("W2_Phi_c0.5_std1.0_br8", dict(br_m0=8.0, reject_mode="phi", shift_c=0.5, unk_thresh_mode="std_1.0", eb_m0=0.0)),
+            ("W2_Phi_c0.5_std1.28_br0", dict(br_m0=0.0, reject_mode="phi", shift_c=0.5, unk_thresh_mode="std_1.28", eb_m0=0.0)),
+            ("W2_Phi_c0.5_std1.28_br8", dict(br_m0=8.0, reject_mode="phi", shift_c=0.5, unk_thresh_mode="std_1.28", eb_m0=0.0)),
+            ("W2_Sig_c1.0_std1.0_br8", dict(br_m0=8.0, reject_mode="sigmoid", shift_c=1.0, unk_thresh_mode="std_1.0", eb_m0=0.0)),
+            ("W2_Sig_c1.0_std1.28_br8", dict(br_m0=8.0, reject_mode="sigmoid", shift_c=1.0, unk_thresh_mode="std_1.28", eb_m0=0.0)),
+            ("W2_Phi_c0.0_std1.0_br8", dict(br_m0=8.0, reject_mode="phi", shift_c=0.0, unk_thresh_mode="std_1.0", eb_m0=0.0)),
+        ):
+            _run_cfg(tag_c, pool_mode="hard", weight_pow=2.0, **kw_c)
+        print(f"[SHOT_DONE_W2 {st['dataset'].upper()} {k_shot}s] {len(results)} configs in {time.time()-t0:.1f}s", flush=True)
+        return results
 
     # 1) Layer 1: Full-batch deterministic 1:1 class-balanced loss (peel 7 mini-batch magic numbers)
     _run_cfg("L1_det_hard_w1_m0", pool_mode="hard", br_m0=0.0, weight_pow=1.0)
@@ -444,6 +460,7 @@ def main():
     ap.add_argument("--shots", default="5,1")
     ap.add_argument("--regis-seed", type=int, default=10)
     ap.add_argument("--gpu", type=int, default=0)
+    ap.add_argument("--w2-final", action="store_true")
     ap.add_argument("--out-json", required=True)
     args = ap.parse_args()
 
@@ -467,7 +484,7 @@ def main():
     all_out = dict(dataset=args.dataset, regis_seed=args.regis_seed, shots={})
     os.makedirs(os.path.dirname(args.out_json), exist_ok=True)
     for k_shot in [int(x.strip()) for x in args.shots.split(",")]:
-        all_out["shots"][f"{k_shot}s"] = run_for_shot(st, ck, k_shot, args.regis_seed, device)
+        all_out["shots"][f"{k_shot}s"] = run_for_shot(st, ck, k_shot, args.regis_seed, device, w2_final=args.w2_final)
         with open(args.out_json, "w", encoding="utf-8") as f:
             json.dump(all_out, f, indent=2)
     print(f"\n[ALL_DONE] Saved {args.out_json}", flush=True)
