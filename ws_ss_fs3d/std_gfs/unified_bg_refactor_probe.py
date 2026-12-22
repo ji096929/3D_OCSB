@@ -72,7 +72,6 @@ def _weighted_auroc(score: np.ndarray, w_pos: np.ndarray, w_neg: np.ndarray) -> 
     return float(np.trapezoid(tp / tp[-1], fp / fp[-1]))
 
 
-@torch.no_grad()
 def _compute_full_diagnostics(
     st: dict,
     sup: dict,
