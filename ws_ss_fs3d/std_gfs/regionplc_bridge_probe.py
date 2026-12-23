@@ -5,12 +5,17 @@ Evaluates strictly against Pure3D_vsup, VLM_raw_K, and GFSVL_PS_AI on exact full
       * F_3d  : locked 192d Base-whitened dec0+dec2
       * F_vlm : mean-centered + Base-whitened 512d RegionPLC (never multiplying T_clip by A_vlm!)
       * F_mm  : 1:1 L2-normalized concat [F_3d, F_vlm] (704d)
+  - Zero-hyperparameter auto row-std scale alignment for CLIP logits:
+      clip_scale = scale * (row_std(Z @ W_ref.T) / row_std(lg_clip))
+      so gamma = 1.0 is an exact 1:1 variance-matched fusion (tested over gamma in {0.5, 1.0, 2.0}).
   - Integration modes:
-      * V1 : continuous all-K CLIP text-vision prior fused in every closed-set scoring step:
-             lg = 12.0 * (Z @ W.T) + gamma * (12.0 * lg_clip), gamma in {0.5, 1.0}
-      * V2 : init-only all-K CLIP prior at Round 0 (V2_clip: pure lg_clip; V2_fuse: W_ref + lg_clip),
-             followed by 2 rounds of pure visual prototype + vsup graph refinement
+      * V1      : continuous all-K CLIP text-vision prior fused in every closed-set scoring step:
+                  lg = scale * (Z @ W.T) + gamma * (clip_scale * lg_clip)
+      * V2_clip : init-only pure CLIP prior at Round 0 (clip_scale * lg_clip), then visual+graph refinement
+      * V2_fuse : init-only fused prior at Round 0 (lg_vis + clip_scale * lg_clip), then visual+graph refinement
   - Rejection shift_c in {0.5, 1.0, 1.5}
+  - Full-scene Base-negative bad-bridge column soft-downweighting (eta in {0.5, 1.0, 2.0}) on Pure3D_vsup
+    and the best +RegionPLC candidate, with per-class recall breakdown on edge-hugging novel classes.
   - Optional export of winning candidate .pt pseudo-label file for Step-3 Stage-2 verification.
 """
 
@@ -82,6 +87,58 @@ def build_open_probs_from_logits(
     return torch.cat([P_c * (1.0 - p_unk), p_unk], dim=1)
 
 
+@torch.no_grad()
+def compute_cross_scene_base_ratio(
+    Z: torch.Tensor,
+    sc_ids: torch.Tensor,
+    u_idx: torch.Tensor,
+    base_mask: torch.Tensor,
+    k: int = 10,
+    gamma: float = 3.0,
+    chunk: int = 2048,
+) -> torch.Tensor:
+    """For each unlabeled node i in u_idx, computes cross-scene Top-k weighted Base-neighbor ratio r_base(i) in [0, 1]."""
+    dev = Z.device
+    Zh = F.normalize(Z.float(), dim=-1).half()
+    Zu = Zh[u_idx]
+    sc_u = sc_ids[u_idx]
+    is_base = base_mask.bool()
+    n_u = int(u_idx.shape[0])
+    r_base = torch.zeros((n_u,), dtype=torch.float32, device=dev)
+
+    for st in range(0, n_u, chunk):
+        ed = min(st + chunk, n_u)
+        sim = Zu[st:ed] @ Zh.T
+        same = sc_u[st:ed].unsqueeze(1) == sc_ids.unsqueeze(0)
+        sim.masked_fill_(same, -2.0)
+        tv, ti = torch.topk(sim, k=k, dim=1)
+        w = tv.float().clamp(min=0.0).pow(gamma)
+        b_hit = is_base[ti].float()
+        r_base[st:ed] = (w * b_hit).sum(dim=1) / w.sum(dim=1).clamp_min(1e-8)
+    return r_base.clamp(0.0, 1.0)
+
+
+@torch.no_grad()
+def apply_bridge_col_downweight(S_aug: torch.Tensor, r_base_u: torch.Tensor, n_u_orig: int, eta: float) -> torch.Tensor:
+    """Soft-downweights outgoing bridge columns (v < n_u_orig) by (1 - r_base(v))^eta and row-renormalizes S_aug.
+
+    Virtual support columns (v >= n_u_orig) keep multiplier 1.0; target nodes (rows u) are NEVER penalized by r_base(u).
+    """
+    if eta <= 0.0:
+        return S_aug
+    S_c = S_aug.coalesce()
+    idx = S_c.indices()
+    val = S_c.values()
+    n_tot = int(S_c.size(0))
+    col_mult = torch.ones((n_tot,), dtype=val.dtype, device=val.device)
+    col_mult[:n_u_orig] = (1.0 - r_base_u).clamp_min(1e-4).pow(float(eta))
+    val_new = val * col_mult[idx[1]]
+    row_sum = torch.zeros((n_tot,), dtype=val.dtype, device=val.device)
+    row_sum.scatter_add_(0, idx[0], val_new)
+    val_norm = val_new / row_sum[idx[0]].clamp_min(1e-8)
+    return torch.sparse_coo_tensor(idx, val_norm, S_c.size(), device=val.device).coalesce()
+
+
 def run_vlm_bridge(
     Z: torch.Tensor,
     S_aug,
@@ -109,6 +166,7 @@ def run_vlm_bridge(
     lam_unk: float = 0.35,
     scale: float = 12.0,
     n_rounds: int = 2,
+    clip_scale: float = None,
 ):
     """Unified 2-round vsup open-set cross-scene bridge supporting Pure3D, V1 (continuous CLIP), and V2 (init-only)."""
     dev = Z.device
@@ -118,6 +176,15 @@ def run_vlm_bridge(
     u_cand = unlab_t & (~sup_mask_t)
     Z_u = Z[u_cand]
 
+    # Auto row-std alignment so gamma=1.0 is an exact 1:1 variance match between visual cosine and native CLIP cosine
+    if clip_scale is None and lg_clip is not None:
+        with torch.no_grad():
+            vis_rstd = float((Z[u_cand] @ W_ref.T).std(dim=1).mean().item())
+            clip_rstd = float(lg_clip[u_cand].std(dim=1).mean().item())
+            clip_scale = float(scale * (vis_rstd / max(clip_rstd, 1e-6)))
+    elif clip_scale is None:
+        clip_scale = float(scale)
+
     def _diffuse(P_in: torch.Tensor) -> torch.Tensor:
         return virtual_support_open_diffuse(S_aug, P_in, u_idx, pos_vs, y_vs, n_u_orig, alpha=0.80, iters=20)
 
@@ -126,11 +193,11 @@ def run_vlm_bridge(
         if mode == "pure3d" or lg_clip is None:
             lg = lg_vis
         elif mode == "V1":
-            lg = lg_vis + float(gamma) * (scale * lg_clip)
+            lg = lg_vis + float(gamma) * (float(clip_scale) * lg_clip)
         elif mode == "V2_clip":
-            lg = (float(gamma) * scale * lg_clip) if round_idx == 0 else lg_vis
+            lg = (float(gamma) * float(clip_scale) * lg_clip) if round_idx == 0 else lg_vis
         elif mode == "V2_fuse":
-            lg = (lg_vis + float(gamma) * (scale * lg_clip)) if round_idx == 0 else lg_vis
+            lg = (lg_vis + float(gamma) * (float(clip_scale) * lg_clip)) if round_idx == 0 else lg_vis
         else:
             raise ValueError(f"Unknown mode: {mode}")
         return build_open_probs_from_logits(lg, unlab_t, sup_mask_t, shift_c=shift_c)
@@ -149,8 +216,17 @@ def run_vlm_bridge(
     return p_out, w_out, W_cur
 
 
-def eval_hard_gate_metrics(st: dict, sup: dict, p_pred: np.ndarray, w_pred: np.ndarray, tag: str, device: torch.device) -> dict:
-    """Computes full Step-2 hard-gate metrics (PLmIoU excl -1, P_all, P_in, Rec, FP_bg(M), act%, dead, PrHM)."""
+def eval_hard_gate_metrics(
+    st: dict,
+    sup: dict,
+    p_pred: np.ndarray,
+    w_pred: np.ndarray,
+    tag: str,
+    device: torch.device,
+    novel_names: list = None,
+    focus_classes: list = None,
+) -> tuple:
+    """Computes full Step-2 hard-gate metrics (PLmIoU excl -1, P_all, P_in, Rec, FP_bg(M), act%, dead, PrHM) + edge-class recall."""
     lv = st["rg"]
     slv = sup["rg"]
     nb, nn_ = st["num_base"], st["num_novel"]
@@ -188,6 +264,14 @@ def eval_hard_gate_metrics(st: dict, sup: dict, p_pred: np.ndarray, w_pred: np.n
     # Auxiliary 80/20 linear probe PrHM (on existing 3D space as fixed reference evaluator)
     ev_aux = evaluate_candidate(st, sup, "rg", p_clean, w_clean, tag, device)
 
+    focus_rec = {}
+    if novel_names and focus_classes:
+        n2i = {nm: idx for idx, nm in enumerate(novel_names)}
+        for fc in focus_classes:
+            if fc in n2i:
+                ci = n2i[fc]
+                focus_rec[fc] = round(float(rec_c[ci]), 1)
+
     res = dict(
         tag=tag,
         pl_miou=round(float(iou_excl.mean()), 2),
@@ -201,6 +285,7 @@ def eval_hard_gate_metrics(st: dict, sup: dict, p_pred: np.ndarray, w_pred: np.n
         pr_hm=ev_aux["pr_hm"],
         pr_dead=ev_aux["pr_dead"],
         w_pin=ev_aux["w_pin"],
+        focus_rec=focus_rec,
     )
     print(
         f"  [GATE {tag:30s}] PLmIoU={res['pl_miou']:5.2f} (all={res['pl_miou_all']:5.2f}) | "
@@ -337,10 +422,33 @@ def run_dataset_probe(args, ds: str, device: torch.device) -> dict:
     mpos_3d = extract_exact_mpos_support_pools(st, ck, 1, args.regis_seed, device, whiten=True)
 
     lg_clip = vlm_pack["lg_clip"].float().to(device)  # (N_r, K) native CLIP cosine similarity
+    novel_names = list(vlm_pack["class_names"][nb:])
+    focus_classes = (
+        ["office chair", "whiteboard", "book", "keyboard", "doorframe", "picture"]
+        if ds == "sc200"
+        else ["office chair", "whiteboard", "book", "keyboard", "doorframe", "window frame"]
+    )
     spaces = build_feature_spaces(st, vlm_pack, mpos_3d, device)
 
+    # Print exact row-std alignment diagnostics for lg_clip vs Z @ W_ref.T across all 3 spaces
+    u_cand = rg["unlab"] & (~sup_mask_t)
+    clip_rstd = float(lg_clip[u_cand].std(dim=1).mean().item())
+    scale_diag = dict(lg_clip_row_std=round(clip_rstd, 5), per_space={})
+    for sp_name, sp in spaces.items():
+        W_nov_sup = torch.stack([F.normalize(p.mean(0), dim=-1) for p in sp["sup_pools"]], dim=0)
+        W_ref_sp = torch.cat([sp["W_base"], W_nov_sup], dim=0)
+        vis_rstd = float((sp["Z"][u_cand] @ W_ref_sp.T).std(dim=1).mean().item())
+        c_scale = 12.0 * (vis_rstd / max(clip_rstd, 1e-6))
+        sp["clip_scale"] = c_scale
+        scale_diag["per_space"][sp_name] = dict(
+            vis_row_std=round(vis_rstd, 5),
+            ratio_vis_over_clip=round(vis_rstd / max(clip_rstd, 1e-6), 3),
+            auto_clip_scale=round(c_scale, 2),
+        )
+    print(f"[ROW_STD_ALIGN {ds.upper()}] {scale_diag}", flush=True)
+
     print(f"\n==================== STEP-2 HARD GATE: {ds.upper()} 1-shot (r{args.regis_seed}) ====================", flush=True)
-    rows = {}
+    rows = {"_scale_diag": scale_diag}
     # Reference point-level official benchmarks from Step 1
     rows["REF_pt_VLM_raw_K"] = vlm_pack["point_bench"]["VLM_raw_K"]
     rows["REF_pt_GFSVL_PS_AI"] = vlm_pack["point_bench"]["GFSVL_PS_AI"]
@@ -351,7 +459,9 @@ def run_dataset_probe(args, ds: str, device: torch.device) -> dict:
     r_raw = lg_clip.argmax(dim=1).cpu().numpy()
     p_rraw = np.where(r_raw >= nb, r_raw - nb, -1).astype(np.int32)
     w_rraw = np.where(p_rraw >= 0, 1.0, 0.0).astype(np.float32)
-    rows["REF_rg_VLM_raw_K"], _, _ = eval_hard_gate_metrics(st, sup, p_rraw, w_rraw, "REF_rg_VLM_raw_K", device)
+    rows["REF_rg_VLM_raw_K"], _, _ = eval_hard_gate_metrics(
+        st, sup, p_rraw, w_rraw, "REF_rg_VLM_raw_K", device, novel_names, focus_classes
+    )
 
     # Pure3D_vsup baseline (locked main)
     sp3 = spaces["F_3d"]
@@ -360,7 +470,9 @@ def run_dataset_probe(args, ds: str, device: torch.device) -> dict:
         sp3["base_pools"], sp3["sup_pools"], sp3["W_base"], sp3["pos_vs"], sp3["y_vs"], sp3["n_u_orig"],
         nb, nn_, lg_clip=None, mode="pure3d", shift_c=0.5,
     )
-    rows["Pure3D_vsup_c0.5"], _, _ = eval_hard_gate_metrics(st, sup, p_p3d, w_p3d, "Pure3D_vsup_c0.5", device)
+    rows["Pure3D_vsup_c0.5"], _, _ = eval_hard_gate_metrics(
+        st, sup, p_p3d, w_p3d, "Pure3D_vsup_c0.5", device, novel_names, focus_classes
+    )
 
     # Pure visual bridging on F_vlm and F_mm (no CLIP text prior, diagnostic)
     for sp_name in ("F_vlm", "F_mm"):
@@ -370,20 +482,21 @@ def run_dataset_probe(args, ds: str, device: torch.device) -> dict:
             sp["base_pools"], sp["sup_pools"], sp["W_base"], sp["pos_vs"], sp["y_vs"], sp["n_u_orig"],
             nb, nn_, lg_clip=None, mode="pure3d", shift_c=0.5,
         )
-        rows[f"{sp_name}_visOnly_c0.5"], _, _ = eval_hard_gate_metrics(st, sup, p_o, w_o, f"{sp_name}_visOnly_c0.5", device)
+        rows[f"{sp_name}_visOnly_c0.5"], _, _ = eval_hard_gate_metrics(
+            st, sup, p_o, w_o, f"{sp_name}_visOnly_c0.5", device, novel_names, focus_classes
+        )
 
-    # Main Step-2 grid: 3 spaces (F_3d, F_vlm, F_mm) x {V1(g=0.5), V1(g=1.0), V2_clip(g=1.0), V2_fuse(g=1.0)} x shift_c in {0.5, 1.0, 1.5}
-    # Plus check V1(g=2.0) on F_mm if lg_clip dynamic range is tighter than visual cosine
+    # Main Step-2 grid with auto row-std clip_scale:
+    # 3 spaces (F_3d, F_vlm, F_mm) x {V1(g=0.5,1.0,2.0), V2_clip(g=1.0), V2_fuse(g=1.0)} x shift_c in {0.5, 1.0, 1.5}
     configs = []
     for sp_name in ("F_3d", "F_vlm", "F_mm"):
-        for mode, gamma in [("V1", 0.5), ("V1", 1.0), ("V2_clip", 1.0), ("V2_fuse", 1.0)]:
+        for mode, gamma in [("V1", 0.5), ("V1", 1.0), ("V1", 2.0), ("V2_clip", 1.0), ("V2_fuse", 1.0)]:
             for sc in (0.5, 1.0, 1.5):
                 configs.append((sp_name, mode, gamma, sc))
-    for sc in (0.5, 1.0, 1.5):
-        configs.append(("F_mm", "V1", 2.0, sc))
-        configs.append(("F_vlm", "V1", 2.0, sc))
 
     export_target = args.export_tag.strip()
+    best_cfg = None
+    best_plmiou = -1.0
     for sp_name, mode, gamma, sc in configs:
         tag = f"{sp_name}_{mode}_g{gamma:g}_c{sc:g}"
         if export_target and tag != export_target:
@@ -392,11 +505,50 @@ def run_dataset_probe(args, ds: str, device: torch.device) -> dict:
         p_o, w_o, _ = run_vlm_bridge(
             sp["Z"], sp["S_aug"], rg["u_idx"], rg["unlab"], base_mask, base_y, sup_mask_t,
             sp["base_pools"], sp["sup_pools"], sp["W_base"], sp["pos_vs"], sp["y_vs"], sp["n_u_orig"],
-            nb, nn_, lg_clip=lg_clip, mode=mode, gamma=gamma, shift_c=sc,
+            nb, nn_, lg_clip=lg_clip, mode=mode, gamma=gamma, shift_c=sc, clip_scale=sp["clip_scale"],
         )
-        rows[tag], p_cl, w_cl = eval_hard_gate_metrics(st, sup, p_o, w_o, tag, device)
+        ev_r, p_cl, w_cl = eval_hard_gate_metrics(st, sup, p_o, w_o, tag, device, novel_names, focus_classes)
+        rows[tag] = ev_r
+        if ev_r["pl_miou"] > best_plmiou:
+            best_plmiou = ev_r["pl_miou"]
+            best_cfg = (sp_name, mode, gamma, sc, tag)
         if export_target and tag == export_target and args.export_pt:
             export_region_pl_pt(st, p_cl, w_cl, args.export_pt)
+
+    # Extra Step-2 probe: Full-scene Base-negative bad-bridge column soft-downweighting (eta in {0.5, 1.0, 2.0})
+    # Tested on BOTH Pure3D_vsup and the top +RegionPLC candidate from the grid above
+    if not export_target:
+        print(f"\n  --- Base-Negative Bad-Bridge Column Soft-Downweight ({ds.upper()} 1s) ---", flush=True)
+        r_base_cache = {}
+        probe_targets = [("Pure3D_vsup_c0.5", "F_3d", "pure3d", 0.0, 0.5)]
+        if best_cfg is not None:
+            b_sp, b_mode, b_gam, b_sc, b_tag = best_cfg
+            probe_targets.append((b_tag, b_sp, b_mode, b_gam, b_sc))
+
+        for base_tag, sp_name, mode, gamma, sc in probe_targets:
+            sp = spaces[sp_name]
+            if sp_name not in r_base_cache:
+                r_base_cache[sp_name] = compute_cross_scene_base_ratio(sp["Z"], rg["sc"], rg["u_idx"], base_mask, k=10, gamma=3.0)
+                rb = r_base_cache[sp_name]
+                print(
+                    f"  [R_BASE {sp_name}] mean={rb.mean().item():.3f} p50={rb.median().item():.3f} "
+                    f"p90={torch.quantile(rb, 0.90).item():.3f} >0.5={(rb > 0.5).float().mean().item()*100:.1f}%",
+                    flush=True,
+                )
+            rb_u = r_base_cache[sp_name]
+            print(f"    [BASE_REF {base_tag}] focus_rec={rows[base_tag]['focus_rec']}", flush=True)
+            for eta in (0.5, 1.0, 2.0):
+                S_mod = apply_bridge_col_downweight(sp["S_aug"], rb_u, sp["n_u_orig"], eta=eta)
+                ctag = f"{base_tag}_bnEta{eta:g}"
+                p_o, w_o, _ = run_vlm_bridge(
+                    sp["Z"], S_mod, rg["u_idx"], rg["unlab"], base_mask, base_y, sup_mask_t,
+                    sp["base_pools"], sp["sup_pools"], sp["W_base"], sp["pos_vs"], sp["y_vs"], sp["n_u_orig"],
+                    nb, nn_, lg_clip=(None if mode == "pure3d" else lg_clip), mode=mode, gamma=gamma,
+                    shift_c=sc, clip_scale=sp["clip_scale"],
+                )
+                ev_c, _, _ = eval_hard_gate_metrics(st, sup, p_o, w_o, ctag, device, novel_names, focus_classes)
+                rows[ctag] = ev_c
+                print(f"    -> focus_rec={ev_c['focus_rec']}", flush=True)
 
     del st, vlm_pack, spaces, lg_clip
     torch.cuda.empty_cache()

@@ -21,9 +21,11 @@ import json
 import logging
 import os
 import re
+import runpy
 import sys
 import time
 import types
+from collections import defaultdict
 from functools import lru_cache
 from pathlib import Path
 
@@ -35,24 +37,63 @@ from ws_ss_fs3d.core.paths import setup_sys_path
 
 setup_sys_path()
 
-from ws_ss_fs3d.std_gfs.scannet200_probe import (  # noqa: E402
-    BASE_LUT_200,
-    BASE_NAMES as SC200_BASE,
-    NOVEL_LUT_200,
-    NOVEL_NAMES as SC200_NOVEL,
-    load_sc200_regis,
-    map_raw_sc200,
-    scene_to_room,
-)
-from ws_ss_fs3d.std_gfs.scannetpp_probe import (  # noqa: E402
-    BASE_LUT_100,
-    BASE_NAMES as SCPP_BASE,
-    NOVEL_LUT_100,
-    NOVEL_NAMES as SCPP_NOVEL,
-    chunk_to_room,
-    load_regis_support,
-    map_raw_scpp,
-)
+
+def _load_dataset_meta(ds: str, gfs_root: Path):
+    """Lightweight dataset constants & regis loader (avoids heavy pointcept.datasets/scipy/open3d imports)."""
+    if ds == "sc200":
+        c = runpy.run_path(str(gfs_root / "pointcept/datasets/preprocessing/scannet/meta_data/scannet200_constants.py"))
+        full_labels = list(c["CLASS_LABELS_200"])
+        base_names = list(c["CLASS_LABELS_BASE"])
+        novel_names = [x for x in c["CLASS_LABELS_BASE_NOVEL"] if x not in base_names]
+        reg_prefix = "sc200_regis"
+    else:
+        c = runpy.run_path(str(gfs_root / "pointcept/datasets/preprocessing/scannetpp/metadata/semantic_benchmark/top100.py"))
+        full_labels = list(c["CLASS_LABELS_100"])
+        base_names = list(c["CLASS_LABELS_BASE"])
+        novel_names = [x for x in c["CLASS_LABELS_BASE_NOVEL"] if x not in base_names]
+        reg_prefix = "scpp_regis"
+
+    b2i = {n: i for i, n in enumerate(base_names)}
+    n2i = {n: i for i, n in enumerate(novel_names)}
+    base_lut = np.full(len(full_labels), -1, dtype=np.int32)
+    novel_lut = np.full(len(full_labels), -1, dtype=np.int32)
+    orig2nov = {}
+    for i, name in enumerate(full_labels):
+        if name in b2i:
+            base_lut[i] = b2i[name]
+        elif name in n2i:
+            novel_lut[i] = n2i[name]
+            orig2nov[i] = n2i[name]
+
+    def map_raw(seg_1d: np.ndarray, lut: np.ndarray) -> np.ndarray:
+        out = np.full(seg_1d.shape, -1, dtype=np.int32)
+        m = (seg_1d >= 0) & (seg_1d < lut.shape[0])
+        out[m] = lut[seg_1d[m]]
+        return out
+
+    def load_regis(data_root: str, k_shot: int, seed: int) -> dict:
+        reg_file = os.path.join(data_root, f"{reg_prefix}_{k_shot}_{seed}.txt")
+        cls2scans = defaultdict(list)
+        with open(reg_file, "r", encoding="utf-8") as f:
+            for line in f.read().splitlines():
+                if not line.strip():
+                    continue
+                cid_s, rel_scan = line.split("\t")
+                orig_id = int(cid_s)
+                sc_name = os.path.basename(rel_scan.strip())
+                cls2scans[orig2nov[orig_id]].append((orig_id, sc_name))
+        assert len(cls2scans) == len(novel_names), f"Expected {len(novel_names)} novel classes, got {len(cls2scans)}"
+        return cls2scans
+
+    return dict(
+        base_names=base_names,
+        novel_names=novel_names,
+        base_lut=base_lut,
+        novel_lut=novel_lut,
+        map_raw=map_raw,
+        load_regis=load_regis,
+        room_fn=lambda name: name.split("_")[0],
+    )
 
 
 def _install_regionplc_shims(gfs_root: Path):
@@ -375,24 +416,25 @@ def eval_point_pl_stats(tp, fp_in, fp_bg, gt_nov, unlab_tot_pts, pred_tot_pts) -
 def extract_dataset(args, device: torch.device):
     t0 = time.time()
     ds = args.dataset
+    gfs_root = Path(args.gfs_root)
+    meta = _load_dataset_meta(ds, gfs_root)
+    base_names, novel_names = meta["base_names"], meta["novel_names"]
+    base_lut, novel_lut = meta["base_lut"], meta["novel_lut"]
+    map_raw_fn = meta["map_raw"]
+    room_fn = meta["room_fn"]
     if ds == "sc200":
         data_root = args.data_root or "/data/jinhan/data/scannet200_gfs"
         split_root = os.path.join(data_root, "train")
         cache_dir = args.cache_dir or "/data/jinhan/sc200_cache"
         pack_path = args.pack_path or "/data/jinhan/sc200_packs/sc200_semgeom_t65.pt"
-        base_names, novel_names = list(SC200_BASE), list(SC200_NOVEL)
         ps_thresh, ai_thresh = 0.6, 0.90
-        room_fn = scene_to_room
-        cls2scans = load_sc200_regis(data_root, k_shot=1, regis_seed=args.regis_seed)
     else:
         data_root = args.data_root or "/data/jinhan/data/ScanNetpp"
         split_root = os.path.join(data_root, "train_grid1mm_chunk6x6_stride3x3")
         cache_dir = args.cache_dir or "/data/jinhan/exp/20261213_gfs_std_scpp/cache"
         pack_path = args.pack_path or "/data/jinhan/exp/20261213_gfs_std_scpp/packs/scpp_semgeom_t65.pt"
-        base_names, novel_names = list(SCPP_BASE), list(SCPP_NOVEL)
         ps_thresh, ai_thresh = 0.6, 0.95
-        room_fn = chunk_to_room
-        cls2scans = load_regis_support(data_root, k_shot=1, regis_seed=args.regis_seed)
+    cls2scans = meta["load_regis"](data_root, k_shot=1, seed=args.regis_seed)
 
     nb, nn_ = len(base_names), len(novel_names)
     K = nb + nn_
@@ -407,7 +449,6 @@ def extract_dataset(args, device: torch.device):
             room_to_id[rm] = len(room_to_id)
 
     # 1. Build CLIP text embeddings + RegionPLC model
-    gfs_root = Path(args.gfs_root)
     ckpt_path = Path(args.vlm_ckpt)
     bpe_gz = str(Path(args.vit_pt).resolve().parent / "clip" / "bpe_simple_vocab_16e6.txt.gz")
     T_clip = build_clip_lseg_embeddings(class_names, args.vit_pt, bpe_gz, device)
@@ -529,12 +570,10 @@ def extract_dataset(args, device: torch.device):
         color = np.load(os.path.join(d, "color.npy")).astype(np.float32)
         if ds == "scpp":
             raw_seg = np.load(os.path.join(d, "segment.npy"))[:, 0].astype(np.int32)
-            b_gt = map_raw_scpp(raw_seg, BASE_LUT_100)
-            n_gt = map_raw_scpp(raw_seg, NOVEL_LUT_100)
         else:
             raw_seg = np.load(os.path.join(d, "segment200.npy")).reshape(-1).astype(np.int32)
-            b_gt = map_raw_sc200(raw_seg, BASE_LUT_200)
-            n_gt = map_raw_sc200(raw_seg, NOVEL_LUT_200)
+        b_gt = map_raw_fn(raw_seg, base_lut)
+        n_gt = map_raw_fn(raw_seg, novel_lut)
 
         all_feats, raw_preds = regionplc_forward_scene(model, cfg, coord, color, device)
         base_gt_mask_t = torch.from_numpy(b_gt >= 0).to(device)
