@@ -186,10 +186,11 @@ def extract_clean_sp(args, device: torch.device):
             if scn in set(scenes):
                 sup_rooms.add(room_to_id[room_fn(scn)])
 
-    # Start CPU worker pool BEFORE any CUDA initialization (clean fork: zero CUDA context & zero spawn import overhead)
+    # Start & pre-warm ALL CPU workers BEFORE any CUDA initialization (clean fork, zero CUDA context!)
     n_workers = max(int(args.workers), 1)
     prefetch = max(n_workers * 2, 2)
     ex = ProcessPoolExecutor(max_workers=n_workers)
+    list(ex.map(time.sleep, [0.02] * n_workers))
     try:
         # Reuse exact T_clip_norm + official point-level benchmark stats from Step-1 cache when present
         vlm_dir = Path(args.vlm_dir)
