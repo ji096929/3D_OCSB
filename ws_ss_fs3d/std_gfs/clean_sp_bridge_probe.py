@@ -12,6 +12,7 @@ exact Stage-2 apples-to-apple full-res non-Base points (b_gt < 0, excluding supp
 
 import argparse
 import json
+import math
 import os
 import sys
 import time
@@ -27,7 +28,185 @@ setup_sys_path()
 from ws_ss_fs3d.core.graph_utils import compute_dbase_within_metric  # noqa: E402
 from ws_ss_fs3d.std_gfs.bridge_state import decode_single_clean  # noqa: E402
 from ws_ss_fs3d.std_gfs.regionplc_bridge_probe import run_vlm_bridge  # noqa: E402
-from ws_ss_fs3d.std_gfs.unified_bridge_clean import build_virtual_support_graph  # noqa: E402
+from ws_ss_fs3d.std_gfs.unified_bridge_clean import (  # noqa: E402
+    _pack_labeled_tensors,
+    build_virtual_support_graph,
+    virtual_support_open_diffuse,
+)
+
+
+@torch.no_grad()
+def _fit_per_class_ruler(lg: torch.Tensor, unlab_t: torch.Tensor, sup_mask_t: torch.Tensor) -> tuple:
+    """Fits weighted per-class peak-logit mean & std (mu, sig) excluding support SPs."""
+    K = lg.shape[1]
+    P_c = F.softmax(lg, dim=1)
+    pred = lg.argmax(dim=1)
+    peak_lg = lg[torch.arange(lg.shape[0], device=lg.device), pred]
+    peak_p = P_c[torch.arange(lg.shape[0], device=lg.device), pred].clamp_min(1e-4)
+    st = unlab_t & (~sup_mask_t)
+    up, uw = peak_lg[st], peak_p[st]
+    g_mu = (uw * up).sum() / uw.sum().clamp_min(1e-6)
+    g_sig = ((uw * (up - g_mu).pow(2)).sum() / uw.sum().clamp_min(1e-6)).clamp_min(1e-4).sqrt()
+    mu = torch.full((K,), float(g_mu.item()), device=lg.device, dtype=lg.dtype)
+    sig = torch.full((K,), float(g_sig.item()), device=lg.device, dtype=lg.dtype)
+    for c in range(K):
+        mc = (pred == c) & (~sup_mask_t)
+        if int(mc.sum().item()) >= 2:
+            wc, lc = peak_p[mc], peak_lg[mc]
+            m_c = (wc * lc).sum() / wc.sum().clamp_min(1e-6)
+            s_c = ((wc * (lc - m_c).pow(2)).sum() / wc.sum().clamp_min(1e-6)).clamp_min(1e-4).sqrt()
+            mu[c] = m_c
+            sig[c] = s_c
+    return mu, sig
+
+
+@torch.no_grad()
+def _open_probs_fixed_ruler(lg: torch.Tensor, mu: torch.Tensor, sig: torch.Tensor, shift_c: float) -> torch.Tensor:
+    P_c = F.softmax(lg, dim=1)
+    pred = lg.argmax(dim=1)
+    peak_lg = lg[torch.arange(lg.shape[0], device=lg.device), pred]
+    z = (peak_lg - mu[pred]) / sig[pred]
+    p_unk = (0.5 * torch.erfc((z + float(shift_c)) / math.sqrt(2.0))).unsqueeze(1)
+    return torch.cat([P_c * (1.0 - p_unk), p_unk], dim=1)
+
+
+def _proto_update_locked(
+    Z: torch.Tensor,
+    Z_u: torch.Tensor,
+    u_cand: torch.Tensor,
+    Q: torch.Tensor,
+    base_mask: torch.Tensor,
+    base_y: torch.Tensor,
+    Z_lab: torch.Tensor,
+    y_lab: torch.Tensor,
+    cls_counts: torch.Tensor,
+    W_ref: torch.Tensor,
+    W_init: torch.Tensor,
+    nb: int,
+    nn_: int,
+    s_unk_override: float = None,
+    std_k: float = 1.0,
+    br_m0: float = 8.0,
+    lam_prox: float = 1.2,
+    lam_unk: float = 0.35,
+    scale: float = 12.0,
+    update_steps: int = 100,
+) -> tuple:
+    dev = Z.device
+    K = nb + nn_
+    with torch.no_grad():
+        if s_unk_override is not None:
+            s_unk_val = float(s_unk_override)
+        else:
+            b_cos = (Z[base_mask] * W_init[base_y]).sum(dim=-1)
+            s_unk_val = float(scale * (b_cos.mean().item() - float(std_k) * b_cos.std(unbiased=False).item()))
+        Q_u = Q[u_cand]
+        cm_u = Q_u.argmax(dim=1)
+        rho_k = torch.zeros(K, dtype=torch.float32, device=dev)
+        br_xs, br_ys, br_ws = [], [], []
+        for ci in range(nn_):
+            mc = cm_u == (nb + ci)
+            if mc.any():
+                w = Q_u[mc, nb + ci].clamp(1e-4, 1.0).pow(2.0)
+                S_c = float(w.sum().item())
+                rho_c = 0.5 * S_c / (S_c + float(br_m0))
+                rho_k[nb + ci] = rho_c
+                br_xs.append(Z_u[mc])
+                br_ys.append(torch.full((int(mc.sum().item()),), nb + ci, dtype=torch.long, device=dev))
+                br_ws.append((rho_c / float(K)) * (w / max(S_c, 1e-6)))
+        Z_unk = w_unk = None
+        u_unk_mask = cm_u == K
+        if lam_unk > 0.0 and u_unk_mask.any():
+            Z_unk = Z_u[u_unk_mask]
+            w_unk = Q_u[u_unk_mask, K].clamp(1e-4, 1.0).pow(2.0)
+            w_unk = w_unk / w_unk.sum().clamp_min(1e-6)
+        w_lab = (1.0 - rho_k[y_lab]) / (float(K) * cls_counts[y_lab])
+        Z_br, y_br, w_br = (torch.cat(br_xs, 0), torch.cat(br_ys, 0), torch.cat(br_ws, 0)) if br_xs else (None, None, None)
+
+    W = W_init.clone().detach().requires_grad_(True)
+    opt = torch.optim.Adam([W], lr=0.03)
+    for _ in range(update_steps):
+        Wn = F.normalize(W, dim=-1)
+        loss = (F.cross_entropy(scale * (Z_lab @ Wn.T), y_lab, reduction="none") * w_lab).sum()
+        if Z_br is not None:
+            loss = loss + (F.cross_entropy(scale * (Z_br @ Wn.T), y_br, reduction="none") * w_br).sum()
+        if lam_prox > 0.0:
+            loss = loss + float(lam_prox) * (1.0 - (Wn * W_ref).sum(dim=-1)).mean()
+        if Z_unk is not None:
+            lg_u = scale * (Z_unk @ Wn.T)
+            s_col = torch.full((lg_u.shape[0], 1), s_unk_val, device=dev, dtype=lg_u.dtype)
+            y_unk = torch.full((lg_u.shape[0],), K, dtype=torch.long, device=dev)
+            ce_u = F.cross_entropy(torch.cat([lg_u, s_col], dim=1), y_unk, reduction="none")
+            loss = loss + float(lam_unk) * (ce_u * w_unk).sum()
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+        with torch.no_grad():
+            W.copy_(F.normalize(W, dim=-1))
+    return F.normalize(W.detach(), dim=-1), s_unk_val
+
+
+def run_pure3d_locked_converge(
+    Z: torch.Tensor,
+    S_aug,
+    u_idx: torch.Tensor,
+    unlab_t: torch.Tensor,
+    base_mask: torch.Tensor,
+    base_y: torch.Tensor,
+    sup_mask_t: torch.Tensor,
+    base_pools: list,
+    sup_pools: list,
+    W_base: torch.Tensor,
+    pos_vs: torch.Tensor,
+    y_vs: torch.Tensor,
+    n_u_orig: int,
+    nb: int,
+    nn_: int,
+    *,
+    shift_c: float = 1.0,
+    tol_dw: float = 2e-4,
+    max_rounds: int = 10,
+    scale: float = 12.0,
+) -> tuple:
+    """Pure-3D cross-scene bridging with Round-1 locked (mu, sig, s_unk) iterating until dW < tol_dw."""
+    dev = Z.device
+    W_nov_sup = torch.stack([F.normalize(p.mean(0), dim=-1) for p in sup_pools], dim=0)
+    W_ref = torch.cat([W_base, W_nov_sup], dim=0).detach()
+    Z_lab, y_lab, cls_counts = _pack_labeled_tensors(base_pools, sup_pools, dev)
+    u_cand = unlab_t & (~sup_mask_t)
+    Z_u = Z[u_cand]
+
+    W_cur = W_ref.clone()
+    mu_lock = sig_lock = s_unk_lock = None
+    stopped_t = max_rounds
+    last_dw = 1.0
+
+    for t in range(1, max_rounds + 1):
+        lg_in = scale * (Z @ W_cur.T)
+        if t == 1:
+            mu_u, sig_u = _fit_per_class_ruler(lg_in, unlab_t, sup_mask_t)
+        else:
+            mu_u, sig_u = mu_lock, sig_lock
+        P_op = _open_probs_fixed_ruler(lg_in, mu_u, sig_u, shift_c=shift_c)
+        Q = virtual_support_open_diffuse(S_aug, P_op, u_idx, pos_vs, y_vs, n_u_orig, alpha=0.80, iters=20)
+        W_prev = W_cur.clone()
+        W_cur, s_unk_v = _proto_update_locked(
+            Z, Z_u, u_cand, Q, base_mask, base_y, Z_lab, y_lab, cls_counts, W_ref, W_cur, nb, nn_,
+            s_unk_override=s_unk_lock, scale=scale,
+        )
+        dW = float((1.0 - (W_cur * W_prev).sum(dim=-1)).mean().item())
+        last_dw = dW
+        if t == 1:
+            s_unk_lock = s_unk_v
+            mu_lock, sig_lock = _fit_per_class_ruler(scale * (Z @ W_cur.T), unlab_t, sup_mask_t)
+        print(f"    [LOCK_R1_STEP] t={t} dW={dW:.6f} s_unk={s_unk_lock:.3f}", flush=True)
+        if t >= 2 and dW < float(tol_dw):
+            stopped_t = t
+            break
+
+    P_fin = _open_probs_fixed_ruler(scale * (Z @ W_cur.T), mu_lock, sig_lock, shift_c=shift_c)
+    p_out, w_out = decode_single_clean(P_fin, nb, nn_)
+    return p_out, w_out, W_cur, dict(stopped_t=stopped_t, final_dw=round(last_dw, 6), s_unk_lock=round(float(s_unk_lock), 3))
 
 
 def eval_clean_sp_metrics(
@@ -225,6 +404,13 @@ def run_dataset_gate(args, ds: str, device: torch.device) -> dict:
     assert os.path.isfile(pack_path), f"Missing Clean-SP pack: {pack_path}"
     t0 = time.time()
     pack = torch.load(pack_path, map_location="cpu", weights_only=False)
+    if args.sup_pt:
+        assert os.path.isfile(args.sup_pt), f"Missing support override: {args.sup_pt}"
+        sup_ov = torch.load(args.sup_pt, map_location="cpu", weights_only=False)
+        for k in ("sup_3d_crop_raw", "sup_crop_rooms", "sup_mask", "sup_cls", "sup_pts_per_cls", "sup_rooms"):
+            if k in sup_ov:
+                pack[k] = sup_ov[k]
+        print(f"[SUP_OVERRIDE] Loaded {args.sup_pt}", flush=True)
     nb, nn_ = int(pack["nb"]), int(pack["nn"])
     print(f"\n[LOAD {ds.upper()}] {pack_path} ({time.time()-t0:.1f}s) sp_stats={pack['sp_stats']}", flush=True)
 
@@ -296,17 +482,30 @@ def run_dataset_gate(args, ds: str, device: torch.device) -> dict:
         # Pure visual bridging configs (no CLIP text prior)
         vis_cfgs = [("pure3d", 0.0, 0.5), ("pure3d", 0.0, 1.0)] if sp_name == "F_3d" else [("pure3d", 0.0, 0.5)]
         for mode, gamma, sc in vis_cfgs:
-            tag = f"Pure3D_vsup_c{sc:g}" if sp_name == "F_3d" else f"{sp_name}_visOnly_c{sc:g}"
+            if args.lock_r1 and sp_name == "F_3d":
+                tag = f"Pure3D_vsup_lockr1_c{sc:g}"
+            else:
+                tag = f"Pure3D_vsup_c{sc:g}" if sp_name == "F_3d" else f"{sp_name}_visOnly_c{sc:g}"
             if export_target and tag != export_target:
                 continue
-            p_o, w_o, _ = run_vlm_bridge(
-                Z_sp, S_aug, u_idx, unlab_t, base_mask, base_y, sup_mask_t,
-                base_pools_sp, sup_sp, W_base_sp, pos_vs, y_vs, nu_orig,
-                nb, nn_, lg_clip=None, mode="pure3d", shift_c=sc,
-            )
+            conv_info = None
+            if args.lock_r1 and sp_name == "F_3d":
+                p_o, w_o, _, conv_info = run_pure3d_locked_converge(
+                    Z_sp, S_aug, u_idx, unlab_t, base_mask, base_y, sup_mask_t,
+                    base_pools_sp, sup_sp, W_base_sp, pos_vs, y_vs, nu_orig,
+                    nb, nn_, shift_c=sc, tol_dw=args.tol_dw, max_rounds=args.max_rounds,
+                )
+            else:
+                p_o, w_o, _ = run_vlm_bridge(
+                    Z_sp, S_aug, u_idx, unlab_t, base_mask, base_y, sup_mask_t,
+                    base_pools_sp, sup_sp, W_base_sp, pos_vs, y_vs, nu_orig,
+                    nb, nn_, lg_clip=None, mode="pure3d", shift_c=sc,
+                )
             ev, p_cl, w_cl = eval_clean_sp_metrics(
                 pack, Z_3d, W_base_3d, p_o, w_o, tag, device, focus_classes, run_linear_probe=not args.no_probe
             )
+            if conv_info is not None:
+                ev["conv"] = conv_info
             rows[tag] = ev
             if export_target and tag == export_target and args.export_pt:
                 export_clean_sp_pl_pt(pack, p_cl, w_cl, args.export_pt)
@@ -383,6 +582,10 @@ def main():
     ap.add_argument("--pack-dir", default="/data/jinhan/clean_sp_packs")
     ap.add_argument("--spaces", default="F_3d,F_vlm,F_mm")
     ap.add_argument("--no-probe", action="store_true")
+    ap.add_argument("--sup-pt", default="", help="Optional support-pool override (e.g. 5-shot sidecar)")
+    ap.add_argument("--lock-r1", action="store_true", help="Lock Round-1 (mu, sig, s_unk) and iterate Pure3D until dW < tol-dw")
+    ap.add_argument("--tol-dw", type=float, default=2e-4)
+    ap.add_argument("--max-rounds", type=int, default=10)
     ap.add_argument("--export-tag", default="")
     ap.add_argument("--export-pt", default="")
     ap.add_argument("--gpu", type=int, default=0)
