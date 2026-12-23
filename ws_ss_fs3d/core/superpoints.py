@@ -10,6 +10,7 @@
 import os
 import glob
 import json
+from collections import deque
 import numpy as np
 from scipy.spatial import cKDTree
 from scipy.sparse import coo_matrix
@@ -86,6 +87,184 @@ def build_geometric_superpoints(
         comp = np.arange(nv, dtype=np.int32)
 
     return comp[inv].astype(np.int32)
+
+
+def build_bounded_superpoints(
+    coord: np.ndarray,
+    color: np.ndarray,
+    normal: np.ndarray,
+    base_label: np.ndarray,
+    voxel_size: float = 0.08,
+    normal_cos_thresh: float = 0.906,
+    rgb_dist_thresh: float = 0.28,
+    max_cells: int = 80,
+    max_radius: float = 0.50,
+    dust_vox: int = 8,
+    min_vox_absorb: int = 32,
+) -> tuple:
+    """Zero-leakage, known-Base-respecting, seed-anchored 26-neighbor bounded superpoints.
+
+    Replaces unbounded pairwise normal chaining (which caused giant room-spanning sp[0] blobs
+    and ~51% Base GT contamination inside unlabeled regions) without external .segs.json files:
+      1. Strictly separates known training Base voxels (base_label >= 0) from unlabeled (-1) voxels
+         and across distinct Base classes (ZERO novel or clutter GT is ever used).
+      2. Grows 26-neighbor 8cm cells anchored strictly to each component's seed normal (<25 deg),
+         seed RGB distance (<=0.28 on [0,1]), cell count (<=max_cells), and radius (<=max_radius).
+      3. Two-tier same-label tiny-fragment absorption: dust (<dust_vox) merges into best adjacent
+         same-label neighbor; small splinters (dust_vox <= vox < min_vox_absorb) merge only if
+         compatible in normal (>=0.70) and color (<=0.35), preserving distinct small objects.
+
+    Returns:
+        sp_ids: int32 (N,) contiguous IDs in [0..n_sp-1]
+        n_sp: int
+    """
+    lbl = np.where(base_label >= 0, base_label + 1, 0).astype(np.int64)
+    col = color.astype(np.float32)
+    if col.size > 0 and col.max() > 1.5:
+        col = col / 255.0
+
+    v_coord = np.floor((coord - coord.min(axis=0)) / voxel_size).astype(np.int64)
+    dims = v_coord.max(axis=0) + 3
+    s_x = int(dims[1] * dims[2])
+    s_y = int(dims[2])
+    s_lbl = int(dims[0] * s_x)
+    # +1 coordinate padding guarantees -1 neighbor steps never wrap across axis or label boundaries
+    keys = lbl * s_lbl + (v_coord[:, 0] + 1) * s_x + (v_coord[:, 1] + 1) * s_y + (v_coord[:, 2] + 1)
+
+    u_keys, inv, counts = np.unique(keys, return_inverse=True, return_counts=True)
+    nv = int(u_keys.shape[0])
+    cnt_f = np.maximum(counts.astype(np.float32), 1.0)[:, None]
+
+    vc = np.zeros((nv, 3), dtype=np.float32)
+    np.add.at(vc, inv, coord.astype(np.float32))
+    vc /= cnt_f
+
+    vrgb = np.zeros((nv, 3), dtype=np.float32)
+    np.add.at(vrgb, inv, col)
+    vrgb /= cnt_f
+
+    vn = np.zeros((nv, 3), dtype=np.float32)
+    np.add.at(vn, inv, normal.astype(np.float32))
+    vn /= np.maximum(np.linalg.norm(vn, axis=1, keepdims=True), 1e-6)
+
+    pos_steps = []
+    for dx in (-1, 0, 1):
+        for dy in (-1, 0, 1):
+            for dz in (-1, 0, 1):
+                st = dx * s_x + dy * s_y + dz
+                if st > 0:
+                    pos_steps.append(st)
+
+    adj = [[] for _ in range(nv)]
+    raw_adj = [[] for _ in range(nv)]
+    rgb2_pre = (rgb_dist_thresh * 1.25) ** 2
+    for step in pos_steps:
+        nb_keys = u_keys + step
+        pos = np.searchsorted(u_keys, nb_keys)
+        valid = (pos < nv) & (u_keys[np.minimum(pos, nv - 1)] == nb_keys)
+        ii = np.nonzero(valid)[0]
+        jj = pos[valid]
+        if ii.size > 0:
+            c_n = (vn[ii] * vn[jj]).sum(axis=1)
+            d_rgb2 = ((vrgb[ii] - vrgb[jj]) ** 2).sum(axis=1)
+            keep = (c_n >= normal_cos_thresh) & (d_rgb2 <= rgb2_pre)
+            for a, b in zip(ii[keep].tolist(), jj[keep].tolist()):
+                adj[a].append(b)
+                adj[b].append(a)
+            for a, b in zip(ii.tolist(), jj.tolist()):
+                raw_adj[a].append(b)
+                raw_adj[b].append(a)
+
+    comp = np.full(nv, -1, dtype=np.int32)
+    order = np.argsort(-counts, kind="stable").tolist()
+    r2_max = max_radius * max_radius
+    rgb2_max = rgb_dist_thresh * rgb_dist_thresh
+    cid = 0
+    for seed in order:
+        if comp[seed] != -1:
+            continue
+        comp[seed] = cid
+        sn0, sn1, sn2 = float(vn[seed, 0]), float(vn[seed, 1]), float(vn[seed, 2])
+        sr0, sr1, sr2 = float(vrgb[seed, 0]), float(vrgb[seed, 1]), float(vrgb[seed, 2])
+        sc0, sc1, sc2 = float(vc[seed, 0]), float(vc[seed, 1]), float(vc[seed, 2])
+        q = deque([seed])
+        sz = 1
+        while q and sz < max_cells:
+            u = q.popleft()
+            for v in adj[u]:
+                if comp[v] != -1:
+                    continue
+                if (vn[v, 0] * sn0 + vn[v, 1] * sn1 + vn[v, 2] * sn2) < normal_cos_thresh:
+                    continue
+                dr = vrgb[v, 0] - sr0
+                dg = vrgb[v, 1] - sr1
+                db = vrgb[v, 2] - sr2
+                if (dr * dr + dg * dg + db * db) > rgb2_max:
+                    continue
+                dx = vc[v, 0] - sc0
+                dy = vc[v, 1] - sc1
+                dz = vc[v, 2] - sc2
+                if (dx * dx + dy * dy + dz * dz) > r2_max:
+                    continue
+                comp[v] = cid
+                sz += 1
+                if sz >= max_cells:
+                    break
+                q.append(v)
+        cid += 1
+
+    if min_vox_absorb > 0 and cid > 1:
+        comp_vox = np.bincount(comp, weights=counts, minlength=cid)
+        comp_cells = np.bincount(comp, minlength=cid)
+        comp_rgb = np.zeros((cid, 3), dtype=np.float32)
+        np.add.at(comp_rgb, comp, vrgb * cnt_f)
+        comp_rgb /= np.maximum(comp_vox[:, None], 1.0)
+        comp_n = np.zeros((cid, 3), dtype=np.float32)
+        np.add.at(comp_n, comp, vn * cnt_f)
+        comp_n /= np.maximum(np.linalg.norm(comp_n, axis=1, keepdims=True), 1e-6)
+
+        c_members = [[] for _ in range(cid)]
+        for i_cell, c_id in enumerate(comp.tolist()):
+            c_members[c_id].append(i_cell)
+
+        max_c_abs = int(max_cells * 1.5)
+        for c_id in np.argsort(comp_vox).tolist():
+            cv = comp_vox[c_id]
+            if cv <= 0 or cv >= min_vox_absorb:
+                continue
+            is_dust = cv < dust_vox
+            nbrs = set()
+            for u in c_members[c_id]:
+                for v in raw_adj[u]:
+                    nc = int(comp[v])
+                    if nc != c_id and comp_cells[nc] < max_c_abs:
+                        nbrs.add(nc)
+            if not nbrs:
+                continue
+            best_nc, best_sc = -1, -1e9
+            rn, rrgb = comp_n[c_id], comp_rgb[c_id]
+            for nc in nbrs:
+                dn = float(np.dot(rn, comp_n[nc]))
+                drgb = float(np.linalg.norm(rrgb - comp_rgb[nc]))
+                if (not is_dust) and (dn < 0.70 or drgb > 0.35):
+                    continue
+                sc_val = dn - 1.5 * drgb
+                if sc_val > best_sc:
+                    best_sc, best_nc = sc_val, nc
+            if best_nc >= 0:
+                for u in c_members[c_id]:
+                    comp[u] = best_nc
+                    c_members[best_nc].append(u)
+                comp_vox[best_nc] += comp_vox[c_id]
+                comp_cells[best_nc] += comp_cells[c_id]
+                comp_vox[c_id] = 0
+                c_members[c_id] = []
+
+        _, comp = np.unique(comp, return_inverse=True)
+        comp = comp.astype(np.int32)
+        cid = int(comp.max()) + 1
+
+    return comp[inv].astype(np.int32), cid
 
 
 def build_spatial_adjacency(
