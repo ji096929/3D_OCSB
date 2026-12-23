@@ -462,10 +462,38 @@ def run_dataset_gate(args, ds: str, device: torch.device) -> dict:
     export_target = args.export_tag.strip()
 
     def _run_space(sp_name: str, Z_sp: torch.Tensor, base_pools_sp: list, W_base_sp: torch.Tensor, sup_sp: list):
-        t_g = time.time()
-        S_aug, pos_vs, y_vs, nu_orig = build_virtual_support_graph(Z_sp, lv_meta, sup_sp, sup_rm, nb, k=10, gamma=3.0)
         W_nov_sup = torch.stack([F.normalize(p.mean(0), dim=-1) for p in sup_sp], dim=0)
         W_ref_sp = torch.cat([W_base_sp, W_nov_sup], dim=0)
+
+        # Direct W_ref prototype-matching ablations (ZERO graph diffusion, ZERO prototype iteration)
+        if sp_name == "F_3d" and (args.nobridge_diag or export_target.startswith("Pure3D_nobridge_")):
+            lg_0 = 12.0 * (Z_sp @ W_ref_sp.T)
+            mu_0, sig_0 = _fit_per_class_ruler(lg_0, unlab_t, sup_mask_t)
+            nb_cfgs = [
+                ("Pure3D_nobridge_closed", None),
+                ("Pure3D_nobridge_c0.5", 0.5),
+                ("Pure3D_nobridge_c1", 1.0),
+            ]
+            for nb_tag, sc_nb in nb_cfgs:
+                if export_target and (not args.nobridge_diag) and nb_tag != export_target:
+                    continue
+                if sc_nb is None:
+                    P_c0 = F.softmax(lg_0, dim=1)
+                    P_nb = torch.cat([P_c0, torch.zeros((P_c0.shape[0], 1), device=P_c0.device, dtype=P_c0.dtype)], dim=1)
+                else:
+                    P_nb = _open_probs_fixed_ruler(lg_0, mu_0, sig_0, shift_c=sc_nb)
+                p_nb, w_nb = decode_single_clean(P_nb, nb, nn_)
+                ev_nb, p_cl, w_cl = eval_clean_sp_metrics(
+                    pack, Z_3d, W_base_3d, p_nb, w_nb, nb_tag, device, focus_classes, run_linear_probe=not args.no_probe
+                )
+                rows[nb_tag] = ev_nb
+                if export_target and nb_tag == export_target and args.export_pt:
+                    export_clean_sp_pl_pt(pack, p_cl, w_cl, args.export_pt)
+            if export_target.startswith("Pure3D_nobridge_"):
+                return
+
+        t_g = time.time()
+        S_aug, pos_vs, y_vs, nu_orig = build_virtual_support_graph(Z_sp, lv_meta, sup_sp, sup_rm, nb, k=10, gamma=3.0)
         vis_rstd = float((Z_sp[u_cand] @ W_ref_sp.T).std(dim=1).mean().item())
         c_scale = 12.0 * (vis_rstd / max(clip_rstd, 1e-6))
         rows["_scale_diag"]["per_space"][sp_name] = dict(
@@ -584,6 +612,7 @@ def main():
     ap.add_argument("--no-probe", action="store_true")
     ap.add_argument("--sup-pt", default="", help="Optional support-pool override (e.g. 5-shot sidecar)")
     ap.add_argument("--lock-r1", action="store_true", help="Lock Round-1 (mu, sig, s_unk) and iterate Pure3D until dW < tol-dw")
+    ap.add_argument("--nobridge-diag", action="store_true", help="Run direct W_ref no-bridge ablations (closed/c0.5/c1)")
     ap.add_argument("--tol-dw", type=float, default=2e-4)
     ap.add_argument("--max-rounds", type=int, default=10)
     ap.add_argument("--export-tag", default="")
