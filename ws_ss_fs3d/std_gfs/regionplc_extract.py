@@ -196,11 +196,13 @@ def build_clip_lseg_embeddings(class_names: list, vit_pt: str, bpe_gz: str, devi
     prompts = [c if is_bg(c) else f"a {c} in a scene" for c in class_names]
     tokens = _ascii_clip_tokenize(prompts, bpe_gz).to(device)
 
-    # Import clip.model directly from synced vlm_cache/clip without requiring regex/ftfy
-    vlm_cache_root = str(Path(vit_pt).resolve().parent)
-    if vlm_cache_root not in sys.path:
-        sys.path.insert(0, vlm_cache_root)
-    import clip.model as clip_model  # noqa: E402
+    # Load clip/model.py directly without importing clip/__init__.py (avoids optional regex/ftfy deps)
+    import importlib.util
+
+    clip_model_py = str(Path(vit_pt).resolve().parent / "clip" / "model.py")
+    spec = importlib.util.spec_from_file_location("clip_model_direct", clip_model_py)
+    clip_model = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(clip_model)
 
     scripted = torch.jit.load(vit_pt, map_location="cpu").eval()
     model = clip_model.build_model(scripted.state_dict()).to(device).eval()
