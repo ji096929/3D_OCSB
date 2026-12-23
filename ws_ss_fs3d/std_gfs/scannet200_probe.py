@@ -34,16 +34,14 @@ from pointcept.datasets.preprocessing.scannet.meta_data.scannet200_constants imp
 from pointcept.datasets.transform import CenterShift, GridSample, NormalizeColor  # noqa: E402
 from ws_ss_fs3d.core.ptv3_extractor import PTv3FeatureHooks, build_ptv3_model  # noqa: E402
 from ws_ss_fs3d.core.superpoints import build_geometric_superpoints, build_spatial_adjacency  # noqa: E402
-from ws_ss_fs3d.methods.bridging import compute_dbase_within_metric  # noqa: E402
-from ws_ss_fs3d.obj_gfs.edge_cutter import (  # noqa: E402
+from ws_ss_fs3d.core.graph_utils import compute_dbase_within_metric  # noqa: E402
+from ws_ss_fs3d.core.edge_cutter import (  # noqa: E402
     build_edge_features,
     extract_sp_geom_stats,
     group_superpoints_avg_linkage,
     predict_edge_probs,
     train_boundary_cutter,
 )
-from ws_ss_fs3d.obj_gfs.manifold_prop import build_cross_scene_mutual_knn  # noqa: E402
-from ws_ss_fs3d.std_gfs.unified_prox_oab import run_unified_osem, run_unified_prox_oab_sr  # noqa: E402
 
 
 BASE_NAMES = list(CLASS_LABELS_BASE)
@@ -335,289 +333,18 @@ def load_sc200_regis(data_root: str, k_shot: int, seed: int) -> dict:
     assert len(cls2scans) == NUM_NOVEL, f"Expected {NUM_NOVEL}, got {len(cls2scans)}"
     return cls2scans
 
-
-def build_sc200_gt_tables(pack: dict, scenes: list, data_root: str, cache_dir: str, sup_sc_cls: dict, sp_offs: list, rg_offs: list):
-    sp_unk = np.zeros(sp_offs[-1], dtype=np.int64)
-    sp_nov = np.zeros((sp_offs[-1], NUM_NOVEL), dtype=np.int64)
-    rg_unk = np.zeros(rg_offs[-1], dtype=np.int64)
-    rg_nov = np.zeros((rg_offs[-1], NUM_NOVEL), dtype=np.int64)
-    split_root = os.path.join(data_root, "train")
-    for i, sc in enumerate(scenes):
-        sc_p = pack["scenes"][sc]
-        raw_seg = np.load(os.path.join(split_root, sc, "segment200.npy")).reshape(-1).astype(np.int32)
-        base_gt = map_raw_sc200(raw_seg, BASE_LUT_200)
-        nov_gt = map_raw_sc200(raw_seg, NOVEL_LUT_200)
-        inv = np.load(os.path.join(cache_dir, f"{sc}.npz"))["inverse_idx"].astype(np.int32)
-        sp_full = sp_offs[i] + sc_p["v_sp"][inv]
-        rg_full = rg_offs[i] + sc_p["r_sp"][sc_p["v_sp"]][inv]
-
-        ev = base_gt < 0
-        for s_orig in sup_sc_cls.get(sc, []):
-            ev &= (raw_seg != s_orig)
-        if not ev.any():
-            continue
-        g_ev = nov_gt[ev]
-        mn = g_ev >= 0
-        s_ev = sp_full[ev]
-        r_ev = rg_full[ev]
-        np.add.at(sp_unk, s_ev, 1)
-        np.add.at(rg_unk, r_ev, 1)
-        if mn.any():
-            np.add.at(sp_nov, (s_ev[mn], g_ev[mn]), 1)
-            np.add.at(rg_nov, (r_ev[mn], g_ev[mn]), 1)
-    return sp_unk, sp_nov, rg_unk, rg_nov
-
-
-def eval_sc200_fast(p_arr: np.ndarray, w_arr: np.ndarray, unk_tot: np.ndarray, nov_pts: np.ndarray, tag: str) -> dict:
-    act = (p_arr >= 0) & (w_arr > 0.0)
-    tot_unk = int(unk_tot.sum())
-    tot_act = int(unk_tot[act].sum())
-    gt_c = nov_pts.sum(axis=0)
-    tp = np.zeros(NUM_NOVEL, dtype=np.int64)
-    fp = np.zeros(NUM_NOVEL, dtype=np.int64)
-    fn = np.zeros(NUM_NOVEL, dtype=np.int64)
-    pred_cnt = np.zeros(NUM_NOVEL, dtype=np.int64)
-    fp_nov_conf = 0
-    for c in range(NUM_NOVEL):
-        pc = act & (p_arr == c)
-        ptot = int(unk_tot[pc].sum())
-        pred_cnt[c] = ptot
-        tpc = int(nov_pts[pc, c].sum())
-        tp[c] = tpc
-        fp[c] = ptot - tpc
-        fn[c] = int(gt_c[c]) - tpc
-        fp_nov_conf += (int(nov_pts[pc].sum()) - tpc)
-    denom = tp + fp + fn
-    iou = np.where(denom > 0, tp / np.maximum(denom, 1), 0.0) * 100.0
-    rec_c = np.where(gt_c > 0, tp / np.maximum(gt_c, 1), 0.0) * 100.0
-    t_tp, t_fp, t_fn = int(tp.sum()), int(fp.sum()), int(fn.sum())
-    p_raw = 100.0 * t_tp / max(t_tp + t_fp, 1)
-    p_in = 100.0 * t_tp / max(t_tp + fp_nov_conf, 1)
-    r_mic = 100.0 * t_tp / max(t_tp + t_fn, 1)
-    r_mac = float(rec_c.mean())
-    mean_w = float((w_arr[act] * unk_tot[act]).sum() / max(tot_act, 1)) if tot_act > 0 else 0.0
-    n_dead = int((pred_cnt == 0).sum())
-    # Also report purity check: how many classes have IoU >= 5% and >= 20%
-    n_ge5 = int((iou >= 5.0).sum())
-    n_ge20 = int((iou >= 20.0).sum())
-    print(
-        f"[{tag:20s}] mIoU-N(45)={iou.mean():5.2f}% | R_mac={r_mac:5.2f}% R_mic={r_mic:5.2f}% "
-        f"| P_raw={p_raw:5.2f}% P_in={p_in:5.2f}% | act={100.0*tot_act/max(tot_unk,1):4.1f}% w={mean_w:.3f} dead={n_dead} >=5%:{n_ge5}/45 >=20%:{n_ge20}/45",
-        flush=True,
-    )
-    return dict(
-        tag=tag, miou_n=float(iou.mean()), rec_mac=r_mac, rec_mic=r_mic,
-        prec_raw=p_raw, prec_inbench=p_in, act_pct=float(100.0 * tot_act / max(tot_unk, 1)),
-        mean_w=mean_w, n_dead=n_dead, n_ge5=n_ge5, n_ge20=n_ge20,
-        per_class_iou={NOVEL_NAMES[i]: round(float(iou[i]), 2) for i in range(NUM_NOVEL)},
-    )
-
-
-def export_sc200_pl_pt(
-    p_unit: np.ndarray,
-    w_unit: np.ndarray,
-    pack: dict,
-    scenes: list,
-    offs: list,
-    is_region: bool,
-    out_pt: str,
-):
-    """Exports compact single-file voxel-level pseudo-labels (~50 MB, <1.5s): {scene: (int8 vp, float16 vw)}."""
-    t0 = time.time()
-    out_dict = {}
-    n_vox_tot, n_pl_tot = 0, 0
-    for si, sc in enumerate(scenes):
-        sc_p = pack["scenes"][sc]
-        s0, s1 = offs[si], offs[si + 1]
-        pu = p_unit[s0:s1]
-        wu = w_unit[s0:s1]
-        v_unit = sc_p["r_sp"][sc_p["v_sp"]] if is_region else sc_p["v_sp"]
-        p_vox = pu[v_unit]
-        w_vox = wu[v_unit]
-        vp = np.where((p_vox >= 0) & (w_vox > 0.0), NUM_BASE + p_vox, -1).astype(np.int8)
-        vw = np.where(vp >= NUM_BASE, w_vox, 0.0).astype(np.float16)
-        out_dict[sc] = (vp, vw)
-        n_vox_tot += vp.size
-        n_pl_tot += int((vp >= NUM_BASE).sum())
-    os.makedirs(os.path.dirname(out_pt), exist_ok=True)
-    torch.save(out_dict, out_pt)
-    mb = os.path.getsize(out_pt) / (1024.0 * 1024.0)
-    print(
-        f"  [EXPORT_PT] {os.path.basename(out_pt)}: {mb:.1f} MB | active_vox={n_pl_tot}/{n_vox_tot} "
-        f"({100.0*n_pl_tot/max(n_vox_tot,1):.2f}%) ({time.time()-t0:.2f}s)",
-        flush=True,
-    )
-
-
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data-root", default="/tmp/jh_ssd/data/scannet200_gfs")
-    ap.add_argument("--ckpt", default="/6TB/jh/ws_local/weights/scannet200_ptv3_bk/model_best.pth")
-    ap.add_argument("--cache-dir", default="/tmp/jh_ssd/sc200_cache")
-    ap.add_argument("--pack-path", default="/tmp/jh_ssd/sc200_packs/sc200_semgeom_t65.pt")
-    ap.add_argument("--regis-seed", type=int, default=10)
-    ap.add_argument("--shots", default="5,1")
-    ap.add_argument("--algo", default="osem", choices=["osem", "prox"])
-    ap.add_argument("--lam-prox", type=float, default=1.0)
-    ap.add_argument("--export-pl-root", default="")
-    ap.add_argument("--out-json", required=True)
+    ap.add_argument("--data-root", default="/data/jinhan/data/scannet200_gfs")
+    ap.add_argument("--ckpt", default="/data/jinhan/weights/scannet200_ptv3_bk/model_best.pth")
+    ap.add_argument("--cache-dir", default="/data/jinhan/sc200_cache")
+    ap.add_argument("--pack-path", default="/data/jinhan/sc200_packs/sc200_semgeom_t65.pt")
     ap.add_argument("--gpu", type=int, default=0)
     args = ap.parse_args()
 
-    device = torch.device(f"cuda:{args.gpu}")
+    device = torch.device(f"cuda:{args.gpu}" if torch.cuda.is_available() else "cpu")
     scenes = extract_sc200_train_cache(args.data_root, args.ckpt, args.cache_dir, device)
-    pack = build_sc200_m1_pack(args.data_root, scenes, args.cache_dir, args.pack_path, device)
-
-    A = pack["A"].to(device)
-    z_db_raw = pack["z_db_raw"].float().to(device)
-    z_db_d0 = F.normalize(z_db_raw[:, :64], dim=-1)
-    z_db_wh = F.normalize(z_db_raw @ A, dim=-1)
-    y_db = pack["y_db"].to(device)
-    base_pools_wh = [z_db_wh[y_db == b] for b in range(NUM_BASE)]
-    W_b_d0 = torch.stack([F.normalize(z_db_d0[y_db == b].mean(0), dim=-1) for b in range(NUM_BASE)], dim=0)
-    W_b_wh = torch.stack([F.normalize(p.mean(0), dim=-1) for p in base_pools_wh], dim=0)
-
-    room_to_id = {}
-    sp_raw_l, sp_sc_l, sp_vox_l, sp_b_l, sp_offs = [], [], [], [], [0]
-    rg_z_l, rg_sc_l, rg_vox_l, rg_b_l, rg_offs = [], [], [], [], [0]
-    for sc in scenes:
-        sc_p = pack["scenes"][sc]
-        rm = scene_to_room(sc)
-        if rm not in room_to_id:
-            room_to_id[rm] = len(room_to_id)
-        rm_id = room_to_id[rm]
-        nsp = int(sc_p["zs_raw"].shape[0])
-        nr = int(sc_p["z_r"].shape[0])
-        sp_raw_l.append(torch.from_numpy(sc_p["zs_raw"].astype(np.float32)))
-        sp_sc_l.append(torch.full((nsp,), rm_id, dtype=torch.long))
-        sp_vox_l.append(sc_p["sp_sizes"].astype(np.int64))
-        sp_b_l.append(sc_p["sp_base"].astype(np.int16))
-        sp_offs.append(sp_offs[-1] + nsp)
-
-        rg_z_l.append(torch.from_numpy(sc_p["z_r"].astype(np.float32)))
-        rg_sc_l.append(torch.full((nr,), rm_id, dtype=torch.long))
-        rg_vox_l.append(sc_p["r_vox"].astype(np.int64))
-        rg_b_l.append(sc_p["r_base"].astype(np.int16))
-        rg_offs.append(rg_offs[-1] + nr)
-
-    Z_sp_raw = torch.cat(sp_raw_l, 0).to(device)
-    Z_sp_d0 = F.normalize(Z_sp_raw[:, :64], dim=-1)
-    Z_sp_wh = F.normalize(Z_sp_raw @ A, dim=-1)
-    del Z_sp_raw
-    sp_sc_u = torch.cat(sp_sc_l, 0).to(device)
-    sp_vox_np = np.concatenate(sp_vox_l, 0)
-    sp_unlab_t = torch.from_numpy(np.concatenate(sp_b_l, 0) < 0).to(device)
-    sp_val_t = torch.from_numpy(sp_vox_np >= 1).to(device)
-
-    Z_rg = F.normalize(torch.cat(rg_z_l, 0).to(device), dim=-1)
-    rg_sc_u = torch.cat(rg_sc_l, 0).to(device)
-    rg_vox_np = np.concatenate(rg_vox_l, 0)
-    rg_unlab_t = torch.from_numpy(np.concatenate(rg_b_l, 0) < 0).to(device)
-    rg_val_t = torch.from_numpy(rg_vox_np >= 1).to(device)
-
-    print(f"[SC200_SETUP] scenes={len(scenes)} rooms={len(room_to_id)} sp={sp_offs[-1]} (unlab={int(sp_unlab_t.sum())}) reg={rg_offs[-1]} (unlab={int(rg_unlab_t.sum())})", flush=True)
-
-    rg_u_idx = torch.nonzero(rg_unlab_t, as_tuple=False).squeeze(-1)
-    S_rg_u10, _ = build_cross_scene_mutual_knn(Z_rg[rg_u_idx], rg_sc_u[rg_u_idx], k=10, gamma=3.0)
-    sp_u_idx = torch.nonzero(sp_unlab_t, as_tuple=False).squeeze(-1)
-    S_sp_u10, _ = build_cross_scene_mutual_knn(Z_sp_wh[sp_u_idx], sp_sc_u[sp_u_idx], k=10, gamma=3.0)
-
-    def _proto_decode(Z, W_b, nov_list):
-        W_n = torch.stack([F.normalize(p.mean(0), dim=-1) for p in nov_list], dim=0)
-        P = F.softmax(12.0 * (Z @ torch.cat([W_b, W_n], dim=0).T), dim=1).cpu()
-        raw = P.argmax(dim=1).numpy()
-        p = np.where(raw >= NUM_BASE, raw - NUM_BASE, -1).astype(np.int32)
-        w = np.where(p >= 0, P[np.arange(len(p)), np.clip(raw, 0, NUM_BASE + NUM_NOVEL - 1)].numpy(), 0.0).astype(np.float32)
-        return p, w
-
-    split_root = os.path.join(args.data_root, "train")
-    all_res = {}
-    for s in args.shots.split(","):
-        k_shot = int(s.strip())
-        print(f"\n==================== ScanNet200 {k_shot}-shot (regis seed={args.regis_seed}) ====================", flush=True)
-        cls2scans = load_sc200_regis(args.data_root, k_shot, args.regis_seed)
-        sup_sc_cls = defaultdict(list)
-        for ni, pairs in cls2scans.items():
-            for oid, scn in pairs:
-                sup_sc_cls[scn].append(oid)
-
-        sup_d0, sup_sp_wh, sup_m1 = [], [], []
-        for ni in range(NUM_NOVEL):
-            vd0, vsp, vm1 = [], [], []
-            for oid, scn in cls2scans[ni]:
-                sc_p = pack["scenes"][scn]
-                npz = np.load(os.path.join(args.cache_dir, f"{scn}.npz"))
-                raw_seg = np.load(os.path.join(split_root, scn, "segment200.npy")).reshape(-1).astype(np.int32)
-                sp_full = sc_p["v_sp"][npz["inverse_idx"].astype(np.int32)]
-                n_sp = int(sc_p["sp_sizes"].shape[0])
-                sp_tot = np.bincount(sp_full, minlength=n_sp)
-                m_pos = raw_seg == oid
-                if not m_pos.any():
-                    continue
-                sp_pos = np.bincount(sp_full[m_pos], minlength=n_sp)
-                pos_sp = np.nonzero((sp_pos >= 5) & (sp_pos >= 0.4 * np.maximum(sp_tot, 1)))[0]
-                if pos_sp.size == 0:
-                    pos_sp = np.nonzero(sp_pos > 0)[0]
-                if pos_sp.size > 0:
-                    zr = torch.from_numpy(sc_p["zs_raw"][pos_sp].astype(np.float32)).to(device)
-                    vd0.append(F.normalize(zr[:, :64], dim=-1))
-                    zwh = F.normalize(zr @ A, dim=-1)
-                    vsp.append(zwh)
-                    pos_r = np.unique(sc_p["r_sp"][pos_sp])
-                    zreg = F.normalize(torch.from_numpy(sc_p["z_r"][pos_r].astype(np.float32)).to(device), dim=-1)
-                    vm1.append(zwh)
-                    vm1.append(zreg)
-            sup_d0.append(torch.cat(vd0, 0))
-            sup_sp_wh.append(torch.cat(vsp, 0))
-            sup_m1.append(torch.cat(vm1, 0))
-
-        sp_unk, sp_nov, rg_unk, rg_nov = build_sc200_gt_tables(pack, scenes, args.data_root, args.cache_dir, sup_sc_cls, sp_offs, rg_offs)
-        res_k = {}
-        with torch.no_grad():
-            p0, w0 = _proto_decode(Z_sp_d0, W_b_d0, sup_d0)
-            res_k["P0_raw_sp_dec0"] = eval_sc200_fast(p0, w0, sp_unk, sp_nov, "P0_raw_sp_dec0")
-            p2, w2 = _proto_decode(Z_sp_wh, W_b_wh, sup_sp_wh)
-            res_k["P2_sp_wh192"] = eval_sc200_fast(p2, w2, sp_unk, sp_nov, "P2_sp_wh192")
-            p3, w3 = _proto_decode(Z_rg, W_b_wh, sup_m1)
-            res_k["P3_m1_proto"] = eval_sc200_fast(p3, w3, rg_unk, rg_nov, "P3_m1_proto")
-
-        if args.algo == "osem":
-            p_sg, w_sg, p_so, w_so, _ = run_unified_osem(
-                Z_sp_wh, sp_val_t, sp_vox_np, sp_sc_u, sp_unlab_t, base_pools_wh, sup_sp_wh,
-                S_unlab=S_sp_u10, u_idx=sp_u_idx, seed=42,
-            )
-            p_mg, w_mg, p_mo, w_mo, _ = run_unified_osem(
-                Z_rg, rg_val_t, rg_vox_np, rg_sc_u, rg_unlab_t, base_pools_wh, sup_m1,
-                S_unlab=S_rg_u10, u_idx=rg_u_idx, seed=42,
-            )
-            tag_a = "osem"
-        else:
-            p_sg, w_sg, p_so, w_so, _ = run_unified_prox_oab_sr(
-                Z_sp_wh, sp_val_t, sp_vox_np, sp_sc_u, sp_unlab_t, base_pools_wh, sup_sp_wh,
-                S_unlab=S_sp_u10, u_idx=sp_u_idx, lam_prox=args.lam_prox, seed=42,
-            )
-            p_mg, w_mg, p_mo, w_mo, _ = run_unified_prox_oab_sr(
-                Z_rg, rg_val_t, rg_vox_np, rg_sc_u, rg_unlab_t, base_pools_wh, sup_m1,
-                S_unlab=S_rg_u10, u_idx=rg_u_idx, lam_prox=args.lam_prox, seed=42,
-            )
-            tag_a = f"px{args.lam_prox:g}"
-        res_k["sp_oab"] = eval_sc200_fast(p_so, w_so, sp_unk, sp_nov, f"{tag_a}_sp_oab")
-        res_k["sp_gmm"] = eval_sc200_fast(p_sg, w_sg, sp_unk, sp_nov, f"{tag_a}_sp_gmm")
-        res_k["m1_oab"] = eval_sc200_fast(p_mo, w_mo, rg_unk, rg_nov, f"{tag_a}_m1_oab")
-        res_k["m1_gmm"] = eval_sc200_fast(p_mg, w_mg, rg_unk, rg_nov, f"{tag_a}_m1_gmm")
-        all_res[f"{k_shot}shot"] = res_k
-
-        if args.export_pl_root:
-            tag_base = f"pl_{k_shot}s_r{args.regis_seed}"
-            export_sc200_pl_pt(p3, w3, pack, scenes, rg_offs, True, os.path.join(args.export_pl_root, f"{tag_base}_p3_m1_proto.pt"))
-            export_sc200_pl_pt(p_mo, w_mo, pack, scenes, rg_offs, True, os.path.join(args.export_pl_root, f"{tag_base}_{tag_a}_m1_oab.pt"))
-            export_sc200_pl_pt(p_mg, w_mg, pack, scenes, rg_offs, True, os.path.join(args.export_pl_root, f"{tag_base}_{tag_a}_m1_gmm.pt"))
-            export_sc200_pl_pt(p_sg, w_sg, pack, scenes, sp_offs, False, os.path.join(args.export_pl_root, f"{tag_base}_{tag_a}_sp_gmm.pt"))
-
-    os.makedirs(os.path.dirname(args.out_json), exist_ok=True)
-    with open(args.out_json, "w", encoding="utf-8") as f:
-        json.dump(all_res, f, indent=2)
-    print(f"\n[SAVED] {args.out_json}", flush=True)
+    build_sc200_m1_pack(args.data_root, scenes, args.cache_dir, args.pack_path, device)
 
 
 if __name__ == "__main__":

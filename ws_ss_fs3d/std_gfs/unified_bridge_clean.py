@@ -29,18 +29,15 @@ from ws_ss_fs3d.core.paths import setup_sys_path
 
 setup_sys_path()
 
-from ws_ss_fs3d.std_gfs.mpos_support import extract_exact_mpos_support_pools  # noqa: E402
-from ws_ss_fs3d.std_gfs.scannet200_probe import load_sc200_regis  # noqa: E402
-from ws_ss_fs3d.std_gfs.scannetpp_probe import build_cross_scene_mutual_knn, load_regis_support  # noqa: E402
-from ws_ss_fs3d.std_gfs.unified_bridge_probe import (  # noqa: E402
+from ws_ss_fs3d.core.graph_utils import build_cross_scene_mutual_knn  # noqa: E402
+from ws_ss_fs3d.std_gfs.bridge_state import (  # noqa: E402
     _decode_probs,
     build_dataset_state,
-    evaluate_candidate,
-)
-from ws_ss_fs3d.std_gfs.unified_bridge_sweep import (  # noqa: E402
     decode_single_clean,
+    evaluate_candidate,
     extract_pure_unweighted_pools,
 )
+from ws_ss_fs3d.std_gfs.mpos_support import extract_exact_mpos_support_pools  # noqa: E402
 
 
 @torch.no_grad()
