@@ -46,6 +46,36 @@ from ws_ss_fs3d.std_gfs.unified_bridge_clean import (  # noqa: E402
 )
 
 
+def _calibrate_supervised_closed(
+    Z_lab: torch.Tensor,
+    y_lab: torch.Tensor,
+    cls_counts: torch.Tensor,
+    W_ref: torch.Tensor,
+    nb: int,
+    nn_: int,
+    *,
+    lam_prox: float = 1.2,
+    scale: float = 12.0,
+    update_steps: int = 100,
+) -> torch.Tensor:
+    """Step-1 of N2c: closed-set discriminative calibration strictly on Base + exact Support (no unlabeled, no lam_unk)."""
+    K = nb + nn_
+    w_lab = 1.0 / (float(K) * cls_counts[y_lab])
+    W = W_ref.clone().detach().requires_grad_(True)
+    opt = torch.optim.Adam([W], lr=0.03)
+    for _ in range(update_steps):
+        Wn = F.normalize(W, dim=-1)
+        loss = (F.cross_entropy(scale * (Z_lab @ Wn.T), y_lab, reduction="none") * w_lab).sum()
+        if lam_prox > 0.0:
+            loss = loss + float(lam_prox) * (1.0 - (Wn * W_ref).sum(dim=-1)).mean()
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+        with torch.no_grad():
+            W.copy_(F.normalize(W, dim=-1))
+    return F.normalize(W.detach(), dim=-1)
+
+
 def _calibrate_no_bridge(
     Z: torch.Tensor,
     Z_u: torch.Tensor,
@@ -306,11 +336,108 @@ def run_regime(st: dict, k_shot: int, regis_seed: int, ckpt_path: str, device: t
     return dict(nodes=nodes, convergence=conv)
 
 
+def run_regime_n2c(st: dict, k_shot: int, regis_seed: int, ckpt_path: str, device: torch.device) -> dict:
+    """Runs strictly zero-loop single-pass N2c (Supervised Calib -> 1 vsup Diffusion -> 1 Open Bridged Update -> Decode)."""
+    nb, nn_ = st["num_base"], st["num_novel"]
+    rg = st["rg"]
+    Z = rg["Z"]
+    base_mask = torch.from_numpy(rg["base"] >= 0).to(device)
+    base_y = torch.from_numpy(rg["base"][rg["base"] >= 0].astype(np.int64)).to(device)
+    sup = extract_pure_unweighted_pools(st, k_shot, regis_seed, device)
+    sup_mask_t = torch.from_numpy(sup["rg"]["mask"]).to(device)
+    unlab_np = (rg["base"] < 0) & (~sup["rg"]["mask"])
+
+    mpos = extract_exact_mpos_support_pools(st, ckpt_path, k_shot, regis_seed, device, whiten=True)
+    sup_pools = mpos["sp_crop_pools"]
+    sup_rooms = mpos["sp_crop_rooms"]
+    S_aug, pos_vs, y_vs, n_u_orig = build_virtual_support_graph(Z, rg, sup_pools, sup_rooms, nb, k=10, gamma=3.0)
+
+    W_nov_sup = torch.stack([F.normalize(p.mean(0), dim=-1) for p in sup_pools], dim=0)
+    W_ref = torch.cat([st["W_base"], W_nov_sup], dim=0).detach()
+    Z_lab, y_lab, cls_counts = _pack_labeled_tensors(st["base_pools"], sup_pools, device)
+    u_cand = rg["unlab"] & (~sup_mask_t)
+    Z_u = Z[u_cand]
+
+    def _diffuse(P_in: torch.Tensor) -> torch.Tensor:
+        return virtual_support_open_diffuse(S_aug, P_in, rg["u_idx"], pos_vs, y_vs, n_u_orig, alpha=0.80, iters=20)
+
+    def _open_probs(W_e: torch.Tensor) -> torch.Tensor:
+        return build_clean_open_probs(Z, W_e, rg["unlab"], sup_mask_t, open_mode="phi", shift_c=0.5, scale=12.0)
+
+    def _eval_node(tag: str, P_open: torch.Tensor, r0_raw: np.ndarray) -> dict:
+        p_out, w_out = decode_single_clean(P_open, nb, nn_)
+        p_out = np.where(unlab_np, p_out, -1).astype(np.int32)
+        w_out = np.where(unlab_np & (p_out >= 0), w_out, 0.0).astype(np.float32)
+        ev = evaluate_candidate(st, sup, "rg", p_out, w_out, tag, device)
+        pb = compute_precision_and_buckets(st, sup, p_out, w_out, r0_raw)
+        ev.update(pb)
+        b = pb["buckets"]
+        print(
+            f"    -> P_all={pb['p_all']:5.2f} P_in={pb['p_in']:5.2f} | "
+            f"B:{b['B']['reg_pct']:4.1f}%r/{b['B']['pts_pct']:4.1f}%p(Pall={b['B']['p_all']:4.1f},Pin={b['B']['p_in']:4.1f}) "
+            f"Cb:{b['C_from_Base']['reg_pct']:4.1f}%r/{b['C_from_Base']['pts_pct']:4.1f}%p(Pall={b['C_from_Base']['p_all']:4.1f},Pin={b['C_from_Base']['p_in']:4.1f}) "
+            f"Cu:{b['C_from_Unk']['reg_pct']:4.1f}%r/{b['C_from_Unk']['pts_pct']:4.1f}%p(Pall={b['C_from_Unk']['p_all']:4.1f},Pin={b['C_from_Unk']['p_in']:4.1f})",
+            flush=True,
+        )
+        return ev
+
+    print(f"\n==================== N2c ZERO-LOOP DISSECT: {st['dataset'].upper()} {k_shot}-shot (r{regis_seed}) ====================", flush=True)
+    P_r0 = _open_probs(W_ref)
+    r0_raw = P_r0.argmax(dim=1).cpu().numpy()
+
+    # Step 1: Supervised closed-set calibration on Base + Support ONLY (no unlabeled, no lam_unk)
+    W_sup_cal = _calibrate_supervised_closed(Z_lab, y_lab, cls_counts, W_ref, nb, nn_, lam_prox=1.2, scale=12.0, update_steps=100)
+    d_step1 = 1.0 - (W_sup_cal * W_ref).sum(dim=-1)
+
+    # Step 2: Single virtual-support cross-scene diffusion
+    P_cal = _open_probs(W_sup_cal)
+    Q_bridge = _diffuse(P_cal)
+
+    # Step 3a: Single open-set bridged finalization (init from W_sup_cal) -> direct prototype decode
+    W_fin = _deterministic_prototype_update(
+        Z, Z_u, u_cand, Q_bridge, base_mask, base_y, Z_lab, y_lab, cls_counts, W_ref, W_sup_cal, nb, nn_,
+        open_mode="phi", std_k=1.0, br_m0=8.0, lam_prox=1.2, lam_unk=0.35, scale=12.0, update_steps=100,
+    )
+    P_fin = _open_probs(W_fin)
+    ev_n2c = _eval_node("N2c_ZeroLoop", P_fin, r0_raw)
+
+    # Step 3b (init sensitivity check): same Q_bridge, init from W_ref
+    W_fin_ref = _deterministic_prototype_update(
+        Z, Z_u, u_cand, Q_bridge, base_mask, base_y, Z_lab, y_lab, cls_counts, W_ref, W_ref, nb, nn_,
+        open_mode="phi", std_k=1.0, br_m0=8.0, lam_prox=1.2, lam_unk=0.35, scale=12.0, update_steps=100,
+    )
+    P_fin_ref = _open_probs(W_fin_ref)
+    ev_n2c_ref = _eval_node("N2c_ZeroLoop_fromRef", P_fin_ref, r0_raw)
+
+    # Also log intermediate Step-2 Q_bridge quality (to inspect clutter inflow before Step 3)
+    ev_step2_q = _eval_node("N2c_Step2_Qbridge", Q_bridge, r0_raw)
+
+    d_step3 = 1.0 - (W_fin * W_sup_cal).sum(dim=-1)
+    diag = dict(
+        step1_1mcos_all=round(float(d_step1.mean().item()), 5),
+        step1_1mcos_base=round(float(d_step1[:nb].mean().item()), 5),
+        step1_1mcos_nov=round(float(d_step1[nb:].mean().item()), 5),
+        step3_1mcos_all=round(float(d_step3.mean().item()), 5),
+        step3_1mcos_base=round(float(d_step3[:nb].mean().item()), 5),
+        step3_1mcos_nov=round(float(d_step3[nb:].mean().item()), 5),
+    )
+    print(
+        f"  [N2c_DELTA] Step1(Ref->SupCal) 1-cos={diag['step1_1mcos_all']:.5f}(B={diag['step1_1mcos_base']:.5f},N={diag['step1_1mcos_nov']:.5f}) | "
+        f"Step3(SupCal->Fin) 1-cos={diag['step3_1mcos_all']:.5f}(B={diag['step3_1mcos_base']:.5f},N={diag['step3_1mcos_nov']:.5f})",
+        flush=True,
+    )
+    return dict(
+        nodes=dict(N2c_ZeroLoop=ev_n2c, N2c_ZeroLoop_fromRef=ev_n2c_ref, N2c_Step2_Qbridge=ev_step2_q),
+        diag=diag,
+    )
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--datasets", default="scpp,sc200")
     ap.add_argument("--shots", default="5,1")
     ap.add_argument("--regis-seed", type=int, default=10)
+    ap.add_argument("--only-n2c", action="store_true", help="Run only zero-loop N2c evaluation across all regimes")
     ap.add_argument("--gpu", type=int, default=0)
     ap.add_argument("--out-json", required=True)
     args = ap.parse_args()
@@ -341,7 +468,10 @@ def main():
         st = build_dataset_state(ds, c["data_root"], c["cache_dir"], c["pack_path"], device)
         results[ds] = {}
         for k in shots:
-            results[ds][f"{k}shot"] = run_regime(st, k, args.regis_seed, c["ckpt"], device)
+            if args.only_n2c:
+                results[ds][f"{k}shot"] = run_regime_n2c(st, k, args.regis_seed, c["ckpt"], device)
+            else:
+                results[ds][f"{k}shot"] = run_regime(st, k, args.regis_seed, c["ckpt"], device)
         del st
         torch.cuda.empty_cache()
 
