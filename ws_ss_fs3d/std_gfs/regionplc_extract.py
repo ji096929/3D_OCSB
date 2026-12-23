@@ -134,6 +134,11 @@ def _install_regionplc_shims(gfs_root: Path):
     sys.modules.setdefault("softgroup_ops", sg_ops_stub)
     pool_stub = types.ModuleType("pcseg.ops.pool_by_idx.pool_by_idx")
     sys.modules.setdefault("pcseg.ops.pool_by_idx.pool_by_idx", pool_stub)
+    if "clip" not in sys.modules:
+        clip_stub = types.ModuleType("clip")
+        clip_stub.clip = types.ModuleType("clip.clip")
+        sys.modules["clip"] = clip_stub
+        sys.modules["clip.clip"] = clip_stub.clip
 
     if "pcseg.version" not in sys.modules:
         ver = types.ModuleType("pcseg.version")
