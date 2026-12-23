@@ -1,6 +1,6 @@
 # 纯三维广义少样本点云语义分割（Pure-3D GFS-PCS）当前状态与唯一操作入口
 
-> **更新日期**：2026-12-23 | **唯一开发仓库**：`E:\files\matser_stage\experiment\3D_OCSB`（分支 **`main`**，历史代码永久归档标签 `archive/pre-cleanup-6fcbe31`）  
+> **更新日期**：2026-12-23 | **唯一开发仓库**：`E:\files\matser_stage\experiment\3D_OCSB`（分支 **`main`**，重构与清理前完整快照标签 `archive/pre-cleanup-15a1989`）  
 > 本页仅保留跨端同步、启动实验、查看结果及定位核心代码与文档所需的全部信息。
 
 ---
@@ -9,7 +9,7 @@
 
 | 位置 | 角色 | 代码路径 | 数据 / 权重 / 实验目录 |
 | :--- | :--- | :--- | :--- |
-| **本地 Windows** | 唯一编辑与 Git 源头 | `E:\files\matser_stage\experiment\3D_OCSB`（`main`） | 冻结依赖：`..\GFS-VL\`；结果 JSON 归档：`..\_goal_reviews\`；清理前全量历史：`git show archive/pre-cleanup-6fcbe31:<path>` |
+| **本地 Windows** | 唯一编辑与 Git 源头 | `E:\files\matser_stage\experiment\3D_OCSB`（`main`） | 冻结依赖：`..\GFS-VL\`；结果 JSON 归档：`..\_goal_reviews\`；清理前快照：`git show archive/pre-cleanup-15a1989:<path>`（更早历史删改用 `git log --all --full-history -- <path>`） |
 | **主力大显存机 `jh120` / `jh190`**<br>*(4×RTX 6000D, 84GB)* | 主力微调、离线导出与 5 折出表 | `/data/jinhan/code/3D_OCSB_v2`（`main`，工作树 `/data/jinhan/code/3D_ObjGFS_unified-ocsb-v2`） | 数据：`/data/jinhan/data/`（`ScanNetpp`、`ScanNetpp_1cm`、`scannet200_gfs`）<br>权重与缓存：`/data/jinhan/weights/`、`/data/jinhan/sc200_cache/`、`/data/jinhan/exp/`<br>Python：`/data/jinhan/conda_envs/gfs_sm120/bin/python` |
 | **常规训练机 `jh170`**<br>*(8×RTX 3090)* | 补充微调与消融 | `/6TB/jh/s3dis_local/code/3D_OCSB_v2`（`main`） | 数据：`/6TB/jh/s3dis_local/data/`；缓存：`/var/tmp/jh_ssd/`；Python：`/6TB/jh/conda_envs/gfs_vl/bin/python` |
 | **共享大显存机 `jh`**<br>*(6×A6000 + 2×6000 Ada, 48GB)* | `RegionPLC` 扩展对照 | `/data01/jh/code/3D_OCSB_v2`（`main`） | 数据与实验：`/data01/jh/data/`、`/data01/jh/exp/`；Python：`/data01/jh/conda_envs/gfs_vl/bin/python` |
@@ -84,7 +84,7 @@ ws_ss_fs3d/
 └── docs/        # 有效文档与历史报告归档（docs/archive/，含 GFS_VL_CONCLUSION.md 与 COSEG_FINAL_VERDICT.md）
 ```
 
-*(历史 `legacy/` 目录、早期 `ScanNet-20 / S3DIS / obj_gfs` 探索代码与阶段性探针脚本均已从工作树移除，完整快照永久保存在 Git 标签 `archive/pre-cleanup-6fcbe31`。)*
+*(历史 `legacy/` 目录、早期 `ScanNet-20 / S3DIS / obj_gfs` 探索代码、8 个近期探针脚本及重构前旧版代码均已从工作树移除，完整快照保存在 Git 标签 `archive/pre-cleanup-15a1989`；更早提交中删除的文件可通过 `git log --all --full-history -- <path>` 找回。)*
 
 | 规范文档 | 用途说明 |
 | :--- | :--- |
@@ -94,4 +94,4 @@ ws_ss_fs3d/
 | [EXPERIMENTS_AND_LESSONS.md](ws_ss_fs3d/docs/EXPERIMENTS_AND_LESSONS.md) | 早期 `ScanNet-20 / S3DIS` `F1–F18` 失败记录原表（保留供交叉核查） |
 | [LITERATURE_SURVEY_2024_2026.md](ws_ss_fs3d/docs/LITERATURE_SURVEY_2024_2026.md) | 2024–2026 相关顶会文献调研笔记 |
 | [ASSETS.md](ws_ss_fs3d/ASSETS.md) | 服务器数据、特征缓存与预训练权重路径清单 |
-| `ws_ss_fs3d/docs/archive/` | 过渡期与早期阶段报告归档（含 `COSEG_FINAL_VERDICT.md`、`GFS_VL_CONCLUSION.md`、`PURE3D_OCSB_ATTRIBUTION_RECORD.md`、`OBJGFS_OASB_CSR_FINAL_REPORT.md` 等）；全部历史代码归档于 Git 标签 `archive/pre-cleanup-6fcbe31` |
+| `ws_ss_fs3d/docs/archive/` | 过渡期与早期阶段报告归档（含 `COSEG_FINAL_VERDICT.md`、`GFS_VL_CONCLUSION.md`、`PURE3D_OCSB_ATTRIBUTION_RECORD.md`、`OBJGFS_OASB_CSR_FINAL_REPORT.md` 等）；重构与清理前完整代码快照见 Git 标签 `archive/pre-cleanup-15a1989` |
