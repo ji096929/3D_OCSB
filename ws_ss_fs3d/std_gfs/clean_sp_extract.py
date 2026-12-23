@@ -12,7 +12,7 @@ Saves cleanly to isolated /data/jinhan/clean_sp_packs/clean_sp_{ds}_1s_r{seed}.p
 """
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -44,6 +44,13 @@ def _norm_sp_192_torch(sp_d0: torch.Tensor, sp_d2: torch.Tensor) -> torch.Tensor
     return F.normalize(torch.cat([d0, d2], dim=-1), dim=-1, eps=1e-6)
 
 
+def _map_raw(seg_1d: np.ndarray, lut: np.ndarray) -> np.ndarray:
+    out = np.full(seg_1d.shape, -1, dtype=np.int32)
+    m = (seg_1d >= 0) & (seg_1d < lut.shape[0])
+    out[m] = lut[seg_1d[m]]
+    return out
+
+
 def _prepare_scene_cpu(
     sc: str,
     ds: str,
@@ -51,7 +58,6 @@ def _prepare_scene_cpu(
     cache_dir: str,
     base_lut: np.ndarray,
     novel_lut: np.ndarray,
-    map_raw_fn,
     nb: int,
     nn_: int,
     sp_kwargs: dict,
@@ -69,8 +75,8 @@ def _prepare_scene_cpu(
     inv = np.load(os.path.join(cache_dir, f"{sc}.npz"))["inverse_idx"].astype(np.int32)
     n_vox = int(inv.max()) + 1
 
-    b_gt = map_raw_fn(raw_seg, base_lut)
-    n_gt = map_raw_fn(raw_seg, novel_lut)
+    b_gt = _map_raw(raw_seg, base_lut)
+    n_gt = _map_raw(raw_seg, novel_lut)
 
     # Representative point per cached 2cm voxel (exact 1-to-1 M_vox index parity with cache_dir inverse_idx)
     first_pt = np.empty(n_vox, dtype=np.int32)
@@ -180,85 +186,86 @@ def extract_clean_sp(args, device: torch.device):
             if scn in set(scenes):
                 sup_rooms.add(room_to_id[room_fn(scn)])
 
-    # Reuse exact T_clip_norm + official point-level benchmark stats from Step-1 cache when present
-    vlm_dir = Path(args.vlm_dir)
-    old_vlm_pt = vlm_dir / f"regionplc_{ds}_1s_r{args.regis_seed}.pt"
-    summary_json = vlm_dir / f"extract_summary_{ds}_1s_r{args.regis_seed}.json"
-    point_bench = {}
-    T_clip = None
-    if summary_json.is_file():
-        point_bench = json.loads(summary_json.read_text(encoding="utf-8")).get("point_bench", {})
-    if old_vlm_pt.is_file():
-        old_p = torch.load(str(old_vlm_pt), map_location="cpu", weights_only=False)
-        if "T_clip_norm" in old_p and list(old_p.get("class_names", [])) == class_names:
-            T_clip = old_p["T_clip_norm"].float().to(device)
-            if not point_bench and "point_bench" in old_p:
-                point_bench = old_p["point_bench"]
-        del old_p
-    if T_clip is None:
-        bpe_gz = str(Path(args.vit_pt).resolve().parent / "clip" / "bpe_simple_vocab_16e6.txt.gz")
-        T_clip = build_clip_lseg_embeddings(class_names, args.vit_pt, bpe_gz, device)
-
-    # Build BOTH frozen Stage-1 PTv3 and frozen RegionPLC on GPU
-    ptv3_model = build_ptv3_model(ptv3_ckpt, num_classes=nb, device=device)
-    ptv3_backbone = ptv3_model.backbone
-    ptv3_backbone.eval()
-    hooks = PTv3FeatureHooks(ptv3_backbone)
-
-    cfg_vlm, vlm_model = build_regionplc_model(gfs_root, Path(args.vlm_ckpt), class_names, T_clip, device)
-    T_clip_norm = F.normalize(vlm_model.task_head.cls_head.weight.detach().float(), dim=-1)  # (K, 512)
-
-    sp_kwargs = dict(
-        voxel_size=args.sp_voxel,
-        normal_cos_thresh=args.sp_normal_cos,
-        rgb_dist_thresh=args.sp_rgb_dist,
-        max_cells=args.sp_max_cells,
-        max_radius=args.sp_max_radius,
-        dust_vox=args.sp_dust_vox,
-        min_vox_absorb=args.sp_min_absorb,
-    )
-    print(
-        f"[CLEAN_SP_INIT {ds.upper()} 1s r{args.regis_seed}] scenes={len(scenes)} rooms={len(room_to_id)} "
-        f"workers={args.workers} sp_cfg={sp_kwargs}",
-        flush=True,
-    )
-
-    z3d_list, vvlm_list, lgclip_list = [], [], []
-    sp_sc_list, sp_vox_list, sp_base_list, sp_gt_list = [], [], [], []
-    sp_offs = [0]
-    v_sp_per_scene = {}
-
-    sup_mask_list, sup_cls_list = [], []
-    sup_3d_crop = [[] for _ in range(nn_)]
-    sup_vlm_crop = [[] for _ in range(nn_)]
-    sup_crop_rooms = [[] for _ in range(nn_)]
-    sup_pts_per_cls = np.zeros(nn_, dtype=np.int64)
-    min_sp_pos = 5
-
-    max_sp_shares = []
-    tot_u_pts = tot_b_in_u = tot_n_pts = tot_n_trap = 0
-
-    def _submit(ex, sc_name):
-        return ex.submit(
-            _prepare_scene_cpu,
-            sc_name, ds, split_root, cache_dir, base_lut, novel_lut, map_raw_fn, nb, nn_, sp_kwargs,
-        )
-
-    t_loop = time.time()
+    # Start CPU worker pool BEFORE any CUDA initialization (clean fork: zero CUDA context & zero spawn import overhead)
     n_workers = max(int(args.workers), 1)
     prefetch = max(n_workers * 2, 2)
+    ex = ProcessPoolExecutor(max_workers=n_workers)
+    try:
+        # Reuse exact T_clip_norm + official point-level benchmark stats from Step-1 cache when present
+        vlm_dir = Path(args.vlm_dir)
+        old_vlm_pt = vlm_dir / f"regionplc_{ds}_1s_r{args.regis_seed}.pt"
+        summary_json = vlm_dir / f"extract_summary_{ds}_1s_r{args.regis_seed}.json"
+        point_bench = {}
+        T_clip = None
+        if summary_json.is_file():
+            point_bench = json.loads(summary_json.read_text(encoding="utf-8")).get("point_bench", {})
+        if old_vlm_pt.is_file():
+            old_p = torch.load(str(old_vlm_pt), map_location="cpu", weights_only=False)
+            if "T_clip_norm" in old_p and list(old_p.get("class_names", [])) == class_names:
+                T_clip = old_p["T_clip_norm"].float().to(device)
+                if not point_bench and "point_bench" in old_p:
+                    point_bench = old_p["point_bench"]
+            del old_p
+        if T_clip is None:
+            bpe_gz = str(Path(args.vit_pt).resolve().parent / "clip" / "bpe_simple_vocab_16e6.txt.gz")
+            T_clip = build_clip_lseg_embeddings(class_names, args.vit_pt, bpe_gz, device)
 
-    with ThreadPoolExecutor(max_workers=n_workers) as ex:
+        # Build BOTH frozen Stage-1 PTv3 and frozen RegionPLC on GPU
+        ptv3_model = build_ptv3_model(ptv3_ckpt, num_classes=nb, device=device)
+        ptv3_backbone = ptv3_model.backbone
+        ptv3_backbone.eval()
+        hooks = PTv3FeatureHooks(ptv3_backbone)
+
+        cfg_vlm, vlm_model = build_regionplc_model(gfs_root, Path(args.vlm_ckpt), class_names, T_clip, device)
+        T_clip_norm = F.normalize(vlm_model.task_head.cls_head.weight.detach().float(), dim=-1)  # (K, 512)
+
+        sp_kwargs = dict(
+            voxel_size=args.sp_voxel,
+            normal_cos_thresh=args.sp_normal_cos,
+            rgb_dist_thresh=args.sp_rgb_dist,
+            max_cells=args.sp_max_cells,
+            max_radius=args.sp_max_radius,
+            dust_vox=args.sp_dust_vox,
+            min_vox_absorb=args.sp_min_absorb,
+        )
+        print(
+            f"[CLEAN_SP_INIT {ds.upper()} 1s r{args.regis_seed}] scenes={len(scenes)} rooms={len(room_to_id)} "
+            f"workers={n_workers} sp_cfg={sp_kwargs}",
+            flush=True,
+        )
+
+        z3d_list, vvlm_list, lgclip_list = [], [], []
+        sp_sc_list, sp_vox_list, sp_base_list, sp_gt_list = [], [], [], []
+        sp_offs = [0]
+        v_sp_per_scene = {}
+
+        sup_mask_list, sup_cls_list = [], []
+        sup_3d_crop = [[] for _ in range(nn_)]
+        sup_vlm_crop = [[] for _ in range(nn_)]
+        sup_crop_rooms = [[] for _ in range(nn_)]
+        sup_pts_per_cls = np.zeros(nn_, dtype=np.int64)
+        min_sp_pos = 5
+
+        max_sp_shares = []
+        tot_u_pts = tot_b_in_u = tot_n_pts = tot_n_trap = 0
+
+        def _submit(sc_name):
+            return ex.submit(
+                _prepare_scene_cpu,
+                sc_name, ds, split_root, cache_dir, base_lut, novel_lut, nb, nn_, sp_kwargs,
+            )
+
+        t_loop = time.time()
         futs = {}
         next_sub = 0
         while next_sub < min(prefetch, len(scenes)):
-            futs[next_sub] = _submit(ex, scenes[next_sub])
+            futs[next_sub] = _submit(scenes[next_sub])
             next_sub += 1
 
         for idx in range(len(scenes)):
             item = futs.pop(idx).result()
             if next_sub < len(scenes):
-                futs[next_sub] = _submit(ex, scenes[next_sub])
+                futs[next_sub] = _submit(scenes[next_sub])
                 next_sub += 1
 
             sc = item["sc"]
@@ -388,6 +395,8 @@ def extract_clean_sp(args, device: torch.device):
                     f"sp_tot={sp_offs[-1]} max_sp={max(max_sp_shares):.2f}% Base_in_u={100.0*tot_b_in_u/max(tot_u_pts,1):.3f}%",
                     flush=True,
                 )
+    finally:
+        ex.shutdown(wait=True)
 
     hooks.close()
     del ptv3_model, ptv3_backbone, vlm_model
