@@ -23,8 +23,8 @@ from pointcept.datasets.transform import CenterShift, GridSample, NormalizeColor
 
 from ws_ss_fs3d.core.ptv3_extractor import PTv3FeatureHooks, build_ptv3_model
 from ws_ss_fs3d.core.superpoints import build_geometric_superpoints
-from ws_ss_fs3d.std_gfs.scannet200_probe import load_sc200_regis
-from ws_ss_fs3d.std_gfs.scannetpp_probe import _norm_sp_192, load_regis_support
+from ws_ss_fs3d.std_gfs.scannet200_probe import load_sc200_regis, scene_to_room
+from ws_ss_fs3d.std_gfs.scannetpp_probe import _norm_sp_192, chunk_to_room, load_regis_support
 
 
 @torch.no_grad()
@@ -38,24 +38,33 @@ def extract_exact_mpos_support_pools(
     sp_voxel: float = 0.08,
     sp_normal_cos: float = 0.85,
     min_sp_pos: int = 5,
+    whiten: bool = True,
 ) -> dict:
-    """Extracts both P1 (per-shot exact m_pos instance mean) and P2 (exact m_pos cropped superpoints).
+    """Extracts pure target-only support feature pools and physical room IDs aligned with Stage-1 whitening A.
 
     Returns dict with:
-      - 'inst_pools': list[Tensor (K_i, 192)] whitened & L2-normalized, 1 pure vector per support scan
-      - 'sp_crop_pools': list[Tensor (M_i, 192)] whitened & L2-normalized, pure target-only cropped SPs
-      - 'per_class_stats': list[dict] (n_shots, total_mpos_pts, n_crop_sp, fell_back_inst)
+      - 'inst_pools': list[Tensor (K_i, 192)] whitened (if whiten=True) & L2-normalized instance means
+      - 'sp_crop_pools': list[Tensor (M_i, 192)] whitened (if whiten=True) & L2-normalized cropped SPs
+      - 'sp_crop_rooms': list[ndarray (M_i,)] physical room IDs matching st['rg']['sc'] (for vsup masking)
+      - 'per_class_stats': list[dict] (n_shots, mpos_pts, n_crop_sp, inst_fallback_shots)
     """
     t0 = time.time()
     ds = st["dataset"]
     num_base = st["num_base"]
     num_novel = st["num_novel"]
-    A = st["A"].float().to(device)
+    A = st["A"].float().to(device) if whiten else None
     cls2scans = (
         load_regis_support(st["data_root"], k_shot, regis_seed)
         if ds == "scpp"
         else load_sc200_regis(st["data_root"], k_shot, regis_seed)
     )
+    room_fn = chunk_to_room if ds == "scpp" else scene_to_room
+    room_to_id = {}
+    for ci, sc in enumerate(st["scenes"]):
+        rm = room_fn(sc)
+        if rm not in room_to_id:
+            s0 = st["rg"]["offs"][ci]
+            room_to_id[rm] = int(st["rg"]["sc"][s0].item())
 
     # Collect unique support scans so each scan is forwarded only ONCE
     scan_to_targets = {}
@@ -83,6 +92,7 @@ def extract_exact_mpos_support_pools(
 
     inst_vecs = [[] for _ in range(num_novel)]
     crop_vecs = [[] for _ in range(num_novel)]
+    crop_rooms = [[] for _ in range(num_novel)]
     cls_pts = [0] * num_novel
     cls_fb = [0] * num_novel
 
@@ -135,6 +145,7 @@ def extract_exact_mpos_support_pools(
             )
             n_sp = int(v_sp.max()) + 1
             v_sp_t = torch.from_numpy(v_sp).long().to(device)
+            rm_id = room_to_id.get(room_fn(scn), -1)
 
             for ni, oid in scan_to_targets[scn]:
                 m_pos = raw_seg == oid
@@ -149,14 +160,14 @@ def extract_exact_mpos_support_pools(
                 pos_v = w_vox > 0.0
                 w_sum = w_vox[pos_v].sum().clamp_min(1.0)
 
-                # P1: exact m_pos instance mean (1 pure vector per support scan)
+                # Instance mean (1 pure vector per support scan)
                 mu_d0 = (d0[pos_v] * w_vox[pos_v].unsqueeze(1)).sum(dim=0, keepdim=True) / w_sum
                 mu_d2 = (d2[pos_v] * w_vox[pos_v].unsqueeze(1)).sum(dim=0, keepdim=True) / w_sum
                 z_inst_raw = torch.from_numpy(_norm_sp_192(mu_d0.cpu().numpy(), mu_d2.cpu().numpy())).to(device)
-                z_inst_wh = F.normalize(z_inst_raw @ A, dim=-1)
+                z_inst_wh = F.normalize(z_inst_raw @ A, dim=-1) if whiten else F.normalize(z_inst_raw, dim=-1)
                 inst_vecs[ni].append(z_inst_wh)
 
-                # P2: exact m_pos cropped superpoints (strip all non-target points from every SP!)
+                # Pure target-only cropped superpoints (strip all non-target points from every SP)
                 sp_pos_pts = torch.zeros(n_sp, device=device, dtype=torch.float32)
                 sp_pos_pts.index_add_(0, v_sp_t[pos_v], w_vox[pos_v])
                 keep_sp = torch.nonzero(sp_pos_pts >= float(min_sp_pos), as_tuple=False).squeeze(-1)
@@ -169,12 +180,14 @@ def extract_exact_mpos_support_pools(
                     cd0 = (sp_d0[keep_sp] / denom).cpu().numpy()
                     cd2 = (sp_d2[keep_sp] / denom).cpu().numpy()
                     z_cr_raw = torch.from_numpy(_norm_sp_192(cd0, cd2)).to(device)
-                    z_cr_wh = F.normalize(z_cr_raw @ A, dim=-1)
+                    z_cr_wh = F.normalize(z_cr_raw @ A, dim=-1) if whiten else F.normalize(z_cr_raw, dim=-1)
                     crop_vecs[ni].append(z_cr_wh)
+                    crop_rooms[ni].append(np.full((int(keep_sp.numel()),), rm_id, dtype=np.int64))
                 else:
-                    # Exact m_pos instance mean fallback (still 100% pure target points!)
+                    # Exact m_pos instance mean fallback (still 100% pure target points)
                     cls_fb[ni] += 1
                     crop_vecs[ni].append(z_inst_wh)
+                    crop_rooms[ni].append(np.full((1,), rm_id, dtype=np.int64))
     finally:
         np.random.set_state(rng_state)
         hooks.close()
@@ -183,6 +196,7 @@ def extract_exact_mpos_support_pools(
 
     inst_pools = [torch.cat(v, dim=0) for v in inst_vecs]
     sp_crop_pools = [torch.cat(v, dim=0) for v in crop_vecs]
+    sp_crop_rooms = [np.concatenate(v, axis=0).astype(np.int64) for v in crop_rooms]
     stats = [
         dict(
             n_shots=int(inst_pools[ni].shape[0]),
@@ -198,4 +212,9 @@ def extract_exact_mpos_support_pools(
         f"inst_fb={sum(s['inst_fallback_shots'] for s in stats)})",
         flush=True,
     )
-    return dict(inst_pools=inst_pools, sp_crop_pools=sp_crop_pools, per_class_stats=stats)
+    return dict(
+        inst_pools=inst_pools,
+        sp_crop_pools=sp_crop_pools,
+        sp_crop_rooms=sp_crop_rooms,
+        per_class_stats=stats,
+    )

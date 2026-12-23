@@ -43,11 +43,7 @@ from ws_ss_fs3d.std_gfs.gpu_augment import (  # noqa: E402
 )
 from ws_ss_fs3d.std_gfs.stage2_decoupled import (  # noqa: E402
     DualScaleResidualWrapper,
-    compute_novel_weight_scale,
-    compute_per_class_monotonic_scales,
     compute_stage2_loss,
-    estimate_expected_nbmix_support_pts,
-    estimate_expected_nbmix_support_pts_per_class,
 )
 from ws_ss_fs3d.std_gfs.ptv3_fast_attn import (  # noqa: E402
     compute_grad_norm_gpu,
@@ -112,20 +108,11 @@ class ScanNet200RAMFastDataset(ScanNet200Dataset_REGISTrain):
         cache_dir: str = "",
         pl_weight_scale: float = 1.0,
         pl_const_weight: float = -1.0,
-        mass_tau: float = 0.0,
-        mass_mode: str = "pl_only",
-        cls_alpha: float = 0.5,
-        max_kappa: float = -1.0,
         **kwargs,
     ):
         super().__init__(**kwargs)
         self.pl_weight_scale = float(pl_weight_scale)
         self.pl_const_weight = float(pl_const_weight)
-        self.mass_tau = float(mass_tau)
-        self.mass_mode = str(mass_mode)
-        self.cls_alpha = float(cls_alpha)
-        self.max_kappa = float(max_kappa)
-        self.sup_weight_scale = 1.0
 
         t0 = time.time()
         pl_dict = torch.load(pl_file, map_location="cpu", weights_only=False) if (pl_file and os.path.isfile(pl_file)) else None
@@ -171,55 +158,7 @@ class ScanNet200RAMFastDataset(ScanNet200Dataset_REGISTrain):
                 insts.append(preextract_nbmix_patch(coord, color, normal, (seg_raw == cid_int).astype(np.int32), cls_mapped))
             self._inst_ram[cid_str] = insts
 
-        # Optional 3.4 dataset-level novel weight scaling (pl_only, unified, or cls_mono)
-        self.mass_kappa = 1.0
-        self.sup_pts_exp = estimate_expected_nbmix_support_pts(self._inst_ram, len(self._scene_ram), self.nb_mix_blks, NUM_BASE)
-        if self.mass_mode == "cls_mono":
-            base_pts = sum(int(((e[4] >= 0) & (e[4] < NUM_BASE)).sum()) for e in self._scene_ram)
-            sup_per_cls = estimate_expected_nbmix_support_pts_per_class(
-                self._inst_ram, len(self._scene_ram), self.nb_mix_blks, NUM_BASE, NUM_NOVEL
-            )
-            pl_per_cls = np.zeros(NUM_NOVEL, dtype=np.float64)
-            for e in self._scene_ram:
-                m_pl = e[4] >= NUM_BASE
-                if m_pl.any():
-                    np.add.at(pl_per_cls, e[4][m_pl].astype(np.int64) - NUM_BASE, e[5][m_pl].astype(np.float64))
-            eff_max_k = self.max_kappa if self.max_kappa > 0.0 else 4.0
-            kappa_vec = compute_per_class_monotonic_scales(
-                base_pts, sup_per_cls, pl_per_cls,
-                tau=self.mass_tau, alpha=self.cls_alpha, min_kappa=0.5, max_kappa=eff_max_k,
-                class_names=NOVEL_NAMES, tag="SC200_CLS_MONO",
-                verbose=(int(os.environ.get("RANK", "0")) == 0),
-            )
-            self.sup_weight_scale = {NUM_BASE + ci: float(kappa_vec[ci]) for ci in range(NUM_NOVEL)}
-            for e in self._scene_ram:
-                m_pl = e[4] >= NUM_BASE
-                if m_pl.any():
-                    cls_idx = e[4][m_pl].astype(np.int64) - NUM_BASE
-                    e[5][m_pl] = (e[5][m_pl].astype(np.float32) * kappa_vec[cls_idx]).astype(np.float16)
-        elif self.mass_tau > 0.0 and (pl_dict is not None or self.mass_mode == "unified"):
-            base_pts = sum(int(((e[4] >= 0) & (e[4] < NUM_BASE)).sum()) for e in self._scene_ram)
-            pl_w_sum = sum(float(e[5][e[4] >= NUM_BASE].astype(np.float64).sum()) for e in self._scene_ram)
-            eff_max_k = self.max_kappa if self.max_kappa > 0.0 else 10.0
-            kappa = compute_novel_weight_scale(
-                base_pts, pl_w_sum, self.mass_tau, max_kappa=eff_max_k,
-                sup_pts_exp=self.sup_pts_exp, mass_mode=self.mass_mode,
-                tag="SC200_NOVEL_SCALE", verbose=(int(os.environ.get("RANK", "0")) == 0),
-            )
-            self.mass_kappa = kappa
-            if self.mass_mode == "unified":
-                self.sup_weight_scale = kappa
-            if kappa != 1.0:
-                for e in self._scene_ram:
-                    m_pl = e[4] >= NUM_BASE
-                    if m_pl.any():
-                        e[5][m_pl] = (e[5][m_pl].astype(np.float32) * kappa).astype(np.float16)
-        if isinstance(self.sup_weight_scale, dict):
-            vals = list(self.sup_weight_scale.values())
-            sup_tag = f"cls_mono[{min(vals):.2f}..{max(vals):.2f}]"
-        else:
-            sup_tag = f"{self.sup_weight_scale:.3f}"
-        print(f"[SC200_RAM] Preloaded {len(self._scene_ram)} scenes + {len(self._inst_ram)} pre-cropped support classes in {time.time()-t0:.1f}s (pl={'ON' if pl_dict else 'OFF'} sup_w={sup_tag})", flush=True)
+        print(f"[SC200_RAM] Preloaded {len(self._scene_ram)} scenes + {len(self._inst_ram)} pre-cropped support classes in {time.time()-t0:.1f}s (pl={'ON' if pl_dict else 'OFF'})", flush=True)
 
     def _get_instances_from_class(self, class_id):
         return self._inst_ram[class_id]
@@ -228,7 +167,7 @@ class ScanNet200RAMFastDataset(ScanNet200Dataset_REGISTrain):
         name, coord, color, normal, seg_base, pl_w, _, anchors = self._scene_ram[idx % len(self._scene_ram)]
         selected_novels = random.sample(self.novel_classes, self.nb_mix_blks)
         chosen = [random.choice(self._inst_ram[nc]) for nc in selected_novels]
-        return assemble_fast_nbmix_parts(name, coord, color, normal, seg_base, pl_w, anchors, chosen, sup_weight=self.sup_weight_scale)
+        return assemble_fast_nbmix_parts(name, coord, color, normal, seg_base, pl_w, anchors, chosen)
 
 
 def build_sc200_model(ckpt_path: str, device: torch.device, enable_flash: bool = False) -> nn.Module:
@@ -450,20 +389,13 @@ def main():
     ap.add_argument("--regis-seed", type=int, default=10)
     ap.add_argument("--train-seed", type=int, default=42)
     ap.add_argument("--epochs", type=int, default=20)
-    ap.add_argument("--batch-size", type=int, default=6)
-    ap.add_argument("--grad-accum", type=int, default=2)
+    ap.add_argument("--batch-size", type=int, default=4)
+    ap.add_argument("--grad-accum", type=int, default=3)
     ap.add_argument("--point-max", type=int, default=65536)
     ap.add_argument("--lr-head", type=float, default=0.001)
     ap.add_argument("--lr-backbone", type=float, default=0.0001)
     ap.add_argument("--lr-cross", type=float, default=0.001)
-    ap.add_argument("--cross-mode", default="none", choices=["none", "m5", "gd_route", "gd_rescoarse", "proto_128", "proto_192"])
-    ap.add_argument("--proto-meta", default="", help="Path to offline .meta.pt containing whitening A and prototypes W_fin")
-    ap.add_argument("--proto-shared-gate", action="store_true", help="Share a single zero-init gate for base & novel in proto_* mode")
-    ap.add_argument("--alpha-coarse", type=float, default=0.25)
-    ap.add_argument("--mass-tau", type=float, default=0.0)
-    ap.add_argument("--mass-mode", default="pl_only", choices=["pl_only", "unified", "cls_mono"])
-    ap.add_argument("--cls-alpha", type=float, default=0.5)
-    ap.add_argument("--max-kappa", type=float, default=-1.0)
+    ap.add_argument("--cross-mode", default="none", choices=["none", "m5"])
     ap.add_argument("--no-flash", action="store_true")
     ap.add_argument("--eval-z0", action="store_true", help="Run extra z0_only diagnostic eval pass (doubles eval time)")
     ap.add_argument("--val-cache-dir", default="", help="Optional offline lossless val fragment cache directory")
@@ -502,14 +434,9 @@ def main():
     model = build_sc200_model(args.ckpt, device=device, enable_flash=(not args.no_flash))
     use_cross = args.cross_mode != "none"
     if use_cross:
-        if (not args.eval_only_ckpt) and args.cross_mode in ("proto_128", "proto_192"):
-            assert args.proto_meta and os.path.isfile(args.proto_meta), f"--proto-meta required for {args.cross_mode}"
-        model = DualScaleResidualWrapper(
-            model, NUM_BASE, NUM_NOVEL, cross_mode=args.cross_mode,
-            proto_meta_path=args.proto_meta, shared_gate=args.proto_shared_gate,
-        ).to(device)
+        model = DualScaleResidualWrapper(model, NUM_BASE, NUM_NOVEL).to(device)
         if rank == 0:
-            print(f"[CROSS_SC200] Enabled DualScaleResidualWrapper mode={args.cross_mode} alpha_coarse={args.alpha_coarse} proto_meta={args.proto_meta or 'NONE'} shared_gate={args.proto_shared_gate}", flush=True)
+            print("[CROSS_SC200] Enabled DualScaleResidualWrapper mode=m5", flush=True)
 
     if args.eval_only_ckpt:
         ck = torch.load(args.eval_only_ckpt, map_location="cpu", weights_only=False)
@@ -538,10 +465,6 @@ def main():
         cache_dir=args.cache_dir,
         pl_weight_scale=args.pl_weight_scale,
         pl_const_weight=args.pl_const_weight,
-        mass_tau=args.mass_tau,
-        mass_mode=args.mass_mode,
-        cls_alpha=args.cls_alpha,
-        max_kappa=args.max_kappa,
         split="train",
         data_root=args.data_root,
         transform=[],
@@ -558,7 +481,7 @@ def main():
             continue
         if "backbone" in name:
             bk_params.append(p)
-        elif any(k in name for k in ("cross_", "base_cross_head", "novel_cross_head", "proto_")):
+        elif any(k in name for k in ("cross_", "base_cross_head", "novel_cross_head")):
             cross_params.append(p)
         else:
             head_params.append(p)
@@ -591,7 +514,6 @@ def main():
         model.train()
         opt.zero_grad(set_to_none=True)
         ep_loss_t = torch.zeros((), device=device, dtype=torch.float32)
-        ep_loss_c_t = torch.zeros((), device=device, dtype=torch.float32)
         ep_gnorm_t = torch.zeros((), device=device, dtype=torch.float32)
         ep1_bw_t = torch.zeros((), device=device, dtype=torch.float32)
         ep1_sw_t = torch.zeros((), device=device, dtype=torch.float32)
@@ -612,7 +534,6 @@ def main():
             grid_size=0.02, point_max=args.point_max, with_instance=False, drop_last=True,
         )
         n_tot_b = len(loader)
-        eff_alpha_c = args.alpha_coarse if args.cross_mode == "gd_rescoarse" else 0.0
         for it, batch in enumerate(loader, 1):
             target = batch["segment"].long()
             pw = batch["pl_weight"].float()
@@ -623,20 +544,16 @@ def main():
                 ep1_sw_t += torch.where(valid & (target >= NUM_BASE) & (orig_m == 0), pw, torch.zeros_like(pw)).sum()
                 ep1_pw_t += torch.where(valid & (target >= NUM_BASE) & (orig_m == 1), pw, torch.zeros_like(pw)).sum()
             with torch.amp.autocast("cuda", dtype=amp_dt, enabled=True):
-                if use_cross:
-                    out = model(batch, target=target, tw=pw, valid=valid)
-                else:
-                    out = model(batch)
-                loss, l_main_t, l_c_t = compute_stage2_loss(out, target, pw, valid, alpha_coarse=eff_alpha_c)
+                out = model(batch)
+                loss, l_main_t = compute_stage2_loss(out, target, pw, valid)
             if use_scaler:
                 scaler.scale(loss / float(args.grad_accum)).backward()
             else:
                 (loss / float(args.grad_accum)).backward()
             ep_loss_t += l_main_t
-            ep_loss_c_t += l_c_t
             n_batches += 1
             if use_cross:
-                for dk in ("mean_rho", "dz2_rms", "z0_rms", "gate_b", "gate_n"):
+                for dk in ("dz2_rms", "z0_rms"):
                     if dk in out:
                         last_diag[dk] = out[dk]
 
@@ -664,19 +581,12 @@ def main():
         sched.step()
         if rank == 0:
             ep_loss = float(ep_loss_t.item())
-            ep_loss_c = float(ep_loss_c_t.item())
             ep_gnorm = float(ep_gnorm_t.item())
             extra = ""
             if use_cross:
                 def _val(v, dflt):
                     return float(v.item()) if torch.is_tensor(v) else float(v) if v is not None else dflt
-                extra = (
-                    f" lc={ep_loss_c/max(n_batches,1):.4f}"
-                    f" rho={_val(last_diag.get('mean_rho', None), 1.0):.3f}"
-                    f" dz2/z0={_val(last_diag.get('dz2_rms', None), 0.0):.2f}/{_val(last_diag.get('z0_rms', None), 0.0):.2f}"
-                )
-                if "gate_b" in last_diag or "gate_n" in last_diag:
-                    extra += f" g={_val(last_diag.get('gate_b', None), 0.0):.3f}/{_val(last_diag.get('gate_n', None), 0.0):.3f}"
+                extra = f" dz2/z0={_val(last_diag.get('dz2_rms', None), 0.0):.2f}/{_val(last_diag.get('z0_rms', None), 0.0):.2f}"
             print(
                 f"  [ep {ep:2d}/{args.epochs}] loss={ep_loss/max(n_batches,1):.4f} "
                 f"gnorm={ep_gnorm/max(n_opt_steps,1):.2f}{extra} ({time.time()-t_ep:.1f}s)",
