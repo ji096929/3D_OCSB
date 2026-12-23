@@ -29,7 +29,7 @@ from ws_ss_fs3d.core.paths import setup_sys_path
 
 setup_sys_path()
 
-from ws_ss_fs3d.core.graph_utils import build_cross_scene_mutual_knn  # noqa: E402
+from ws_ss_fs3d.core.graph_utils import build_cross_scene_mutual_knn, compute_dbase_within_metric  # noqa: E402
 from ws_ss_fs3d.std_gfs.bridge_state import (  # noqa: E402
     _decode_probs,
     build_dataset_state,
@@ -311,6 +311,7 @@ def run_clean_open_bridge(
     scale: float = 12.0,
     n_rounds: int = 2,
     use_final_diff: bool = False,
+    return_probs: bool = False,
 ):
     """Two-round deterministic open-set cross-scene bridge (W2_Phi_c0.5_std1.0_br8 + vsup)."""
     dev = Z.device
@@ -340,7 +341,121 @@ def run_clean_open_bridge(
     if use_final_diff:
         P_fin = _diffuse(P_fin)
     p_out, w_out = decode_single_clean(P_fin, nb, nn_)
+    if return_probs:
+        return p_out, w_out, W_cur, P_fin
     return p_out, w_out, W_cur
+
+
+def export_aligned_meta128(
+    st: dict,
+    k_shot: int,
+    regis_seed: int,
+    ckpt_path: str,
+    Q_fin: torch.Tensor,
+    base_mask: torch.Tensor,
+    base_y: torch.Tensor,
+    sup_mask_t: torch.Tensor,
+    out_meta_path: str,
+    device: torch.device,
+    *,
+    open_mode: str = "phi",
+    std_k: float = 1.0,
+    br_m0: float = 8.0,
+    lam_prox: float = 1.2,
+    lam_unk: float = 0.35,
+    scale: float = 12.0,
+    update_steps: int = 100,
+) -> dict:
+    """Computes aligned dec2 (128d) frozen Base whitening A_2 and bridged prototypes W_2 from 192d Q_fin."""
+    pack = st["pack"]
+    nb, nn_ = st["num_base"], st["num_novel"]
+    K = nb + nn_
+    lv = st["rg"]
+
+    # 1. Pure Base dec2 features -> frozen whitening matrix A_2 (128x128)
+    z2_db_raw = F.normalize(pack["z_db_raw"][:, 64:].float().to(device), dim=-1)
+    y_db = pack["y_db"].to(device)
+    A_2 = compute_dbase_within_metric(z2_db_raw, y_db, nb)
+    z2_db_wh = F.normalize(z2_db_raw @ A_2, dim=-1)
+    base2_pools = [z2_db_wh[y_db == b] for b in range(nb)]
+    W2_base = torch.stack([F.normalize(p.mean(0), dim=-1) for p in base2_pools], dim=0)
+
+    # 2. M1 region raw dec2 features aggregated by sp_sizes -> whitened unit sphere Z2_wh
+    z2_list = []
+    for sc in st["scenes"]:
+        sc_p = pack["scenes"][sc]
+        r_sp = sc_p["r_sp"]
+        n_r = int(sc_p["z_r"].shape[0])
+        zs_d2 = sc_p["zs_raw"][:, 64:].astype(np.float32)
+        w_eff = np.maximum(sc_p["sp_sizes"].astype(np.float32), 1.0)[:, None]
+        h2_sum = np.zeros((n_r, 128), dtype=np.float32)
+        np.add.at(h2_sum, r_sp, zs_d2 * w_eff)
+        z2_r_raw = F.normalize(torch.from_numpy(h2_sum).to(device), dim=-1)
+        z2_list.append(F.normalize(z2_r_raw @ A_2, dim=-1))
+    Z2_wh = torch.cat(z2_list, dim=0)
+
+    # 3. Pure point-level support dec2 pools mapped by A_2
+    mpos_raw = extract_exact_mpos_support_pools(st, ckpt_path, k_shot, regis_seed, device, whiten=False)
+    sup2_pools = [
+        F.normalize(F.normalize(p[:, 64:].float().to(device), dim=-1) @ A_2, dim=-1)
+        for p in mpos_raw["sp_crop_pools"]
+    ]
+    W2_nov_sup = torch.stack([F.normalize(p.mean(0), dim=-1) for p in sup2_pools], dim=0)
+    W2_ref = torch.cat([W2_base, W2_nov_sup], dim=0).detach()
+
+    # 4. Bridged calibrated dec2 prototypes W_2 driven by 192d final open distribution Q_fin
+    Z2_lab, y2_lab, cls2_counts = _pack_labeled_tensors(base2_pools, sup2_pools, device)
+    u_cand = lv["unlab"] & (~sup_mask_t)
+    W_2 = _deterministic_prototype_update(
+        Z2_wh, Z2_wh[u_cand], u_cand, Q_fin.to(device), base_mask, base_y,
+        Z2_lab, y2_lab, cls2_counts, W2_ref, W2_ref.clone(), nb, nn_,
+        open_mode=open_mode, std_k=std_k, br_m0=br_m0, lam_prox=lam_prox,
+        lam_unk=lam_unk, scale=scale, update_steps=update_steps,
+    )
+
+    with torch.no_grad():
+        svals = torch.linalg.svdvals(A_2)
+        a2_cond = float((svals[0] / svals[-1].clamp_min(1e-6)).item())
+        a2_maxabs = float(A_2.abs().max().item())
+        gram = W_2 @ W_2.T
+        gram_off = gram - torch.eye(K, device=device) * 2.0
+        w2_max_offdiag = float(gram_off.max().item())
+        w2_base_intra = float((z2_db_wh * W_2[y_db]).sum(dim=-1).mean().item())
+        w2_nov_base_max = float((W_2[nb:] @ W_2[:nb].T).max(dim=1).values.mean().item())
+        w2_vs_ref = float((W_2 * W2_ref).sum(dim=-1).mean().item())
+
+    stats = dict(
+        a2_cond=round(a2_cond, 3),
+        a2_maxabs=round(a2_maxabs, 3),
+        w2_max_offdiag_cos=round(w2_max_offdiag, 4),
+        w2_base_intra_cos=round(w2_base_intra, 4),
+        w2_nov_base_max_cos_mean=round(w2_nov_base_max, 4),
+        w2_vs_ref_mean_cos=round(w2_vs_ref, 4),
+    )
+    meta = dict(
+        A_2=A_2.detach().cpu().float(),
+        W_2=W_2.detach().cpu().float(),
+        W2_ref=W2_ref.detach().cpu().float(),
+        num_base=nb,
+        num_novel=nn_,
+        scale=float(scale),
+        dataset=st["dataset"],
+        k_shot=int(k_shot),
+        regis_seed=int(regis_seed),
+        stats=stats,
+    )
+    parent = os.path.dirname(out_meta_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    torch.save(meta, out_meta_path)
+    print(
+        f"[META128] Saved {out_meta_path} ({os.path.getsize(out_meta_path)/1024.0:.1f} KB) | "
+        f"A2(cond={stats['a2_cond']:.2f}, max={stats['a2_maxabs']:.2f}) | "
+        f"W2(max_offdiag={stats['w2_max_offdiag_cos']:.4f}, base_intra={stats['w2_base_intra_cos']:.4f}, "
+        f"nov_base_max={stats['w2_nov_base_max_cos_mean']:.4f}, vs_ref={stats['w2_vs_ref_mean_cos']:.4f})",
+        flush=True,
+    )
+    return stats
 
 
 def _build_unwhitened_level_inputs(st: dict, level: str, device: torch.device):
@@ -393,6 +508,7 @@ def export_pt(
     n_rounds: int = 2,
     use_vsup: bool = True,
     ckpt_path: str = "",
+    save_meta128: bool = False,
 ):
     """Exports exact voxel-level compact .pt pseudo-labels {scene: (int8 vp, float16 vw)} for Stage-2 training."""
     nb, nn_ = st["num_base"], st["num_novel"]
@@ -412,6 +528,7 @@ def export_pt(
     else:
         Z_use, S10_use, base_pools_use, W_base_use = lv["Z"], lv["S10"], st["base_pools"], st["W_base"]
 
+    P_fin_out = None
     if open_mode == "proto":
         W_a = torch.cat([W_base_use, torch.stack([F.normalize(p.mean(0), dim=-1) for p in sup_pools_use], 0)], 0)
         p_out, w_out = _decode_probs(F.softmax(12.0 * (Z_use @ W_a.T), dim=1), nb)
@@ -420,12 +537,13 @@ def export_pt(
             S_aug, pos_vs, y_vs, n_u_orig = build_virtual_support_graph(
                 Z_use, lv, sup_pools_use, sup_rooms_use, nb, k=10, gamma=3.0,
             )
-            p_out, w_out, _ = run_clean_open_bridge(
+            p_out, w_out, _, P_fin_out = run_clean_open_bridge(
                 Z_use, S_aug, lv["u_idx"], lv["unlab"], base_mask, base_y, sup_mask_t,
                 base_pools_use, sup_pools_use, W_base_use, nb, nn_,
                 pos_vs=pos_vs, y_vs=y_vs, n_u_orig=n_u_orig,
                 open_mode=open_mode, shift_c=shift_c, std_k=std_k, br_m0=br_m0,
                 lam_prox=lam_prox, lam_unk=lam_unk, n_rounds=n_rounds, use_final_diff=use_final_diff,
+                return_probs=True,
             )
         else:
             u_idx_np = lv["u_idx"].cpu().numpy()
@@ -434,12 +552,13 @@ def export_pt(
             valid_s = s_mask & (s_cls >= 0)
             pos_r = torch.from_numpy(np.nonzero(valid_s)[0]).long().to(device)
             y_r = torch.from_numpy((nb + s_cls[valid_s]).astype(np.int64)).to(device)
-            p_out, w_out, _ = run_clean_open_bridge(
+            p_out, w_out, _, P_fin_out = run_clean_open_bridge(
                 Z_use, S10_use, lv["u_idx"], lv["unlab"], base_mask, base_y, sup_mask_t,
                 base_pools_use, sup_pools_use, W_base_use, nb, nn_,
                 sup_u_pos=pos_r, sup_u_y=y_r,
                 open_mode=open_mode, shift_c=shift_c, std_k=std_k, br_m0=br_m0,
                 lam_prox=lam_prox, lam_unk=lam_unk, n_rounds=n_rounds, use_final_diff=use_final_diff,
+                return_probs=True,
             )
 
     assert nb + nn_ <= 127, f"int8 pseudo-label storage requires K <= 127, got {nb + nn_}"
@@ -467,6 +586,15 @@ def export_pt(
         pt_dict[sc] = (vp, vw)
     torch.save(pt_dict, out_pt)
     print(f"[EXPORT_PT] Saved {out_pt} ({os.path.getsize(out_pt)/1048576.0:.1f} MB)", flush=True)
+    if save_meta128:
+        assert level == "rg" and (not no_whiten) and (P_fin_out is not None), (
+            "--save-meta128 requires level='rg', whitened 192d bridge, and open_mode != 'proto'"
+        )
+        out_meta = out_pt[:-3] + ".meta128.pt" if out_pt.endswith(".pt") else (out_pt + ".meta128.pt")
+        ev["meta128_stats"] = export_aligned_meta128(
+            st, k_shot, regis_seed, ckpt_path, P_fin_out, base_mask, base_y, sup_mask_t, out_meta, device,
+            open_mode=open_mode, std_k=std_k, br_m0=br_m0, lam_prox=lam_prox, lam_unk=lam_unk,
+        )
     return ev
 
 
@@ -531,6 +659,7 @@ def main():
     ap.add_argument("--level", default="rg", choices=["rg", "sp"])
     ap.add_argument("--no-whiten", action="store_true")
     ap.add_argument("--no-vsup", action="store_true", help="Disable Probe-3 virtual support nodes (ablation only)")
+    ap.add_argument("--save-meta128", action="store_true", help="Also export aligned dec2 frozen whitening A_2 and bridged prototypes W_2 (.meta128.pt)")
     ap.add_argument("--n-rounds", type=int, default=2)
     ap.add_argument("--ckpt", default="")
     ap.add_argument("--data-root", default="")
@@ -564,7 +693,7 @@ def main():
                 st, k, args.regis_seed, args.open_mode, args.lam_prox, args.lam_unk,
                 args.shift_c, args.std_k, args.br_m0, args.use_final_diff, out_pt, device,
                 level=args.level, no_whiten=args.no_whiten, n_rounds=args.n_rounds,
-                use_vsup=(not args.no_vsup), ckpt_path=ck,
+                use_vsup=(not args.no_vsup), ckpt_path=ck, save_meta128=args.save_meta128,
             )
         if args.out_json:
             out_parent = os.path.dirname(args.out_json)

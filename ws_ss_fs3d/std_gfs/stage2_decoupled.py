@@ -1,9 +1,11 @@
-"""Stage-2 minimal zero-initialized dual-scale residual readout (bare M5, no weight scaling).
+"""Stage-2 zero-initialized dual-scale dec2 residual readouts (bare M5 and frozen-whitening bridged prototype heads).
 
 Wraps official RegisTrainSegmentor via forward hooks on PTv3 decoder without editing external pointcept files:
   - Hooks backbone.dec.dec{0..n-1}.up (pooling_inverse) and backbone.dec.dec2 (128-d coarse features).
-  - Adds symmetric zero-initialized residual logits z_fuse = z0 + dz2[pi] (0 auxiliary loss, 0 gating, 0 scaling).
-  - Preserves exact Stage-1 Base calibration at Step 0 while opening a direct gradient path into high-rank dec2.
+  - Supports 3 controlled modes (0 auxiliary loss, 0 weight scaling, exact Step-0 Base preservation):
+      * m5                   : bare zero-initialized MLP residual head (locked baseline)
+      * proto128_frozenA     : frozen dec2 Base whitening A_2 (buffer) + trainable bridged prototypes W_2 + zero-init scalar gates
+      * proto128_res_adapter : frozen A_2 + zero-init bottleneck residual adapter (128->64->128) + trainable W_2 + zero-init gates
 """
 
 import torch
@@ -12,7 +14,7 @@ import torch.nn.functional as F
 
 
 class DualScaleResidualWrapper(nn.Module):
-    """Wraps a standard dec0 RegisTrainSegmentor with a zero-initialized dec2 residual readout (bare M5)."""
+    """Wraps a standard dec0 RegisTrainSegmentor with a zero-initialized dec2 residual readout."""
 
     def __init__(
         self,
@@ -21,24 +23,56 @@ class DualScaleResidualWrapper(nn.Module):
         num_novel: int,
         dec2_dim: int = 128,
         cross_dim: int = 64,
+        cross_mode: str = "m5",
+        proto_meta: str = "",
     ):
         super().__init__()
         self.base_model = base_model
         self.num_base = int(num_base)
         self.num_novel = int(num_novel)
         self.num_classes = self.num_base + self.num_novel
+        self.cross_mode = str(cross_mode)
         self.eval_branch = "fused"  # "fused" or "z0_only" for diagnostic readout
 
-        # Coarse-scale dec2 projection (runs on M_2 coarse tokens, ~8x cheaper than point-level)
-        self.cross_norm = nn.LayerNorm(int(dec2_dim))
-        self.cross_proj = nn.Linear(int(dec2_dim), int(cross_dim))
-        self.cross_out = nn.LayerNorm(int(cross_dim))
+        if self.cross_mode == "m5":
+            # Coarse-scale dec2 projection (runs on M_2 coarse tokens, ~8x cheaper than point-level)
+            self.cross_norm = nn.LayerNorm(int(dec2_dim))
+            self.cross_proj = nn.Linear(int(dec2_dim), int(cross_dim))
+            self.cross_out = nn.LayerNorm(int(cross_dim))
 
-        # Symmetric zero-initialized residual heads (preserves exact Stage-1 calibration at Step 0)
-        self.base_cross_head = nn.Linear(int(cross_dim), self.num_base, bias=False)
-        self.novel_cross_head = nn.Linear(int(cross_dim), self.num_novel, bias=False)
-        nn.init.zeros_(self.base_cross_head.weight)
-        nn.init.zeros_(self.novel_cross_head.weight)
+            # Symmetric zero-initialized residual heads (preserves exact Stage-1 calibration at Step 0)
+            self.base_cross_head = nn.Linear(int(cross_dim), self.num_base, bias=False)
+            self.novel_cross_head = nn.Linear(int(cross_dim), self.num_novel, bias=False)
+            nn.init.zeros_(self.base_cross_head.weight)
+            nn.init.zeros_(self.novel_cross_head.weight)
+        elif self.cross_mode in ("proto128_frozenA", "proto128_res_adapter"):
+            self.proto_scale = 12.0
+            if proto_meta:
+                meta = torch.load(proto_meta, map_location="cpu", weights_only=False)
+                a2 = meta["A_2"].float().clone()
+                w2 = F.normalize(meta["W_2"].float().clone(), dim=-1)
+                assert a2.shape == (int(dec2_dim), int(dec2_dim)), f"Expected A_2 ({dec2_dim},{dec2_dim}), got {tuple(a2.shape)}"
+                assert w2.shape == (self.num_classes, int(dec2_dim)), f"Expected W_2 ({self.num_classes},{dec2_dim}), got {tuple(w2.shape)}"
+            else:
+                # Fallback placeholder strictly for eval-only checkpoint loading (overwritten by strict load_state_dict)
+                a2 = torch.eye(int(dec2_dim), dtype=torch.float32)
+                w2 = torch.zeros((self.num_classes, int(dec2_dim)), dtype=torch.float32)
+
+            # Frozen Base within-class whitening buffer (0 trainable parameters)
+            self.register_buffer("cross_A2", a2)
+            # All trainable wrapper parameters carry prefix 'cross_' so optimizers route them to lr_cross
+            self.cross_proto_w = nn.Parameter(w2)
+            self.cross_gate_base = nn.Parameter(torch.zeros((), dtype=torch.float32))
+            self.cross_gate_nov = nn.Parameter(torch.zeros((), dtype=torch.float32))
+
+            if self.cross_mode == "proto128_res_adapter":
+                self.cross_adapt_norm = nn.LayerNorm(int(dec2_dim))
+                self.cross_adapt_fc1 = nn.Linear(int(dec2_dim), int(cross_dim))
+                self.cross_adapt_fc2 = nn.Linear(int(cross_dim), int(dec2_dim))
+                nn.init.zeros_(self.cross_adapt_fc2.weight)
+                nn.init.zeros_(self.cross_adapt_fc2.bias)
+        else:
+            raise ValueError(f"Unknown cross_mode: {self.cross_mode}")
 
         self._cr = {}
         dec_mods = self.base_model.backbone.dec._modules
@@ -78,14 +112,32 @@ class DualScaleResidualWrapper(nn.Module):
 
             f2 = self._cr["f2"].float()
             pi = self._get_coarse_map()
-            h2 = self.cross_out(F.gelu(self.cross_proj(self.cross_norm(f2))))
-            dz2 = torch.cat([self.base_cross_head(h2), self.novel_cross_head(h2)], dim=1)
+            if self.cross_mode == "m5":
+                h2 = self.cross_out(F.gelu(self.cross_proj(self.cross_norm(f2))))
+                dz2 = torch.cat([self.base_cross_head(h2), self.novel_cross_head(h2)], dim=1)
+            else:
+                d2 = F.normalize(f2, dim=-1, eps=1e-6)
+                z_wh = F.normalize(d2 @ self.cross_A2.float(), dim=-1, eps=1e-6)
+                if self.cross_mode == "proto128_res_adapter":
+                    delta = self.cross_adapt_fc2(F.gelu(self.cross_adapt_fc1(self.cross_adapt_norm(z_wh))))
+                    z_use = F.normalize(z_wh + delta, dim=-1, eps=1e-6)
+                else:
+                    z_use = z_wh
+                w_n = F.normalize(self.cross_proto_w.float(), dim=-1, eps=1e-6)
+                cos_all = z_use @ w_n.T
+                dz_b = self.cross_gate_base.float() * (self.proto_scale * cos_all[:, : self.num_base])
+                dz_n = self.cross_gate_nov.float() * (self.proto_scale * cos_all[:, self.num_base :])
+                dz2 = torch.cat([dz_b, dz_n], dim=1)
+
             dz2_pt = dz2[pi].to(z0.dtype)
             res = dict(seg_logits=z0 + dz2_pt)
             if self.training:
                 with torch.no_grad():
                     res["dz2_rms"] = dz2_pt.detach().float().pow(2).mean().sqrt()
                     res["z0_rms"] = z0.detach().float().pow(2).mean().sqrt()
+                    if self.cross_mode != "m5":
+                        res["g_base"] = self.cross_gate_base.detach().float()
+                        res["g_nov"] = self.cross_gate_nov.detach().float()
             return res
         finally:
             self._cr.clear()

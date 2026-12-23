@@ -583,7 +583,8 @@ def main():
     ap.add_argument("--lr-cross", type=float, default=0.001)
     ap.add_argument("--pl-weight-scale", type=float, default=1.0)
     ap.add_argument("--pl-const-weight", type=float, default=-1.0)
-    ap.add_argument("--cross-mode", default="none", choices=["none", "m5"])
+    ap.add_argument("--cross-mode", default="none", choices=["none", "m5", "proto128_frozenA", "proto128_res_adapter"])
+    ap.add_argument("--proto-meta", default="", help="Path to aligned .meta128.pt for proto128_* modes")
     ap.add_argument("--eval-mid", type=int, default=0)
     ap.add_argument("--gpu-aug", action="store_true")
     ap.add_argument("--no-flash", action="store_true")
@@ -624,9 +625,11 @@ def main():
             )
         model = build_regis_model(args.ckpt, device=device, enable_flash=(not args.no_flash))
         if use_gd_cross:
-            model = DualScaleResidualWrapper(model, NUM_BASE, NUM_NOVEL).to(device)
+            model = DualScaleResidualWrapper(
+                model, NUM_BASE, NUM_NOVEL, cross_mode=args.cross_mode, proto_meta=args.proto_meta
+            ).to(device)
             if rank == 0:
-                print("[CROSS_SCPP] Enabled DualScaleResidualWrapper mode=m5", flush=True)
+                print(f"[CROSS_SCPP] Enabled DualScaleResidualWrapper mode={args.cross_mode}", flush=True)
         ck = torch.load(args.eval_only_ckpt, map_location="cpu", weights_only=False)
         sd = ck.get("state_dict", ck)
         clean_eval_sd = {(k[7:] if k.startswith("module.") else k): v for k, v in sd.items()}
@@ -699,15 +702,20 @@ def main():
 
     model = build_regis_model(args.ckpt, device=device, enable_flash=(not args.no_flash))
     if use_gd_cross:
-        model = DualScaleResidualWrapper(model, NUM_BASE, NUM_NOVEL).to(device)
+        if args.cross_mode.startswith("proto128_"):
+            assert args.proto_meta and os.path.isfile(args.proto_meta), f"--proto-meta required for {args.cross_mode}"
+        model = DualScaleResidualWrapper(
+            model, NUM_BASE, NUM_NOVEL, cross_mode=args.cross_mode, proto_meta=args.proto_meta
+        ).to(device)
         if rank == 0:
-            print("[CROSS_SCPP] Enabled DualScaleResidualWrapper mode=m5", flush=True)
+            print(f"[CROSS_SCPP] Enabled DualScaleResidualWrapper mode={args.cross_mode} meta={args.proto_meta or '-'}", flush=True)
     if is_ddp:
         model = DDP(model, device_ids=[device.index], find_unused_parameters=False)
     raw_m = model.module if is_ddp else model
 
     # Exact official GFS-VL optimizer grouping (Adam: backbone 0.0007, cross 0.001, head 0.007)
     bk_params, cross_params, head_params = [], [], []
+    cross_names = []
     for name, p in raw_m.named_parameters():
         if not p.requires_grad:
             continue
@@ -715,8 +723,12 @@ def main():
             bk_params.append(p)
         elif any(k in name for k in ("cross_", "base_cross_head", "novel_cross_head")):
             cross_params.append(p)
+            cross_names.append(f"{name}:{tuple(p.shape)}")
         else:
             head_params.append(p)
+    if rank == 0 and cross_params:
+        n_cp = sum(p.numel() for p in cross_params)
+        print(f"[CROSS_PARAMS] count={n_cp} lr={args.lr_cross} tensors={cross_names}", flush=True)
     pgs = [
         dict(params=head_params, lr=args.lr_head),
         dict(params=bk_params, lr=args.lr_backbone),
@@ -741,6 +753,7 @@ def main():
         )
 
     eval_history = []
+    cross_diag_history = []
     first_step_logged = False
     for ep in range(1, args.epochs + 1):
         model.train()
@@ -794,7 +807,7 @@ def main():
                 out = model(batch)
                 loss, l_main_t = compute_stage2_loss(out, target, pw, valid)
                 if use_gd_cross:
-                    for dk in ("dz2_rms", "z0_rms"):
+                    for dk in ("dz2_rms", "z0_rms", "g_base", "g_nov"):
                         if dk in out:
                             last_diag[dk] = out[dk]
 
@@ -827,7 +840,17 @@ def main():
             if use_gd_cross:
                 def _val(v, dflt):
                     return float(v.item()) if torch.is_tensor(v) else float(v) if v is not None else dflt
-                extra = f" dz2/z0={_val(last_diag.get('dz2_rms', None), 0.0):.2f}/{_val(last_diag.get('z0_rms', None), 0.0):.2f}"
+                dz2_v = _val(last_diag.get("dz2_rms", None), 0.0)
+                z0_v = _val(last_diag.get("z0_rms", None), 0.0)
+                extra = f" dz2/z0={dz2_v:.2f}/{z0_v:.2f}"
+                rec = dict(ep=ep, dz2_rms=round(dz2_v, 4), z0_rms=round(z0_v, 4))
+                if "g_base" in last_diag and "g_nov" in last_diag:
+                    gb_v = _val(last_diag["g_base"], 0.0)
+                    gn_v = _val(last_diag["g_nov"], 0.0)
+                    extra += f" gB/gN={gb_v:.4f}/{gn_v:.4f}"
+                    rec["g_base"] = round(gb_v, 5)
+                    rec["g_nov"] = round(gn_v, 5)
+                cross_diag_history.append(rec)
             print(
                 f"  [ep {ep:2d}/{args.epochs}] loss={ep_loss/max(n_batches,1):.4f} "
                 f"gnorm={ep_gnorm/max(n_opt_steps,1):.2f}{extra} ({time.time()-t_ep:.1f}s)",
@@ -883,6 +906,8 @@ def main():
     if rank == 0:
         os.makedirs(os.path.dirname(args.out_json), exist_ok=True)
         payload = dict(args=vars(args), final=res_final, eval_history=eval_history, total_sec=round(time.time() - t0, 1))
+        if cross_diag_history:
+            payload["cross_diag_history"] = cross_diag_history
         if z0_diag is not None:
             payload["z0_only_diag"] = z0_diag
         with open(args.out_json, "w", encoding="utf-8") as f:
