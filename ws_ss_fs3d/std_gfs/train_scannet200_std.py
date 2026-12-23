@@ -395,7 +395,10 @@ def main():
     ap.add_argument("--lr-head", type=float, default=0.001)
     ap.add_argument("--lr-backbone", type=float, default=0.0001)
     ap.add_argument("--lr-cross", type=float, default=0.001)
-    ap.add_argument("--cross-mode", default="none", choices=["none", "m5", "proto128_frozenA", "proto128_res_adapter"])
+    ap.add_argument("--cross-mode", default="none", choices=["none", "m5", "m5_h1", "proto128_frozenA", "proto128_res_adapter"])
+    ap.add_argument("--h1-alpha", type=float, default=1.0, help="Total dimensionless bounded decay alpha_tot for m5_h1")
+    ap.add_argument("--h1-ema", type=float, default=0.99, help="Online per-Base-class EMA momentum for m5_h1")
+    ap.add_argument("--h1-init-scenes", type=int, default=240, help="Scenes used for Step-0 Sigma_W^(2)(0) estimation")
     ap.add_argument("--proto-meta", default="", help="Path to aligned .meta128.pt for proto128_* modes")
     ap.add_argument("--no-flash", action="store_true")
     ap.add_argument("--eval-z0", action="store_true", help="Run extra z0_only diagnostic eval pass (doubles eval time)")
@@ -438,7 +441,7 @@ def main():
         if args.cross_mode.startswith("proto128_") and (not args.eval_only_ckpt):
             assert args.proto_meta and os.path.isfile(args.proto_meta), f"--proto-meta required for {args.cross_mode}"
         model = DualScaleResidualWrapper(
-            model, NUM_BASE, NUM_NOVEL, cross_mode=args.cross_mode, proto_meta=args.proto_meta
+            model, NUM_BASE, NUM_NOVEL, cross_mode=args.cross_mode, proto_meta=args.proto_meta, h1_ema=args.h1_ema
         ).to(device)
         if rank == 0:
             print(f"[CROSS_SC200] Enabled DualScaleResidualWrapper mode={args.cross_mode} meta={args.proto_meta or '-'}", flush=True)
@@ -480,6 +483,26 @@ def main():
     )
 
     raw_m = model.module if is_ddp else model
+    amp_dt = torch.bfloat16 if args.amp_dtype == "bf16" else torch.float16
+    use_scaler = (amp_dt == torch.float16)
+
+    h1_init_diag = None
+    if args.cross_mode == "m5_h1":
+        t_h1 = time.time()
+        rng_h1 = np.random.default_rng(args.train_seed + 777)
+        n_init_sc = min(len(train_ds), max(int(args.h1_init_scenes), args.batch_size * world_size))
+        perm_h1 = rng_h1.permutation(len(train_ds))[:n_init_sc].tolist()
+        n_h1_even = (len(perm_h1) // (args.batch_size * world_size)) * (args.batch_size * world_size)
+        shard_h1 = perm_h1[rank:n_h1_even:world_size]
+        init_loader = FastAsyncGPUPrefetcher(
+            train_ds, shard_h1, batch_size=args.batch_size, device=device,
+            grid_size=0.02, point_max=args.point_max, with_instance=False, drop_last=True,
+        )
+        h1_init_diag = raw_m.init_h1_from_loader(init_loader, device, amp_dtype=amp_dt, is_ddp=is_ddp)
+        del init_loader
+        if rank == 0:
+            print(f"[H1_INIT] scenes={n_h1_even} ({time.time()-t_h1:.1f}s) alpha={args.h1_alpha} ema={args.h1_ema} stats={h1_init_diag}", flush=True)
+
     bk_params, cross_params, head_params = [], [], []
     cross_names = []
     for name, p in raw_m.named_parameters():
@@ -506,9 +529,13 @@ def main():
     except Exception:
         opt = torch.optim.Adam(pgs)
     sched = torch.optim.lr_scheduler.MultiStepLR(opt, milestones=[50, 100], gamma=0.5)
-    amp_dt = torch.bfloat16 if args.amp_dtype == "bf16" else torch.float16
-    use_scaler = (amp_dt == torch.float16)
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
+
+    n_per_rank_ep = (len(train_ds) // world_size) * world_size
+    n_b_ep = (n_per_rank_ep // world_size) // args.batch_size
+    steps_per_ep = max((n_b_ep + args.grad_accum - 1) // args.grad_accum, 1)
+    h1_total_steps = max(args.epochs * steps_per_ep, 1)
+    h1_step_decay = (float(args.h1_alpha) / float(h1_total_steps)) if args.cross_mode == "m5_h1" else 0.0
 
     eff_bs = args.batch_size * args.grad_accum * world_size
     if rank == 0:
@@ -575,10 +602,15 @@ def main():
                 ep_gnorm_t += gn_t
                 n_opt_steps += 1
                 if use_scaler:
+                    prev_scale = scaler.get_scale()
                     scaler.step(opt)
                     scaler.update()
+                    step_ok = scaler.get_scale() >= prev_scale
                 else:
                     opt.step()
+                    step_ok = True
+                if step_ok and h1_step_decay > 0.0:
+                    raw_m.apply_h1_decay(h1_step_decay)
                 opt.zero_grad(set_to_none=True)
                 if not first_step_logged and rank == 0:
                     mem_gb = torch.cuda.max_memory_allocated(device) / (1024.0 ** 3)
@@ -590,6 +622,7 @@ def main():
                     first_step_logged = True
 
         sched.step()
+        h1_ep_diag = raw_m.recompute_h1_operator(is_ddp=is_ddp) if args.cross_mode == "m5_h1" else None
         if rank == 0:
             ep_loss = float(ep_loss_t.item())
             ep_gnorm = float(ep_gnorm_t.item())
@@ -601,6 +634,9 @@ def main():
                 z0_v = _val(last_diag.get("z0_rms", None), 0.0)
                 extra = f" dz2/z0={dz2_v:.2f}/{z0_v:.2f}"
                 rec = dict(ep=ep, dz2_rms=round(dz2_v, 4), z0_rms=round(z0_v, 4))
+                if h1_ep_diag is not None:
+                    extra += f" bAlign={h1_ep_diag['b_align']:.3f} rSw={h1_ep_diag['eff_rank_sw']:.1f}"
+                    rec["h1"] = h1_ep_diag
                 if "g_base" in last_diag and "g_nov" in last_diag:
                     gb_v = _val(last_diag["g_base"], 0.0)
                     gn_v = _val(last_diag["g_nov"], 0.0)
@@ -654,6 +690,8 @@ def main():
         payload = dict(args=vars(args), final=res_final, total_sec=round(time.time() - t0, 1))
         if cross_diag_history:
             payload["cross_diag_history"] = cross_diag_history
+        if h1_init_diag is not None:
+            payload["h1_init_diag"] = h1_init_diag
         if z0_diag is not None:
             payload["z0_only_diag"] = z0_diag
         with open(args.out_json, "w", encoding="utf-8") as f:
