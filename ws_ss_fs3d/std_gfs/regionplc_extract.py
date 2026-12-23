@@ -720,6 +720,9 @@ def main():
 
     device = torch.device(f"cuda:{args.gpu}")
     extract_dataset(args, device)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)
 
 
 if __name__ == "__main__":
